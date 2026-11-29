@@ -4,12 +4,12 @@ Pure native, universal `x86-64` Proton runner built in Rust for Linux (`glibc >=
 
 ## Overview
 
-- **Universal `x86-64` & Clean Host Linkage:** Built with `-march=x86-64 -mtune=generic` (no AVX2 or generation-specific CPU instructions required) and Wine configured `--without-ffmpeg --without-unwind` so media uses host GStreamer (`libgstreamer-1.0.so.0`) and unwinding uses standard `libgcc_s.so.1`.
+- **Universal `x86-64` & Clang ThinLTO Build:** Built 64-bit only with Clang + `llvm-mingw` + `lld` ThinLTO (`-march=x86-64 -mtune=generic`, zero debug/test overhead), and Wine configured `--without-ffmpeg --without-unwind` so media uses host GStreamer (`libgstreamer-1.0.so.0`) and unwinding uses standard `libgcc_s.so.1`.
 - **DirectX 12 & Graphics:** `d3d12.dll` / `d3d12core.dll` via VKD3D-Proton `v3.1`, DX11/DXGI via DXVK `v3.1.1`, and opt-in NVAPI (`dxvk-nvapi` `v0.9.3` via `PROTON_ENABLE_NVAPI=1`) — without overriding host GPU driver or shader cache defaults.
 - **3-Tier Kernel Sync:** Automatic runtime detection in priority order: `ntsync` (`/dev/ntsync`) → `fsync` (`futex_waitv`) → `esync` (`WINEESYNC=1`), with plain `wineserver` sync as final fallback.
 - **Native Game Rule Engine:** Built-in rules (Wuthering Waves, Honkai: Star Rail, Genshin Impact, Zenless Zone Zero) with conditional `steam.exe` shim and drop-in user JSON rules (`$XDG_CONFIG_HOME/dolphin-proton/rules/*.json`).
 - **Steam Scout & Prefix Compatibility:** Automatically sanitizes injected `steam-runtime` / `ubuntu12_*` `LD_LIBRARY_PATH` entries (preserving `LD_PRELOAD` for overlays/MangoHud), supports `proton runinprefix` for redistributables and prefix helpers (`protontricks`, Winecfg/Winetricks), and guards prefix DLL sync with `flock` (using Btrfs `FICLONE` reflink when available).
-- **Upstream Pins:** Single source of truth in [`versions.env`](versions.env) (`dolphin-proton-11.0-20261129`).
+- **Upstream Pins:** Single source of truth in [`versions.env`](versions.env) (`dolphin-proton-11.0-20261130`).
 
 ## System Requirements
 

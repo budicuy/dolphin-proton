@@ -58,7 +58,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   build-wine:
-    name: Build Wine (Ubuntu 22.04 / glibc 2.35)
+    name: Build Wine Clang+ThinLTO (Ubuntu 22.04 / glibc 2.35)
     needs: meta
     runs-on: ubuntu-22.04
     steps:
@@ -72,18 +72,21 @@ jobs:
           path: |
             build/stage/wine
             build/.stamps/wine.stamp
-          key: wine-stage-u2204-${{ needs.meta.outputs.wine_ref }}-${{ hashFiles('scripts/build-wine.sh', 'patches/wine/**') }}
+          key: wine-stage-clang-u2204-${{ needs.meta.outputs.wine_ref }}-${{ hashFiles('scripts/build-wine.sh', 'patches/wine/**') }}
 
-      - name: Install Ubuntu 22.04 Wine build dependencies
+      - name: Install Ubuntu 22.04 Clang + Wine build dependencies
         if: steps.wine-stage-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            mingw-w64 \
+            clang-15 \
+            lld-15 \
+            llvm-15 \
             bison \
             flex \
             ccache \
             curl \
+            xz-utils \
             meson \
             ninja-build \
             pkg-config \
@@ -113,18 +116,31 @@ jobs:
             wayland-protocols \
             libxkbcommon-dev \
             libxkbregistry-dev \
-            libxcb-xkb-dev \
             libxml2-dev \
             libsdl2-dev \
             libdrm-dev
-          sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
-          sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
+          sudo ln -sf /usr/bin/clang-15 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/clang++-15 /usr/local/bin/clang++
+          sudo ln -sf /usr/bin/ld.lld-15 /usr/local/bin/ld.lld
+          sudo ln -sf /usr/bin/llvm-ar-15 /usr/local/bin/llvm-ar
+          sudo ln -sf /usr/bin/llvm-ranlib-15 /usr/local/bin/llvm-ranlib
+
+      - name: Cache llvm-mingw toolchain
+        if: steps.wine-stage-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: build/toolchains/llvm-mingw
+          key: llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64
+
+      - name: Fetch llvm-mingw toolchain
+        if: steps.wine-stage-cache.outputs.cache-hit != 'true'
+        run: ./scripts/fetch-llvm-mingw.sh
 
       - name: Build libxkbcommon 1.7.0 into /opt (headers for Wine 11 Wayland without touching system ldconfig)
         if: steps.wine-stage-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          curl -fsSL https://github.com/xkbcommon/libxkbcommon/archive/refs/tags/xkbcommon-1.7.0.tar.gz \
+          curl -fsSL --retry 5 --retry-all-errors https://github.com/xkbcommon/libxkbcommon/archive/refs/tags/xkbcommon-1.7.0.tar.gz \
             | tar -xz -C /tmp
           meson setup /tmp/xkb-build /tmp/libxkbcommon-xkbcommon-1.7.0 \
             --prefix=/opt/xkbcommon-1.7 \
@@ -141,12 +157,12 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-wine-u2204-${{ needs.meta.outputs.wine_ref }}-${{ hashFiles('patches/wine/**') }}
+          key: ccache-wine-clang-u2204-${{ needs.meta.outputs.wine_ref }}-${{ hashFiles('patches/wine/**') }}
           restore-keys: |
-            ccache-wine-u2204-${{ needs.meta.outputs.wine_ref }}-
-            ccache-wine-u2204-
+            ccache-wine-clang-u2204-${{ needs.meta.outputs.wine_ref }}-
+            ccache-wine-clang-u2204-
 
-      - name: Build Wine CachyOS
+      - name: Build Wine CachyOS (Clang + ThinLTO)
         if: steps.wine-stage-cache.outputs.cache-hit != 'true'
         env:
           CCACHE_MAXSIZE: 4G
@@ -172,41 +188,44 @@ jobs:
           retention-days: 1
 
   build-windows-dlls:
-    name: Build DXVK, VKD3D, NVAPI, ICU & Shim
+    name: Build DXVK, VKD3D, NVAPI, ICU & Shim (Clang+ThinLTO)
     needs: meta
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Windows cross-compile toolchain
+      - name: Install build utilities
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            mingw-w64 \
-            mingw-w64-tools \
             meson \
             ninja-build \
             glslang-tools \
             ccache \
             curl \
-            unzip
-          sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
-          sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
-          if [[ ! -x /usr/bin/widl && -x /usr/bin/x86_64-w64-mingw32-widl ]]; then
-            sudo ln -sf /usr/bin/x86_64-w64-mingw32-widl /usr/local/bin/widl
-          fi
+            unzip \
+            xz-utils
+
+      - name: Cache llvm-mingw toolchain
+        uses: actions/cache@v4
+        with:
+          path: build/toolchains/llvm-mingw
+          key: llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64
+
+      - name: Fetch llvm-mingw toolchain
+        run: ./scripts/fetch-llvm-mingw.sh
 
       - name: Cache Windows DLL ccache
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-win-dlls-u2404-${{ hashFiles('scripts/build-dxvk.sh', 'scripts/build-vkd3d.sh', 'scripts/build-nvapi.sh') }}-${{ github.run_id }}
+          key: ccache-win-dlls-clang-${{ hashFiles('scripts/build-dxvk.sh', 'scripts/build-vkd3d.sh', 'scripts/build-nvapi.sh') }}-${{ github.run_id }}
           restore-keys: |
-            ccache-win-dlls-u2404-${{ hashFiles('scripts/build-dxvk.sh', 'scripts/build-vkd3d.sh', 'scripts/build-nvapi.sh') }}-
-            ccache-win-dlls-u2404-
+            ccache-win-dlls-clang-${{ hashFiles('scripts/build-dxvk.sh', 'scripts/build-vkd3d.sh', 'scripts/build-nvapi.sh') }}-
+            ccache-win-dlls-clang-
 
-      - name: Build DXVK, VKD3D-Proton, NVAPI, ICU, and Steam shim
+      - name: Build DXVK, VKD3D-Proton, NVAPI, ICU, and Steam shim (Clang + ThinLTO)
         env:
           CCACHE_MAXSIZE: 2G
         run: |

@@ -3,7 +3,7 @@ set -euo pipefail
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
-STAMP_KEY="nvapi:${DXVK_NVAPI_REF}:nodbg"
+STAMP_KEY="nvapi:${DXVK_NVAPI_REF}:clang-thinlto"
 OUT_DLL_DIR="$STAGE_DIR/nvapi/x86_64-windows"
 
 if stamp_matches "nvapi" "$STAMP_KEY" && [[ -f "$OUT_DLL_DIR/nvapi64.dll" ]]; then

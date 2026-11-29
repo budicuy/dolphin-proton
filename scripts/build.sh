@@ -35,6 +35,13 @@ check_tools() {
     fi
 }
 
+ensure_llvm_mingw() {
+    if ! command -v x86_64-w64-mingw32-clang >/dev/null 2>&1; then
+        bash "$SCRIPTS_DIR/fetch-llvm-mingw.sh"
+        export PATH="$LLVM_MINGW_DIR/bin:$PATH"
+    fi
+}
+
 build_rust() {
     check_tools cargo
     echo "[rust] building dolphin-proton (release)"
@@ -43,7 +50,8 @@ build_rust() {
 
 case "$COMPONENT" in
     all)
-        check_tools cargo x86_64-w64-mingw32-gcc meson ninja glslangValidator bison flex curl unzip
+        ensure_llvm_mingw
+        check_tools cargo clang ld.lld x86_64-w64-mingw32-clang meson ninja glslangValidator bison flex curl unzip
         build_rust
         bash "$SCRIPTS_DIR/build-wine.sh"
         bash "$SCRIPTS_DIR/build-dxvk.sh"
@@ -56,19 +64,23 @@ case "$COMPONENT" in
         build_rust
         ;;
     wine)
-        check_tools bison flex
+        ensure_llvm_mingw
+        check_tools clang ld.lld x86_64-w64-mingw32-clang bison flex
         bash "$SCRIPTS_DIR/build-wine.sh"
         ;;
     dxvk)
-        check_tools x86_64-w64-mingw32-gcc meson ninja glslangValidator
+        ensure_llvm_mingw
+        check_tools x86_64-w64-mingw32-clang meson ninja glslangValidator
         bash "$SCRIPTS_DIR/build-dxvk.sh"
         ;;
     vkd3d)
-        check_tools x86_64-w64-mingw32-gcc meson ninja glslangValidator
+        ensure_llvm_mingw
+        check_tools x86_64-w64-mingw32-clang meson ninja glslangValidator
         bash "$SCRIPTS_DIR/build-vkd3d.sh"
         ;;
     nvapi)
-        check_tools x86_64-w64-mingw32-gcc meson ninja
+        ensure_llvm_mingw
+        check_tools x86_64-w64-mingw32-clang meson ninja
         bash "$SCRIPTS_DIR/build-nvapi.sh"
         ;;
     icu)
@@ -76,7 +88,8 @@ case "$COMPONENT" in
         bash "$SCRIPTS_DIR/build-icu.sh"
         ;;
     shim)
-        check_tools x86_64-w64-mingw32-gcc
+        ensure_llvm_mingw
+        check_tools x86_64-w64-mingw32-clang
         bash "$SCRIPTS_DIR/build-shim.sh"
         ;;
     *)

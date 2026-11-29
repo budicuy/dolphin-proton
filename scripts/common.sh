@@ -10,10 +10,15 @@ STAGE_DIR="${STAGE_DIR:-$BUILD_DIR/stage}"
 STAMP_DIR="${STAMP_DIR:-$BUILD_DIR/.stamps}"
 DIST_DIR="${DIST_DIR:-$REPO_ROOT/dist}"
 DOLPHIN_MARCH="${DOLPHIN_MARCH:-x86-64}"
+LLVM_MINGW_DIR="${LLVM_MINGW_DIR:-$REPO_ROOT/build/toolchains/llvm-mingw}"
 
 mkdir -p "$BUILD_DIR" "$SRC_DIR" "$STAGE_DIR" "$STAMP_DIR" "$DIST_DIR"
 
-if command -v ccache >/dev/null 2>&1; then
+if [[ -d "$LLVM_MINGW_DIR/bin" ]]; then
+    export PATH="$LLVM_MINGW_DIR/bin:$PATH"
+fi
+
+if [[ "${CCACHE_DISABLE:-0}" != "1" ]] && command -v ccache >/dev/null 2>&1; then
     export CCACHE_DIR="${CCACHE_DIR:-$HOME/.cache/ccache}"
     CC_WRAPPER="ccache"
 else
@@ -72,14 +77,11 @@ hash_patches() {
 
 write_mingw64_cross_file() {
     local out_file="$1"
-    local c_cmd="x86_64-w64-mingw32-gcc"
-    local cpp_cmd="x86_64-w64-mingw32-g++"
+    local c_cmd="'x86_64-w64-mingw32-clang'"
+    local cpp_cmd="'x86_64-w64-mingw32-clang++'"
     if [[ -n "$CC_WRAPPER" ]]; then
-        c_cmd="['ccache', 'x86_64-w64-mingw32-gcc']"
-        cpp_cmd="['ccache', 'x86_64-w64-mingw32-g++']"
-    else
-        c_cmd="'x86_64-w64-mingw32-gcc'"
-        cpp_cmd="'x86_64-w64-mingw32-g++'"
+        c_cmd="['ccache', 'x86_64-w64-mingw32-clang']"
+        cpp_cmd="['ccache', 'x86_64-w64-mingw32-clang++']"
     fi
 
     cat > "$out_file" <<EOF
@@ -89,6 +91,12 @@ cpp = $cpp_cmd
 ar = 'x86_64-w64-mingw32-ar'
 strip = 'x86_64-w64-mingw32-strip'
 windres = 'x86_64-w64-mingw32-windres'
+
+[built-in options]
+c_args = ['-flto=thin']
+cpp_args = ['-flto=thin']
+c_link_args = ['-fuse-ld=lld', '-flto=thin']
+cpp_link_args = ['-fuse-ld=lld', '-flto=thin']
 
 [host_machine]
 system = 'windows'

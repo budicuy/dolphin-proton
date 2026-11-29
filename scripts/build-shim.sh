@@ -7,7 +7,7 @@ source "$SCRIPTS_DIR/common.sh"
 SRC_FILE="$REPO_ROOT/helpers/steam_shim.c"
 OUT_DIR="$STAGE_DIR/shim/x86_64-windows"
 OUT_BIN="$OUT_DIR/steam.exe"
-STAMP_KEY="$(sha256sum "$SRC_FILE" | awk '{print $1}')"
+STAMP_KEY="$(sha256sum "$SRC_FILE" | awk '{print $1}'):clang-thinlto"
 
 if stamp_matches shim "$STAMP_KEY" && [[ -f "$OUT_BIN" ]]; then
     echo "[shim] up to date"
@@ -15,8 +15,8 @@ if stamp_matches shim "$STAMP_KEY" && [[ -f "$OUT_BIN" ]]; then
 fi
 
 mkdir -p "$OUT_DIR"
-echo "[shim] compiling native steam.exe shim"
-x86_64-w64-mingw32-gcc -O2 -g0 -DNDEBUG -Wall -Wextra -municode -mconsole -s \
+echo "[shim] compiling native steam.exe shim (clang + thinlto)"
+x86_64-w64-mingw32-clang -O2 -g0 -flto=thin -fuse-ld=lld -DNDEBUG -Wall -Wextra -municode -mconsole -s \
     -o "$OUT_BIN" "$SRC_FILE"
 
 write_stamp shim "$STAMP_KEY"

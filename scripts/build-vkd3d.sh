@@ -3,7 +3,7 @@ set -euo pipefail
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
-STAMP_KEY="vkd3d:${VKD3D_PROTON_REF}:nodbg"
+STAMP_KEY="vkd3d:${VKD3D_PROTON_REF}:clang-thinlto"
 OUT_DLL_DIR="$STAGE_DIR/vkd3d/x86_64-windows"
 
 if stamp_matches "vkd3d" "$STAMP_KEY" && [[ -f "$OUT_DLL_DIR/d3d12.dll" ]] && [[ -f "$OUT_DLL_DIR/d3d12core.dll" ]]; then
@@ -28,7 +28,7 @@ export PATH="$STAGE_DIR/wine/usr/bin:$PATH"
 # enum definitions are never broken by a macro override.
 EXTRA_MESON_ARGS=()
 if ! printf '#include <pathcch.h>\nunsigned long x = PATHCCH_NONE;\n' \
-    | x86_64-w64-mingw32-gcc -fsyntax-only -x c - >/dev/null 2>&1; then
+    | x86_64-w64-mingw32-clang -fsyntax-only -x c - >/dev/null 2>&1; then
     echo "[vkd3d] mingw-w64 <pathcch.h> lacks PATHCCH_NONE; defining fallback 0"
     EXTRA_MESON_ARGS+=("-Dc_args=-DPATHCCH_NONE=0")
 fi

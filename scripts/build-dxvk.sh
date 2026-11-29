@@ -3,7 +3,7 @@ set -euo pipefail
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
-STAMP_KEY="dxvk:${DXVK_REF}:dx11-only"
+STAMP_KEY="dxvk:${DXVK_REF}:dx11-only-nodbg"
 OUT_DLL_DIR="$STAGE_DIR/dxvk/x86_64-windows"
 
 if stamp_matches "dxvk" "$STAMP_KEY" && [[ -f "$OUT_DLL_DIR/d3d11.dll" ]] && [[ -f "$OUT_DLL_DIR/dxgi.dll" ]]; then
@@ -24,6 +24,8 @@ mkdir -p "$OUT_DLL_DIR"
 meson setup "$DXVK_OBJ" "$DXVK_SRC" \
     --cross-file "$CROSS_FILE" \
     --buildtype=release \
+    --strip \
+    -Db_ndebug=true \
     --prefix="$BUILD_DIR/install-dxvk" \
     -Denable_d3d8=false \
     -Denable_d3d9=false \

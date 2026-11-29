@@ -3,7 +3,7 @@ set -euo pipefail
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
-STAMP_KEY="vkd3d:${VKD3D_PROTON_REF}"
+STAMP_KEY="vkd3d:${VKD3D_PROTON_REF}:nodbg"
 OUT_DLL_DIR="$STAGE_DIR/vkd3d/x86_64-windows"
 
 if stamp_matches "vkd3d" "$STAMP_KEY" && [[ -f "$OUT_DLL_DIR/d3d12.dll" ]] && [[ -f "$OUT_DLL_DIR/d3d12core.dll" ]]; then
@@ -36,6 +36,8 @@ fi
 meson setup "$VKD3D_OBJ" "$VKD3D_SRC" \
     --cross-file "$CROSS_FILE" \
     --buildtype=release \
+    --strip \
+    -Db_ndebug=true \
     --prefix="$BUILD_DIR/install-vkd3d" \
     -Denable_tests=false \
     -Denable_extras=false \

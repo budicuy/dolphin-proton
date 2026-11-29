@@ -3,7 +3,7 @@ set -euo pipefail
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
-STAMP_KEY="nvapi:${DXVK_NVAPI_REF}"
+STAMP_KEY="nvapi:${DXVK_NVAPI_REF}:nodbg"
 OUT_DLL_DIR="$STAGE_DIR/nvapi/x86_64-windows"
 
 if stamp_matches "nvapi" "$STAMP_KEY" && [[ -f "$OUT_DLL_DIR/nvapi64.dll" ]]; then
@@ -24,6 +24,8 @@ mkdir -p "$OUT_DLL_DIR"
 meson setup "$NVAPI_OBJ" "$NVAPI_SRC" \
     --cross-file "$CROSS_FILE" \
     --buildtype=release \
+    --strip \
+    -Db_ndebug=true \
     --prefix="$BUILD_DIR/install-nvapi" \
     -Denable_tests=false
 

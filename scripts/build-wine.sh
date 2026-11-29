@@ -4,7 +4,7 @@ set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 PATCH_HASH="$(hash_patches "$REPO_ROOT/patches/wine")"
-STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:portable-v1:${PATCH_HASH}"
+STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:portable-x64-nodbg-v2:${PATCH_HASH}"
 
 if stamp_matches "wine" "$STAMP_KEY" && [[ -x "$STAGE_DIR/wine/usr/bin/wine" ]]; then
     echo "[wine] stamp matches ($STAMP_KEY), skipping build"
@@ -29,7 +29,7 @@ mkdir -p "$WINE_OBJ" "$STAGE_DIR/wine"
 if [[ -n "$CC_WRAPPER" ]]; then
     CCACHE_BIN_DIR="$BUILD_DIR/ccache-bin"
     mkdir -p "$CCACHE_BIN_DIR"
-    for tool in gcc g++ x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ i686-w64-mingw32-gcc i686-w64-mingw32-g++; do
+    for tool in gcc g++ x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++; do
         if command -v "$tool" >/dev/null 2>&1; then
             ln -sf "$(command -v ccache)" "$CCACHE_BIN_DIR/$tool"
         fi
@@ -41,8 +41,10 @@ else
     export CC="gcc"
     export CXX="g++"
 fi
-export CFLAGS="-O2 -march=${DOLPHIN_MARCH} -mtune=generic -pipe"
-export CXXFLAGS="-O2 -march=${DOLPHIN_MARCH} -mtune=generic -pipe"
+WINE_OPT_FLAGS="-O2 -g0 -pipe -DNDEBUG -DWINE_NO_TRACE_MSGS -DWINE_NO_DEBUG_MSGS"
+export CFLAGS="${WINE_OPT_FLAGS} -march=${DOLPHIN_MARCH} -mtune=generic"
+export CXXFLAGS="${WINE_OPT_FLAGS} -march=${DOLPHIN_MARCH} -mtune=generic"
+export CROSSCFLAGS="${WINE_OPT_FLAGS}"
 
 if [[ ! -x "$WINE_SRC/configure" ]]; then
     echo "[wine] running autogen.sh"
@@ -52,7 +54,8 @@ fi
 cd "$WINE_OBJ"
 "$WINE_SRC/configure" \
     --prefix=/usr \
-    --enable-archs=i386,x86_64 \
+    --enable-archs=x86_64 \
+    --disable-tests \
     --with-x \
     --with-wayland \
     --with-vulkan \

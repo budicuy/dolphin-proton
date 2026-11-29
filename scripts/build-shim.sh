@@ -16,7 +16,7 @@ fi
 
 mkdir -p "$OUT_DIR"
 echo "[shim] compiling native steam.exe shim"
-x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -municode -mconsole -s \
+x86_64-w64-mingw32-gcc -O2 -g0 -DNDEBUG -Wall -Wextra -municode -mconsole -s \
     -o "$OUT_BIN" "$SRC_FILE"
 
 write_stamp shim "$STAMP_KEY"

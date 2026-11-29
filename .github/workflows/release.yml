@@ -113,6 +113,7 @@ jobs:
             wayland-protocols \
             libxkbcommon-dev \
             libxkbregistry-dev \
+            libxcb-xkb-dev \
             libxml2-dev \
             libsdl2-dev \
             libdrm-dev
@@ -128,8 +129,8 @@ jobs:
           meson setup /tmp/xkb-build /tmp/libxkbcommon-xkbcommon-1.7.0 \
             --prefix=/usr/local \
             -Denable-docs=false \
-            -Denable-x11=false \
-            -Denable-wayland=false \
+            -Denable-x11=true \
+            -Denable-wayland=true \
             -Denable-xkbregistry=true
           ninja -C /tmp/xkb-build -j"$(nproc)"
           sudo ninja -C /tmp/xkb-build install
@@ -150,7 +151,7 @@ jobs:
         if: steps.wine-stage-cache.outputs.cache-hit != 'true'
         env:
           CCACHE_MAXSIZE: 4G
-          PKG_CONFIG_PATH: /usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig
+          PKG_CONFIG_PATH: /usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig:/usr/lib/x86_64-linux-gnu/pkgconfig:/usr/share/pkgconfig
         run: |
           ./scripts/build.sh --component wine
           ccache -s || true

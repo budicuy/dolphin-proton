@@ -1,6 +1,7 @@
 /target/
 /build/
 /dist/
+/.worktrees/
 *.pkg.tar.zst
 *.tar.zst
 Cargo.lock

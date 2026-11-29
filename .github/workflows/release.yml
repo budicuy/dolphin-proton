@@ -87,6 +87,7 @@ jobs:
             binutils \
             libvulkan-dev \
             libgnutls28-dev \
+            libunwind-dev \
             libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev \
             libfreetype-dev \

@@ -130,7 +130,7 @@ pub fn build_runtime_env_with_sync(
 ) -> RuntimeEnv {
     let mut env = host_env.clone();
 
-    let keep_steam_rt = is_env_enabled(&env, "HYPERX_PROTON_KEEP_STEAM_RUNTIME_LD");
+    let keep_steam_rt = is_env_enabled(&env, "DOLPHIN_PROTON_KEEP_STEAM_RUNTIME_LD");
     match sanitize_steam_runtime_ld_library_path(
         env.get("LD_LIBRARY_PATH").map(String::as_str),
         env.get("SYSTEM_LD_LIBRARY_PATH").map(String::as_str),
@@ -181,7 +181,7 @@ pub fn build_runtime_env_with_sync(
     env.insert("WINEARCH".to_string(), "wow64".to_string());
 
     let nvapi_enabled = is_env_enabled(&env, "PROTON_ENABLE_NVAPI")
-        || is_env_enabled(&env, "HYPERX_PROTON_NVAPI");
+        || is_env_enabled(&env, "DOLPHIN_PROTON_NVAPI");
 
     let merged_overrides = merge_dll_overrides_with_extras(
         env.get("WINEDLLOVERRIDES").map(String::as_str),

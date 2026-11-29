@@ -3,16 +3,16 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Supported runner modes in `hyperx-native.json`.
+/// Supported runner modes in `dolphin-native.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RunnerMode {
     Native,
 }
 
-/// Manifest schema stored in `<runner_root>/hyperx-native.json`.
+/// Manifest schema stored in `<runner_root>/dolphin-native.json`.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-pub struct HyperxNativeManifest {
+pub struct DolphinNativeManifest {
     pub schema_version: u8,
     pub runner_mode: RunnerMode,
     pub requires_steamrt: bool,
@@ -31,9 +31,9 @@ pub struct PrefixLayout {
     pub lock_file: PathBuf,
 }
 
-/// Loads and validates `<runner_root>/hyperx-native.json`.
-pub fn load_manifest(runner_root: &Path) -> Result<HyperxNativeManifest, String> {
-    let manifest_path = runner_root.join("hyperx-native.json");
+/// Loads and validates `<runner_root>/dolphin-native.json`.
+pub fn load_manifest(runner_root: &Path) -> Result<DolphinNativeManifest, String> {
+    let manifest_path = runner_root.join("dolphin-native.json");
     let raw = fs::read_to_string(&manifest_path).map_err(|err| {
         format!(
             "failed to read manifest at {}: {err}",
@@ -41,7 +41,7 @@ pub fn load_manifest(runner_root: &Path) -> Result<HyperxNativeManifest, String>
         )
     })?;
 
-    let manifest: HyperxNativeManifest = serde_json::from_str(&raw).map_err(|err| {
+    let manifest: DolphinNativeManifest = serde_json::from_str(&raw).map_err(|err| {
         format!(
             "failed to parse manifest at {}: {err}",
             manifest_path.display()
@@ -50,7 +50,7 @@ pub fn load_manifest(runner_root: &Path) -> Result<HyperxNativeManifest, String>
 
     if manifest.schema_version != 1 {
         return Err(format!(
-            "unsupported hyperx-native.json schema_version: {} (expected 1)",
+            "unsupported dolphin-native.json schema_version: {} (expected 1)",
             manifest.schema_version
         ));
     }
@@ -82,7 +82,7 @@ pub fn resolve_prefix_layout(
         return Ok(PrefixLayout {
             wineprefix: compat.join("pfx"),
             compat_data_dir: Some(compat.to_path_buf()),
-            lock_file: compat.join(".hyperx-proton.lock"),
+            lock_file: compat.join(".dolphin-proton.lock"),
         });
     }
 
@@ -90,7 +90,7 @@ pub fn resolve_prefix_layout(
         return Ok(PrefixLayout {
             wineprefix: prefix.to_path_buf(),
             compat_data_dir: None,
-            lock_file: prefix.join(".hyperx-proton.lock"),
+            lock_file: prefix.join(".dolphin-proton.lock"),
         });
     }
 

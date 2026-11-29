@@ -1,16 +1,16 @@
 [package]
-name = "hyperx-proton"
+name = "dolphin-proton"
 version = "0.1.0"
 edition = "2024"
-description = "Native Arch Linux Proton runner for HyperX-Launcher (DX11/DX12 + WebView)"
+description = "Native Linux Proton runner for Dolphin Launcher (DX11/DX12 + WebView)"
 license = "GPL-2.0-or-later"
 
 [lib]
-name = "hyperx_proton"
+name = "dolphin_proton"
 path = "src/lib.rs"
 
 [[bin]]
-name = "hyperx-proton"
+name = "dolphin-proton"
 path = "src/main.rs"
 
 [dependencies]

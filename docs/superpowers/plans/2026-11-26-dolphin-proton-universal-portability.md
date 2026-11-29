@@ -1,14 +1,14 @@
-# HyperX-Proton Fase 3 (Universal x86_64 & Cross-Distro Portability) Implementation Plan
+# Dolphin Proton Fase 3 (Universal x86_64 & Cross-Distro Portability) Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Menjadikan `HyperX-Proton` universal untuk semua CPU `x86_64` (tanpa tuning CPU khusus) dan siap jalan lintas distro Linux modern (`glibc >= 2.38`) termasuk drop-in di HyperX-Launcher, Steam, Heroic, dan Lutris, lengkap dengan dokumentasi syarat sistem di `README.md`.
+**Goal:** Menjadikan `Dolphin Proton` universal untuk semua CPU `x86_64` (tanpa tuning CPU khusus) dan siap jalan lintas distro Linux modern (`glibc >= 2.38`) termasuk drop-in di Dolphin Launcher, Steam, Heroic, dan Lutris, lengkap dengan dokumentasi syarat sistem di `README.md`.
 
 **Architecture:** Menghilangkan instruksi CPU spesifik (`-march=alderlake`) dan SONAME rapuh antar-distro (`--without-ffmpeg --without-unwind`) pada build Wine; menambahkan sanitasi `LD_LIBRARY_PATH` Steam Scout dan fallback sync 3-tingkat (`ntsync → fsync → esync`) di `src/runtime.rs`; mengganti pencarian library hardcoded `src/doctor.rs` dengan `dlopen`/`dlinfo` + gating `glibc >= 2.38`; menambahkan verb `runinprefix` di `src/main.rs`; menghasilkan `compatibilitytool.vdf` + `toolmanifest.vdf` di `scripts/package-runner.sh`; serta melengkapi `README.md`.
 
 **Tech Stack:** Rust (edition 2024, `libc`, `serde`, `serde_json`, `tempfile`), Bash build scripts, GCC (`-march=x86-64 -mtune=generic`), `wine-cachyos`, Valve VDF metadata.
 
-**Spec:** `docs/superpowers/specs/2026-11-26-hyperx-proton-universal-portability-design.md`
+**Spec:** `docs/superpowers/specs/2026-11-26-dolphin-proton-universal-portability-design.md`
 
 ## Global Constraints
 
@@ -16,8 +16,8 @@
 - Default CPU baseline wajib universal **`x86-64`** (`-march=x86-64 -mtune=generic`), tanpa `-march=alderlake` atau `-march=x86-64-v3` default.
 - Nol ketergantungan `steam-runtime` (`toolmanifest.vdf` dilarang menyertakan `require_tool_appid`) dan nol `umu-launcher`.
 - Binary Wine hasil rebuild wajib memiliki **0** `DT_NEEDED` ke `libavcodec*`, `libavformat*`, `libavutil*`, atau `libunwind*`.
-- `hyperx-native.json` tetap `schema_version: 1`, `runner_mode: "native"`, `requires_steamrt: false`.
-- Default `scripts/install-local.sh` (tanpa flag) tetap memasang ke `hyperx-launcher` seperti sebelumnya.
+- `dolphin-native.json` tetap `schema_version: 1`, `runner_mode: "native"`, `requires_steamrt: false`.
+- Default `scripts/install-local.sh` (tanpa flag) tetap memasang ke `dolphin-launcher` seperti sebelumnya.
 - Seluruh 28 test Rust existing + `tests/packaging_smoke.sh` wajib tetap lulus.
 
 ## Review Focus
@@ -51,10 +51,10 @@
 ```rust
 use std::collections::BTreeMap;
 use std::path::Path;
-use hyperx_proton::config::resolve_prefix_layout;
-use hyperx_proton::gpu::GpuProbeResult;
-use hyperx_proton::rules::RuleEvaluation;
-use hyperx_proton::runtime::{
+use dolphin_proton::config::resolve_prefix_layout;
+use dolphin_proton::gpu::GpuProbeResult;
+use dolphin_proton::rules::RuleEvaluation;
+use dolphin_proton::runtime::{
     SyncMode, build_runtime_env_with_sync, resolve_sync_mode,
     sanitize_steam_runtime_ld_library_path,
 };
@@ -71,7 +71,7 @@ fn resolve_sync_mode_falls_back_across_ntsync_fsync_esync_and_plain() {
 
 #[test]
 fn build_runtime_env_with_sync_sets_esync_and_sanitizes_steam_scout_ld_library_path() {
-    let runner = Path::new("/opt/hyperx-proton");
+    let runner = Path::new("/opt/dolphin-proton");
     let layout = resolve_prefix_layout(Some(Path::new("/tmp/SHARED")), None).unwrap();
     let probe = GpuProbeResult::Unavailable("test".to_string());
 
@@ -168,7 +168,7 @@ git commit -m "feat(runtime): add 3-tier ntsync/fsync/esync fallback and Steam r
 - [ ] **Step 1: Tulis failing tests di `tests/phase3_portability.rs` untuk `check_glibc_floor`, `find_host_lib` via `dlopen`, dan CLI `runinprefix`**
 
 ```rust
-use hyperx_proton::doctor::{CheckSeverity, check_glibc_floor, find_host_lib, parse_glibc_version};
+use dolphin_proton::doctor::{CheckSeverity, check_glibc_floor, find_host_lib, parse_glibc_version};
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
@@ -189,7 +189,7 @@ fn glibc_version_parser_and_floor_gating_work_across_distros() {
 
     let libc_found = find_host_lib("libc.so.6");
     assert!(libc_found.is_some(), "dlopen must resolve libc.so.6 via dynamic linker");
-    assert!(find_host_lib("libhyperx_definitely_missing_999.so").is_none());
+    assert!(find_host_lib("libdolphin_definitely_missing_999.so").is_none());
 }
 
 #[test]
@@ -203,8 +203,8 @@ fn cli_runinprefix_bootstraps_prefix_and_skips_game_rules_and_steam_shim() {
 
     std::fs::create_dir_all(runner.join("files/bin")).unwrap();
     std::fs::write(
-        runner.join("hyperx-native.json"),
-        r#"{"schema_version":1,"runner_mode":"native","requires_steamrt":false,"name":"HyperX-Proton","version":"v1","arch":"x86_64"}"#,
+        runner.join("dolphin-native.json"),
+        r#"{"schema_version":1,"runner_mode":"native","requires_steamrt":false,"name":"Dolphin Proton","version":"v1","arch":"x86_64"}"#,
     ).unwrap();
     for (rel, content) in [
         ("files/lib/dxvk/x86_64-windows/d3d11.dll", b"STD11".as_slice()),
@@ -224,14 +224,14 @@ fn cli_runinprefix_bootstraps_prefix_and_skips_game_rules_and_steam_shim() {
     std::fs::write(&ws_stub, "#!/usr/bin/env bash\necho \"ws:$*\" >> \"$TEST_CALL_LOG\"\n").unwrap();
     std::fs::set_permissions(&ws_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_hyperx-proton");
+    let bin = env!("CARGO_BIN_EXE_dolphin-proton");
     // Even if invoked with StarRail.exe, runinprefix must NOT prepend steam.exe shim
     let st = Command::new(bin)
         .args(["runinprefix", "/tmp/HSR/StarRail.exe", "--helper"])
-        .env("HYPERX_PROTON_ROOT", &runner)
+        .env("DOLPHIN_PROTON_ROOT", &runner)
         .env("STEAM_COMPAT_DATA_PATH", &compat)
-        .env("HYPERX_PROTON_RULES_DIR", &rules_dir)
-        .env("HYPERX_PROTON_NO_GPU_PROBE", "1")
+        .env("DOLPHIN_PROTON_RULES_DIR", &rules_dir)
+        .env("DOLPHIN_PROTON_NO_GPU_PROBE", "1")
         .env("TEST_CALL_LOG", &log_file)
         .status()
         .unwrap();
@@ -246,8 +246,8 @@ fn cli_runinprefix_bootstraps_prefix_and_skips_game_rules_and_steam_shim() {
     // Doctor reports host:glibc
     let doc = Command::new(bin)
         .arg("doctor")
-        .env("HYPERX_PROTON_ROOT", &runner)
-        .env("HYPERX_PROTON_RULES_DIR", &rules_dir)
+        .env("DOLPHIN_PROTON_ROOT", &runner)
+        .env("DOLPHIN_PROTON_RULES_DIR", &rules_dir)
         .output()
         .unwrap();
     let out = String::from_utf8_lossy(&doc.stdout);
@@ -292,15 +292,15 @@ git commit -m "feat(portability): use dlopen/dlinfo and glibc floor in doctor, a
 
 **Interfaces:**
 - Produces:
-  - Default `HYPERX_MARCH="x86-64"` di `scripts/common.sh` dan `packaging/arch/PKGBUILD`.
-  - `scripts/build-wine.sh`: `CFLAGS="-O2 -march=${HYPERX_MARCH} -mtune=generic -pipe"`, `CXXFLAGS` sama, tambah `--without-ffmpeg --without-unwind`, stamp key `wine:${WINE_REF}:${HYPERX_MARCH}:portable-v1:${PATCH_HASH}`.
+  - Default `DOLPHIN_MARCH="x86-64"` di `scripts/common.sh` dan `packaging/arch/PKGBUILD`.
+  - `scripts/build-wine.sh`: `CFLAGS="-O2 -march=${DOLPHIN_MARCH} -mtune=generic -pipe"`, `CXXFLAGS` sama, tambah `--without-ffmpeg --without-unwind`, stamp key `wine:${WINE_REF}:${DOLPHIN_MARCH}:portable-v1:${PATCH_HASH}`.
   - `$RUNNER_DIR/compatibilitytool.vdf` dan `$RUNNER_DIR/toolmanifest.vdf` (dengan `commandline = "/proton %verb%"`, tanpa `require_tool_appid`).
-  - `scripts/install-local.sh [--target hyperx|steam|heroic]` (default `hyperx`, `steam` → `${XDG_DATA_HOME:-$HOME/.local/share}/Steam/compatibilitytools.d/$HYPERX_PROTON_VERSION`, `heroic` → `${XDG_CONFIG_HOME:-$HOME/.config}/heroic/tools/proton/$HYPERX_PROTON_VERSION`).
+  - `scripts/install-local.sh [--target dolphin|steam|heroic]` (default `dolphin`, `steam` → `${XDG_DATA_HOME:-$HOME/.local/share}/Steam/compatibilitytools.d/$DOLPHIN_PROTON_VERSION`, `heroic` → `${XDG_CONFIG_HOME:-$HOME/.config}/heroic/tools/proton/$DOLPHIN_PROTON_VERSION`).
 
 - [ ] **Step 1: Perbarui `tests/packaging_smoke.sh` lebih dulu (TDD) agar memverifikasi `compatibilitytool.vdf`, `toolmanifest.vdf`, dan larangan `require_tool_appid`**
 
 Tambahkan di `tests/packaging_smoke.sh`:
-- Cek `$RUNNER_DIR/compatibilitytool.vdf` ada dan mengandung `$HYPERX_PROTON_VERSION`.
+- Cek `$RUNNER_DIR/compatibilitytool.vdf` ada dan mengandung `$DOLPHIN_PROTON_VERSION`.
 - Cek `$RUNNER_DIR/toolmanifest.vdf` ada, mengandung `"/proton %verb%"`, dan **tidak** mengandung `require_tool_appid`.
 
 - [ ] **Step 2: Jalankan `bash tests/packaging_smoke.sh` untuk memastikan gagal**
@@ -317,10 +317,10 @@ Expected: FAIL karena VDF belum dihasilkan `package-runner.sh`.
     {
       "compat_tools"
       {
-        "$HYPERX_PROTON_VERSION"
+        "$DOLPHIN_PROTON_VERSION"
         {
           "install_path" "."
-          "display_name" "HyperX-Proton ($HYPERX_PROTON_VERSION)"
+          "display_name" "Dolphin Proton ($DOLPHIN_PROTON_VERSION)"
           "from_oslist"  "windows"
           "to_oslist"    "linux"
         }
@@ -373,8 +373,8 @@ Sertakan secara rapi dan terstruktur:
      - **Minimum (Vulkan 1.1/1.2 → auto-fallback DXVK-Sarek `v1.14.1`):** GPU lawas AMD GCN/Polaris, Intel HD/UHD Gen 7–10, atau NVIDIA Kepler/Maxwell/Pascal dengan driver Vulkan 1.1/1.2.
    - **RAM & Storage:** Minimum 8 GB RAM; Rekomendasi 16 GB+ RAM & SSD/NVMe (Btrfs mendukung zero-copy `FICLONE` reflink prefix sync).
 3. **Dependensi Library Host per Distro:** Perintah install paket ringkas untuk Arch, Fedora, Ubuntu/Debian, dan openSUSE (tanpa `steam-runtime` maupun `vulkaninfo`).
-4. **Instalasi Lintas Launcher:** `HyperX-Launcher` (`./scripts/install-local.sh`), `Steam` (`--target steam`), `Heroic` (`--target heroic`), serta path manual `Lutris`.
-5. **Environment Controls & Custom Game Rules JSON:** Daftar env opt-in/opt-out utama + contoh singkat `~/.config/hyperx-proton/rules/my-game.json`.
+4. **Instalasi Lintas Launcher:** `Dolphin Launcher` (`./scripts/install-local.sh`), `Steam` (`--target steam`), `Heroic` (`--target heroic`), serta path manual `Lutris`.
+5. **Environment Controls & Custom Game Rules JSON:** Daftar env opt-in/opt-out utama + contoh singkat `~/.config/dolphin-proton/rules/my-game.json`.
 
 - [ ] **Step 2: Verifikasi markdown & commit**
 
@@ -393,7 +393,7 @@ git commit -m "docs(readme): document universal system requirements, distro pack
 
 **Interfaces:**
 - Consumes: seluruh perubahan Task 1–4.
-- Produces: runner universal `x86-64` bebas `libav*`/`libunwind*` terpasang di `~/.local/share/hyperx-launcher/runners/HyperX-Proton/current`.
+- Produces: runner universal `x86-64` bebas `libav*`/`libunwind*` terpasang di `~/.local/share/dolphin-launcher/runners/Dolphin Proton/current`.
 
 - [ ] **Step 1: Rebuild Rust release binary dan Wine universal (`x86-64`, `--without-ffmpeg --without-unwind`)**
 
@@ -411,7 +411,7 @@ Run:
 ./scripts/package-runner.sh
 ./scripts/install-local.sh
 ```
-Expected: `dist/hyperx-proton-11.0-20261125` memiliki `hyperx-native.json`, `compatibilitytool.vdf`, dan `toolmanifest.vdf`; terpasang di `~/.local/share/hyperx-launcher/runners/HyperX-Proton/current`.
+Expected: `dist/dolphin-proton-11.0-20261125` memiliki `dolphin-native.json`, `compatibilitytool.vdf`, dan `toolmanifest.vdf`; terpasang di `~/.local/share/dolphin-launcher/runners/Dolphin Proton/current`.
 
 - [ ] **Step 3: Verifikasi menyeluruh (ELF SONAME audit, `cargo test`, `packaging_smoke.sh`, dan live `proton doctor`)**
 
@@ -419,7 +419,7 @@ Run:
 ```bash
 cargo test
 bash tests/packaging_smoke.sh
-RUNNER="$HOME/.local/share/hyperx-launcher/runners/HyperX-Proton/current"
+RUNNER="$HOME/.local/share/dolphin-launcher/runners/Dolphin Proton/current"
 # 1. Confirm ZERO fragile distro SONAMEs across all Wine binaries & Unix .so
 for f in "$RUNNER/files/bin/wine" "$RUNNER/files/bin/wineserver" "$RUNNER/files/lib/wine/x86_64-unix/"*; do
     [[ -f "$f" ]] && readelf -d "$f" 2>/dev/null | grep '(NEEDED)' | sed -E 's/.*\[(.*)\]/\1/'
@@ -429,7 +429,7 @@ rm -f /tmp/hx-wine-needed.txt
 # 2. Confirm live proton doctor & VDF metadata
 "$RUNNER/proton" version
 "$RUNNER/proton" doctor
-ls -l "$RUNNER/compatibilitytool.vdf" "$RUNNER/toolmanifest.vdf" "$RUNNER/hyperx-native.json"
+ls -l "$RUNNER/compatibilitytool.vdf" "$RUNNER/toolmanifest.vdf" "$RUNNER/dolphin-native.json"
 ```
 Expected:
 - `cargo test`: 100% PASS, 0 warning.

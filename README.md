@@ -1,4 +1,4 @@
-# HyperX-Proton
+# Dolphin Proton
 
 Pure native, universal `x86-64` Proton runner built in Rust for Linux (`glibc >= 2.38`), running directly on the host without `steam-runtime` / `pressure-vessel` or `umu-launcher`.
 
@@ -7,9 +7,9 @@ Pure native, universal `x86-64` Proton runner built in Rust for Linux (`glibc >=
 - **Universal `x86-64` & Clean Host Linkage:** Built with `-march=x86-64 -mtune=generic` (no AVX2 or generation-specific CPU instructions required) and Wine configured `--without-ffmpeg --without-unwind` so media uses host GStreamer (`libgstreamer-1.0.so.0`) and unwinding uses standard `libgcc_s.so.1`.
 - **DirectX 12 & Graphics:** `d3d12.dll` / `d3d12core.dll` via VKD3D-Proton `v3.1`, DX11/DXGI via DXVK `v3.1.1`, and opt-in NVAPI (`dxvk-nvapi` `v0.9.3` via `PROTON_ENABLE_NVAPI=1`) — without overriding host GPU driver or shader cache defaults.
 - **3-Tier Kernel Sync:** Automatic runtime detection in priority order: `ntsync` (`/dev/ntsync`) → `fsync` (`futex_waitv`) → `esync` (`WINEESYNC=1`), with plain `wineserver` sync as final fallback.
-- **Native Game Rule Engine:** Built-in rules (Wuthering Waves, Honkai: Star Rail, Genshin Impact, Zenless Zone Zero) with conditional `steam.exe` shim and drop-in user JSON rules (`$XDG_CONFIG_HOME/hyperx-proton/rules/*.json`).
+- **Native Game Rule Engine:** Built-in rules (Wuthering Waves, Honkai: Star Rail, Genshin Impact, Zenless Zone Zero) with conditional `steam.exe` shim and drop-in user JSON rules (`$XDG_CONFIG_HOME/dolphin-proton/rules/*.json`).
 - **Steam Scout & Prefix Compatibility:** Automatically sanitizes injected `steam-runtime` / `ubuntu12_*` `LD_LIBRARY_PATH` entries (preserving `LD_PRELOAD` for overlays/MangoHud), supports `proton runinprefix` for redistributables and prefix helpers (`protontricks`, Winecfg/Winetricks), and guards prefix DLL sync with `flock` (using Btrfs `FICLONE` reflink when available).
-- **Upstream Pins:** Single source of truth in [`versions.env`](versions.env) (`hyperx-proton-11.0-20261126`).
+- **Upstream Pins:** Single source of truth in [`versions.env`](versions.env) (`dolphin-proton-11.0-20261129`).
 
 ## System Requirements
 
@@ -59,10 +59,10 @@ No `steam-runtime` or `vulkaninfo` is required. Install the host Vulkan loader, 
 
 After building and packaging (`./scripts/build.sh && ./scripts/package-runner.sh`), install to your preferred launcher:
 
-- **HyperX-Launcher (default):**
+- **Dolphin Launcher (default):**
   ```bash
   ./scripts/install-local.sh
-  # Installs to ~/.local/share/hyperx-launcher/runners/HyperX-Proton/current
+  # Installs to ~/.local/share/dolphin-launcher/runners/Dolphin-Proton/current
   ```
 
 - **Steam:**
@@ -70,7 +70,7 @@ After building and packaging (`./scripts/build.sh && ./scripts/package-runner.sh
   ./scripts/install-local.sh --target steam
   # Or extract the release tarball into ~/.local/share/Steam/compatibilitytools.d/
   ```
-  `package-runner.sh` generates `compatibilitytool.vdf` and `toolmanifest.vdf` (without `require_tool_appid`) so Steam can launch games directly with HyperX-Proton and run redistributables via `proton runinprefix`.
+  `package-runner.sh` generates `compatibilitytool.vdf` and `toolmanifest.vdf` (without `require_tool_appid`) so Steam can launch games directly with Dolphin Proton and run redistributables via `proton runinprefix`.
 
 - **Heroic Games Launcher:**
   ```bash
@@ -79,7 +79,7 @@ After building and packaging (`./scripts/build.sh && ./scripts/package-runner.sh
   ```
 
 - **Lutris:**
-  Extract the packaged runner directory (`dist/hyperx-proton-11.0-20261126`) into `~/.local/share/lutris/runners/wine/`.
+  Extract the packaged runner directory (`dist/dolphin-proton-11.0-20261129`) into `~/.local/share/lutris/runners/wine/`.
 
 ## Environment Variables & Custom JSON Rules
 
@@ -92,14 +92,14 @@ After building and packaging (`./scripts/build.sh && ./scripts/package-runner.sh
 | `PROTON_NO_ESYNC=1` | Disable `WINEESYNC` (falls back to plain `wineserver` sync if `ntsync`/`fsync` are also disabled) |
 | `PROTON_ENABLE_NVAPI=1` | Enable `dxvk-nvapi` (`nvapi64.dll`) |
 | `PROTON_ENABLE_WAYLAND=1` | Enable native Wine Wayland driver (`DISPLAY` unset) |
-| `HYPERX_PROTON_NO_RULES=1` | Disable built-in and custom game rules |
-| `HYPERX_PROTON_RULES_DIR` | Override custom rules directory (default: `$XDG_CONFIG_HOME/hyperx-proton/rules`) |
-| `HYPERX_PROTON_NO_STEAM_SHIM=1` / `HYPERX_PROTON_FORCE_STEAM_SHIM=1` | Force-disable or force-enable the conditional `steam.exe` shim |
-| `HYPERX_PROTON_KEEP_STEAM_RUNTIME_LD=1` | Opt out of `steam-runtime` `LD_LIBRARY_PATH` sanitization |
+| `DOLPHIN_PROTON_NO_RULES=1` | Disable built-in and custom game rules |
+| `DOLPHIN_PROTON_RULES_DIR` | Override custom rules directory (default: `$XDG_CONFIG_HOME/dolphin-proton/rules`) |
+| `DOLPHIN_PROTON_NO_STEAM_SHIM=1` / `DOLPHIN_PROTON_FORCE_STEAM_SHIM=1` | Force-disable or force-enable the conditional `steam.exe` shim |
+| `DOLPHIN_PROTON_KEEP_STEAM_RUNTIME_LD=1` | Opt out of `steam-runtime` `LD_LIBRARY_PATH` sanitization |
 
-### Custom Game Rules (`~/.config/hyperx-proton/rules/my-game.json`)
+### Custom Game Rules (`~/.config/dolphin-proton/rules/my-game.json`)
 
-Drop a single rule object or a JSON array of rule objects into `~/.config/hyperx-proton/rules/*.json`:
+Drop a single rule object or a JSON array of rule objects into `~/.config/dolphin-proton/rules/*.json`:
 
 ```json
 {
@@ -134,12 +134,12 @@ cargo test
 # Build all components locally (with ccache & stamp cache)
 ./scripts/build.sh
 
-# Package runner tarball + hyperx-native.json + Steam/Heroic VDF metadata
+# Package runner tarball + dolphin-native.json + Steam/Heroic VDF metadata
 ./scripts/package-runner.sh
 
-# Install locally (hyperx | steam | heroic)
+# Install locally (dolphin | steam | heroic)
 ./scripts/install-local.sh
 
 # Run cross-distro host & runner diagnostics
-~/.local/share/hyperx-launcher/runners/HyperX-Proton/current/proton doctor
+~/.local/share/dolphin-launcher/runners/Dolphin-Proton/current/proton doctor
 ```

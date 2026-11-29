@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
-use hyperx_proton::config::{load_manifest, resolve_prefix_layout};
-use hyperx_proton::dll_overrides::merge_dll_overrides_with_extras;
+use dolphin_proton::config::{load_manifest, resolve_prefix_layout};
+use dolphin_proton::dll_overrides::merge_dll_overrides_with_extras;
 
 #[test]
 fn resolve_prefix_prefers_compat_data_pfx_over_flat_wineprefix() {
@@ -17,7 +17,7 @@ fn resolve_prefix_prefers_compat_data_pfx_over_flat_wineprefix() {
     );
     assert_eq!(
         layout.lock_file,
-        Path::new("/tmp/prefixes/SHARED/.hyperx-proton.lock")
+        Path::new("/tmp/prefixes/SHARED/.dolphin-proton.lock")
     );
 }
 
@@ -29,7 +29,7 @@ fn resolve_prefix_falls_back_to_standalone_wineprefix_with_internal_lock() {
     assert!(layout.compat_data_dir.is_none());
     assert_eq!(
         layout.lock_file,
-        Path::new("/tmp/custom_pfx/.hyperx-proton.lock")
+        Path::new("/tmp/custom_pfx/.dolphin-proton.lock")
     );
 }
 
@@ -43,16 +43,16 @@ fn resolve_prefix_errors_when_both_unset() {
 fn load_manifest_validates_native_mode_and_rejects_non_native() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(
-        dir.path().join("hyperx-native.json"),
-        r#"{"schema_version":1,"runner_mode":"native","requires_steamrt":false,"name":"HyperX-Proton","version":"hyperx-proton-11.0-20261125","arch":"x86_64"}"#,
+        dir.path().join("dolphin-native.json"),
+        r#"{"schema_version":1,"runner_mode":"native","requires_steamrt":false,"name":"Dolphin Proton","version":"dolphin-proton-11.0-20261125","arch":"x86_64"}"#,
     )
     .unwrap();
     let m = load_manifest(dir.path()).expect("valid native manifest");
-    assert_eq!(m.version, "hyperx-proton-11.0-20261125");
+    assert_eq!(m.version, "dolphin-proton-11.0-20261125");
     assert!(!m.requires_steamrt);
 
     fs::write(
-        dir.path().join("hyperx-native.json"),
+        dir.path().join("dolphin-native.json"),
         r#"{"schema_version":1,"runner_mode":"steamrt","requires_steamrt":true,"name":"Other","version":"1.0","arch":"x86_64"}"#,
     )
     .unwrap();

@@ -1,5 +1,5 @@
 /*
- * Minimal native Windows launcher shim (steam.exe) for HyperX-Proton.
+ * Minimal native Windows launcher shim (steam.exe) for Dolphin Proton.
  *
  * Some game anti-cheat modules (e.g. HoYoverse HoYoProtect / MHYPBase) check
  * that the game process was spawned by steam.exe on Linux/Proton. This tiny

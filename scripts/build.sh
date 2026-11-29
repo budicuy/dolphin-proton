@@ -37,7 +37,7 @@ check_tools() {
 
 build_rust() {
     check_tools cargo
-    echo "[rust] building hyperx-proton (release)"
+    echo "[rust] building dolphin-proton (release)"
     (cd "$REPO_ROOT" && cargo build --release)
 }
 

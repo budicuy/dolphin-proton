@@ -1,20 +1,20 @@
-# HyperX-Proton Fase 2 Implementation Plan
+# Dolphin Proton Fase 2 Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Menjadikan `HyperX-Proton` kompatibel lintas hardware (**AMD, Intel, NVIDIA**, Vulkan `1.1/1.2` hingga `1.4`) melalui probing Vulkan native di Rust, bundling & auto-fallback DXVK-Sarek `v1.14.1`, tuning runtime/cache shader per vendor, serta Rust native game rule engine dengan conditional `steam.exe` shim.
+**Goal:** Menjadikan `Dolphin Proton` kompatibel lintas hardware (**AMD, Intel, NVIDIA**, Vulkan `1.1/1.2` hingga `1.4`) melalui probing Vulkan native di Rust, bundling & auto-fallback DXVK-Sarek `v1.14.1`, tuning runtime/cache shader per vendor, serta Rust native game rule engine dengan conditional `steam.exe` shim.
 
 **Architecture:** Menambahkan modul murni Rust tanpa dependensi crate baru: `src/gpu.rs` (`dlopen("libvulkan.so.1")` + fungsi seleksi GPU/DXVK murni), `src/rules.rs` (built-in rules + drop-in custom JSON + komposisi multi-match), serta memperluas `src/dll_overrides.rs`, `src/runtime.rs`, `src/shader_warm.rs`, `src/prefix.rs`, `src/main.rs`, dan `src/doctor.rs` sambil menjaga wrapper backward-compatible. Di sisi build, menambahkan `scripts/build-dxvk-sarek.sh` dan mengemas `d3d11.dll` + `dxgi.dll` DXVK-Sarek `v1.14.1` ke `files/lib/dxvk-sarek/x86_64-windows/`.
 
 **Tech Stack:** Rust (edition 2024, `libc`, `serde`, `serde_json`, `tempfile`), Bash build scripts, Meson + Ninja + `x86_64-w64-mingw32-gcc`, DXVK-Sarek `v1.14.1`, Vulkan C ABI (`libvulkan.so.1`).
 
-**Spec:** `docs/superpowers/specs/2026-11-26-hyperx-proton-phase2-design.md`
+**Spec:** `docs/superpowers/specs/2026-11-26-dolphin-proton-phase2-design.md`
 
 ## Global Constraints
 
 - Nol crate baru di `Cargo.toml` (hanya `libc`, `serde`, `serde_json`, dan dev-dep `tempfile`).
 - Nol ketergantungan binary `vulkaninfo`, Python, `steam-runtime`, atau `umu-launcher`.
-- `hyperx-native.json` tetap `schema_version: 1`, `runner_mode: "native"`, `requires_steamrt: false`.
+- `dolphin-native.json` tetap `schema_version: 1`, `runner_mode: "native"`, `requires_steamrt: false`.
 - Bundling grafis tetap ketat DX11 + DX12 (+ opt-in `nvapi64.dll`): **dilarang** mengemas `d3d8.dll`, `d3d9.dll`, `d3d10*.dll`, atau `ddraw.dll`.
 - Seluruh fitur Fase 2 wajib **fail-soft** (tidak pernah menggagalkan launch karena `libvulkan.so.1` absen, host headless, atau file JSON custom korup).
 - Prioritas konfigurasi wajib **User/Launcher Env > Custom Rule > Built-in Rule > Auto-Detected GPU Default**.
@@ -27,7 +27,7 @@
 2. **Custom JSON rule korup & path traversal pada `ensure_files`:** File JSON tidak valid di direktori rules wajib dilewati dengan warning tanpa menggagalkan launch, dan `ensure_files` dengan `..` atau path absolut wajib ditolak (dites di Task 2).
 3. **Presedensi `User > Rule > Defaults` pada `DXVK_CONFIG` dan `WINE_DISABLE_VULKAN_OPWR`:** Rule yang menyetel `WINE_DISABLE_VULKAN_OPWR=0` dan `DXVK_CONFIG="dxgi.maxFrameRate = 60"` wajib mengalahkan default runtime dan tetap mendapat append `dxvk.numCompilerThreads = N`, namun tetap kalah dari env eksplisit user (dites di Task 3).
 4. **Multi-GPU hybrid + `llvmpipe` + `MESA_VK_DEVICE_SELECT` dengan suffix `!`:** `select_primary_gpu` wajib mengabaikan `Cpu` (`llvmpipe`) saat GPU fisik ada, memprioritaskan `Discrete > Integrated`, dan mem-parse `MESA_VK_DEVICE_SELECT=1002:744c!` (case-insensitive, dengan/tanpa `!`) (dites di Task 1).
-5. **Switch backend DXVK `standard ↔ sarek` tanpa `wineboot` ulang:** Menjalankan ulang pada prefix existing dengan backend berbeda wajib mengganti `d3d11.dll` + `dxgi.dll`, memperbarui `.hyperx-proton-dxvk-backend`, mempertahankan `user.reg`/`system.reg`/`drive_c/users/`, dan **tidak** memicu `wineboot -u` (dites di Task 4).
+5. **Switch backend DXVK `standard ↔ sarek` tanpa `wineboot` ulang:** Menjalankan ulang pada prefix existing dengan backend berbeda wajib mengganti `d3d11.dll` + `dxgi.dll`, memperbarui `.dolphin-proton-dxvk-backend`, mempertahankan `user.reg`/`system.reg`/`drive_c/users/`, dan **tidak** memicu `wineboot -u` (dites di Task 4).
 
 ---
 
@@ -56,7 +56,7 @@
 
 ```rust
 use std::collections::BTreeMap;
-use hyperx_proton::gpu::{
+use dolphin_proton::gpu::{
     DxvkBackend, GpuDeviceType, GpuProbeResult, GpuProfile, GpuVendor,
     choose_dxvk_backend, probe_primary_gpu, select_primary_gpu,
 };
@@ -152,7 +152,7 @@ fn choose_dxvk_backend_auto_selects_sarek_for_vulkan_1_2_and_handles_overrides()
 #[test]
 fn probe_primary_gpu_respects_no_probe_env_and_is_fail_soft() {
     let mut env = BTreeMap::new();
-    env.insert("HYPERX_PROTON_NO_GPU_PROBE".to_string(), "1".to_string());
+    env.insert("DOLPHIN_PROTON_NO_GPU_PROBE".to_string(), "1".to_string());
     assert!(matches!(probe_primary_gpu(&env), GpuProbeResult::Unavailable(_)));
 }
 ```
@@ -160,7 +160,7 @@ fn probe_primary_gpu_respects_no_probe_env_and_is_fail_soft() {
 - [ ] **Step 2: Jalankan test untuk memastikan gagal kompilasi (`gpu` belum ada)**
 
 Run: `cargo test --test phase2_multi_gpu_and_rules`
-Expected: FAIL karena `hyperx_proton::gpu` belum terdefinisi.
+Expected: FAIL karena `dolphin_proton::gpu` belum terdefinisi.
 
 - [ ] **Step 3: Implementasikan `src/gpu.rs` dan ekspor `pub mod gpu;` di `src/lib.rs`**
 
@@ -207,7 +207,7 @@ git commit -m "feat(gpu): add native dlopen Vulkan GPU prober and DXVK backend s
     - `pub struct LoadedRules { pub rules: Vec<GameRule>, pub builtin_count: usize, pub custom_count: usize, pub warnings: Vec<String> }`
     - `pub struct RuleEvaluation { pub matched_rule_ids: Vec<String>, pub steam_game_id: Option<String>, pub env: BTreeMap<String, String>, pub dll_overrides: Vec<String>, pub use_steam_shim: Option<bool>, pub dxvk_backend: Option<DxvkBackend>, pub ensure_files: Vec<EnsureFileRule> }`
     - `pub fn builtin_rules() -> Vec<GameRule>` (memuat `wuthering-waves`, `honkai-star-rail`, `genshin-impact`, `zenless-zone-zero`)
-    - `pub fn resolve_custom_rules_dir(host_env: &BTreeMap<String, String>) -> Option<PathBuf>` (single active dir fallback: `HYPERX_PROTON_RULES_DIR` → `XDG_CONFIG_HOME/hyperx-proton/rules` → `HOME/.config/hyperx-proton/rules`)
+    - `pub fn resolve_custom_rules_dir(host_env: &BTreeMap<String, String>) -> Option<PathBuf>` (single active dir fallback: `DOLPHIN_PROTON_RULES_DIR` → `XDG_CONFIG_HOME/dolphin-proton/rules` → `HOME/.config/dolphin-proton/rules`)
     - `pub fn load_rules(host_env: &BTreeMap<String, String>) -> LoadedRules`
     - `pub fn evaluate_rules(rules: &[GameRule], exe_path: &str, host_env: &BTreeMap<String, String>) -> RuleEvaluation`
     - `pub fn should_use_steam_shim(eval: &RuleEvaluation, host_env: &BTreeMap<String, String>, has_steam_shim_file: bool) -> bool`
@@ -216,8 +216,8 @@ git commit -m "feat(gpu): add native dlopen Vulkan GPU prober and DXVK backend s
 - [ ] **Step 1: Tulis failing tests di `tests/phase2_multi_gpu_and_rules.rs` untuk built-in rules, multi-match merge, same-ID replace, corrupt JSON, path traversal, dan conditional `steam.exe` shim**
 
 ```rust
-use hyperx_proton::dll_overrides::merge_dll_overrides_with_extras;
-use hyperx_proton::rules::{
+use dolphin_proton::dll_overrides::merge_dll_overrides_with_extras;
+use dolphin_proton::rules::{
     EnsureFileRule, apply_ensure_files, builtin_rules, evaluate_rules, load_rules,
     should_use_steam_shim,
 };
@@ -240,11 +240,11 @@ fn builtin_rules_match_wuwa_and_hoyoverse_with_conditional_steam_shim() {
     assert!(should_use_steam_shim(&hsr, &empty_env, true));
 
     let mut no_shim = BTreeMap::new();
-    no_shim.insert("HYPERX_PROTON_NO_STEAM_SHIM".to_string(), "1".to_string());
+    no_shim.insert("DOLPHIN_PROTON_NO_STEAM_SHIM".to_string(), "1".to_string());
     assert!(!should_use_steam_shim(&hsr, &no_shim, true));
 
     let mut force_shim = BTreeMap::new();
-    force_shim.insert("HYPERX_PROTON_FORCE_STEAM_SHIM".to_string(), "1".to_string());
+    force_shim.insert("DOLPHIN_PROTON_FORCE_STEAM_SHIM".to_string(), "1".to_string());
     assert!(should_use_steam_shim(&wuwa, &force_shim, true));
 
     // Unknown game does NOT trigger steam shim by default
@@ -287,7 +287,7 @@ fn custom_rules_support_multi_match_merge_same_id_replace_and_corrupt_json_fail_
     std::fs::write(rules_dir.join("03-broken.json"), "{ invalid json").unwrap();
 
     let mut env = BTreeMap::new();
-    env.insert("HYPERX_PROTON_RULES_DIR".to_string(), rules_dir.display().to_string());
+    env.insert("DOLPHIN_PROTON_RULES_DIR".to_string(), rules_dir.display().to_string());
 
     let loaded = load_rules(&env);
     assert_eq!(loaded.builtin_count, 4);
@@ -352,7 +352,7 @@ Expected: FAIL karena `src/rules.rs` dan `merge_dll_overrides_with_extras` belum
 
 Catatan detail implementasi:
 - Di `src/rules.rs`, saat mengomposisi `dll_overrides` dari beberapa rule yang cocok (built-in lebih dulu, custom lebih akhir), susun hasil `RuleEvaluation.dll_overrides` dengan **urutan prioritas tertinggi dulu** (custom sebelum built-in) sehingga `merge_dll_overrides_with_extras` (first-seen-wins) selalu memenangkan `user > custom rule > built-in rule > BASE_OVERRIDES`.
-- Jika `HYPERX_PROTON_NO_RULES=1`, `evaluate_rules` langsung mengembalikan `RuleEvaluation::default()`.
+- Jika `DOLPHIN_PROTON_NO_RULES=1`, `evaluate_rules` langsung mengembalikan `RuleEvaluation::default()`.
 - Untuk validasi path di `apply_ensure_files`, tolak path apa pun yang `is_absolute()` atau mengandung komponen `Component::ParentDir` atau `Component::RootDir`.
 
 - [ ] **Step 4: Jalankan seluruh test untuk memastikan lulus**
@@ -389,14 +389,14 @@ git commit -m "feat(rules): add native Rust game rule engine and layered DLL ove
 - [ ] **Step 1: Tulis failing tests di `tests/phase2_multi_gpu_and_rules.rs` untuk AMD/Intel/NVIDIA env tuning, NVAPI guard, `User > Rule > Defaults`, dan Mesa shader pre-warm**
 
 ```rust
-use hyperx_proton::config::resolve_prefix_layout;
-use hyperx_proton::rules::RuleEvaluation;
-use hyperx_proton::runtime::build_runtime_env_with_context;
-use hyperx_proton::shader_warm::{collect_shader_cache_dirs_for_vendor, prewarm_shader_cache_dirs};
+use dolphin_proton::config::resolve_prefix_layout;
+use dolphin_proton::rules::RuleEvaluation;
+use dolphin_proton::runtime::build_runtime_env_with_context;
+use dolphin_proton::shader_warm::{collect_shader_cache_dirs_for_vendor, prewarm_shader_cache_dirs};
 
 #[test]
 fn runtime_env_applies_vendor_specific_cache_and_blocks_nvapi_on_amd_intel() {
-    let runner = std::path::Path::new("/opt/hyperx-proton");
+    let runner = std::path::Path::new("/opt/dolphin-proton");
     let layout = resolve_prefix_layout(Some(std::path::Path::new("/tmp/SHARED")), None).unwrap();
 
     let mut host_env = BTreeMap::new();
@@ -415,9 +415,9 @@ fn runtime_env_applies_vendor_specific_cache_and_blocks_nvapi_on_amd_intel() {
     assert!(!rt_intel.nvapi_enabled);
     assert_eq!(rt_intel.env.get("MESA_SHADER_CACHE_MAX_SIZE").map(String::as_str), Some("2G"));
 
-    // HYPERX_PROTON_FORCE_NVAPI=1 overrides vendor guard
+    // DOLPHIN_PROTON_FORCE_NVAPI=1 overrides vendor guard
     let mut force_env = host_env.clone();
-    force_env.insert("HYPERX_PROTON_FORCE_NVAPI".to_string(), "1".to_string());
+    force_env.insert("DOLPHIN_PROTON_FORCE_NVAPI".to_string(), "1".to_string());
     let rt_forced = build_runtime_env_with_context(runner, &layout, &force_env, true, &amd, &RuleEvaluation::default());
     assert!(rt_forced.nvapi_enabled);
     assert!(rt_forced.env.get("WINEDLLOVERRIDES").unwrap().contains("nvapi64=n"));
@@ -433,7 +433,7 @@ fn runtime_env_applies_vendor_specific_cache_and_blocks_nvapi_on_amd_intel() {
 
 #[test]
 fn runtime_env_respects_user_over_rule_over_defaults_for_dxvk_config_and_opwr() {
-    let runner = std::path::Path::new("/opt/hyperx-proton");
+    let runner = std::path::Path::new("/opt/dolphin-proton");
     let layout = resolve_prefix_layout(Some(std::path::Path::new("/tmp/SHARED")), None).unwrap();
     let nv = GpuProbeResult::Detected(mock_gpu(0x10DE, 0x21C4, "GTX 1660 SUPER", GpuDeviceType::Discrete, 1, 4));
 
@@ -529,7 +529,7 @@ git commit -m "feat(runtime): add vendor-aware AMD/Intel/NVIDIA tuning, NVAPI gu
 - [ ] **Step 1: Tulis failing tests di `tests/phase2_multi_gpu_and_rules.rs` untuk backend switch tanpa `wineboot`, pembersihan stale `nvapi64.dll`, CLI WuWa vs HSR shim, dan `proton doctor`**
 
 ```rust
-use hyperx_proton::prefix::{prefix_needs_wineboot, sync_prefix_dlls_with_options};
+use dolphin_proton::prefix::{prefix_needs_wineboot, sync_prefix_dlls_with_options};
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
@@ -570,7 +570,7 @@ fn prefix_switches_dxvk_backend_without_wineboot_and_removes_stale_nvapi() {
     assert!(!r2.needs_wineboot);
     assert_eq!(std::fs::read(pfx.join("drive_c/windows/system32/d3d11.dll")).unwrap(), b"SAREK_D3D11");
     assert!(!pfx.join("drive_c/windows/system32/nvapi64.dll").exists());
-    assert_eq!(std::fs::read_to_string(pfx.join(".hyperx-proton-dxvk-backend")).unwrap().trim(), "sarek");
+    assert_eq!(std::fs::read_to_string(pfx.join(".dolphin-proton-dxvk-backend")).unwrap().trim(), "sarek");
     assert_eq!(std::fs::read_to_string(pfx.join("user.reg")).unwrap(), "KEEP_USER");
 
     // Repeating with same backend is idempotent
@@ -590,8 +590,8 @@ fn cli_launches_wuwa_without_steam_shim_and_hsr_with_steam_shim_and_doctor_repor
     // Minimal stub runner with dxvk, dxvk-sarek, vkd3d, steam.exe shim
     std::fs::create_dir_all(runner.join("files/bin")).unwrap();
     std::fs::write(
-        runner.join("hyperx-native.json"),
-        r#"{"schema_version":1,"runner_mode":"native","requires_steamrt":false,"name":"HyperX-Proton","version":"v1","arch":"x86_64"}"#,
+        runner.join("dolphin-native.json"),
+        r#"{"schema_version":1,"runner_mode":"native","requires_steamrt":false,"name":"Dolphin Proton","version":"v1","arch":"x86_64"}"#,
     ).unwrap();
     for (rel, content) in [
         ("files/lib/dxvk/x86_64-windows/d3d11.dll", b"STD11".as_slice()),
@@ -621,13 +621,13 @@ fn cli_launches_wuwa_without_steam_shim_and_hsr_with_steam_shim_and_doctor_repor
     let wuwa_exe = wuwa_dir.join("Client-Win64-Shipping.exe");
     std::fs::write(&wuwa_exe, b"pe").unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_hyperx-proton");
+    let bin = env!("CARGO_BIN_EXE_dolphin-proton");
     let st1 = Command::new(bin)
         .args(["run", wuwa_exe.to_str().unwrap()])
-        .env("HYPERX_PROTON_ROOT", &runner)
+        .env("DOLPHIN_PROTON_ROOT", &runner)
         .env("STEAM_COMPAT_DATA_PATH", &compat)
-        .env("HYPERX_PROTON_RULES_DIR", &rules_dir)
-        .env("HYPERX_PROTON_NO_GPU_PROBE", "1")
+        .env("DOLPHIN_PROTON_RULES_DIR", &rules_dir)
+        .env("DOLPHIN_PROTON_NO_GPU_PROBE", "1")
         .env("TEST_CALL_LOG", &log_file)
         .status()
         .unwrap();
@@ -637,10 +637,10 @@ fn cli_launches_wuwa_without_steam_shim_and_hsr_with_steam_shim_and_doctor_repor
     // Launch HSR -> MUST prepend C:\windows\system32\steam.exe
     let st2 = Command::new(bin)
         .args(["run", "/tmp/HSR/StarRail.exe"])
-        .env("HYPERX_PROTON_ROOT", &runner)
+        .env("DOLPHIN_PROTON_ROOT", &runner)
         .env("STEAM_COMPAT_DATA_PATH", &compat)
-        .env("HYPERX_PROTON_RULES_DIR", &rules_dir)
-        .env("HYPERX_PROTON_NO_GPU_PROBE", "1")
+        .env("DOLPHIN_PROTON_RULES_DIR", &rules_dir)
+        .env("DOLPHIN_PROTON_NO_GPU_PROBE", "1")
         .env("TEST_CALL_LOG", &log_file)
         .status()
         .unwrap();
@@ -654,8 +654,8 @@ fn cli_launches_wuwa_without_steam_shim_and_hsr_with_steam_shim_and_doctor_repor
     // Doctor reports Phase 2 checks
     let doc = Command::new(bin)
         .arg("doctor")
-        .env("HYPERX_PROTON_ROOT", &runner)
-        .env("HYPERX_PROTON_RULES_DIR", &rules_dir)
+        .env("DOLPHIN_PROTON_ROOT", &runner)
+        .env("DOLPHIN_PROTON_RULES_DIR", &rules_dir)
         .output()
         .unwrap();
     let out = String::from_utf8_lossy(&doc.stdout);
@@ -675,10 +675,10 @@ Expected: FAIL.
 
 - Di `src/prefix.rs`:
   - `target_prefix_files(runner_root, enable_nvapi, dxvk_backend)` mengambil `d3d11.dll` + `dxgi.dll` dari `dxvk_backend.rel_dll_dir()`.
-  - Cek stamp `.hyperx-proton-dxvk-backend`; bila berbeda dari `dxvk_backend.as_str()`, lakukan re-copy DLL dan tulis stamp baru.
+  - Cek stamp `.dolphin-proton-dxvk-backend`; bila berbeda dari `dxvk_backend.as_str()`, lakukan re-copy DLL dan tulis stamp baru.
   - Bila `!enable_nvapi` dan `drive_c/windows/system32/nvapi64.dll` ada, hapus file tersebut (`remove_existing_if_present`).
 - Di `src/main.rs`:
-  - Panggil `probe_primary_gpu(&host_env)`, `load_rules(&host_env)`, `evaluate_rules(&loaded.rules, exe, &host_env)`, `choose_dxvk_backend(&gpu_probe, host_env.get("HYPERX_PROTON_DXVK_BACKEND").map(String::as_str), rule_eval.dxvk_backend, is_sarek_bundled(runner_root))`.
+  - Panggil `probe_primary_gpu(&host_env)`, `load_rules(&host_env)`, `evaluate_rules(&loaded.rules, exe, &host_env)`, `choose_dxvk_backend(&gpu_probe, host_env.get("DOLPHIN_PROTON_DXVK_BACKEND").map(String::as_str), rule_eval.dxvk_backend, is_sarek_bundled(runner_root))`.
   - Cetak warning dari `loaded.warnings` dan `dxvk_sel.warning` ke `eprintln!` (fail-soft).
   - Gunakan `build_runtime_env_with_context`, `sync_prefix_dlls_with_options`, `apply_ensure_files`, `collect_shader_cache_dirs_for_vendor`, dan `should_use_steam_shim`.
 - Di `src/doctor.rs`:
@@ -713,13 +713,13 @@ git commit -m "feat(proton): wire multi-GPU detection, Sarek backend prefix sync
 - Produces:
   - `$STAGE_DIR/dxvk-sarek/x86_64-windows/{d3d11.dll,dxgi.dll}`
   - `$RUNNER_DIR/files/lib/dxvk-sarek/x86_64-windows/{d3d11.dll,dxgi.dll}`
-  - `"dxvk_sarek": "${DXVK_SAREK_REF} (d3d11,dxgi)"` di `hyperx-native.json`
+  - `"dxvk_sarek": "${DXVK_SAREK_REF} (d3d11,dxgi)"` di `dolphin-native.json`
 
 - [ ] **Step 1: Perbarui `tests/packaging_smoke.sh` lebih dulu (TDD) agar memverifikasi `dxvk-sarek` + menolak `ddraw.dll`/`d3d9.dll`**
 
 Tambahkan di `tests/packaging_smoke.sh`:
 - Buat dummy `$STAGE_DIR/dxvk-sarek/x86_64-windows/{d3d11.dll,dxgi.dll,ddraw.dll,d3d9.dll}`.
-- Assert `hyperx-native.json` mengandung `data["components"]["dxvk_sarek"]`.
+- Assert `dolphin-native.json` mengandung `data["components"]["dxvk_sarek"]`.
 - Assert `files/lib/dxvk-sarek/x86_64-windows/{d3d11.dll,dxgi.dll}` ada di `$RUNNER_DIR`.
 - Assert tidak ada `d3d9.dll` maupun `ddraw.dll` di seluruh `$RUNNER_DIR`.
 
@@ -737,7 +737,7 @@ Expected: FAIL karena `package-runner.sh` belum menyalin `dxvk-sarek`.
   ```
 - `scripts/build-dxvk-sarek.sh`: mengikuti `scripts/build-dxvk.sh` (`chmod +x`) dengan `-Denable_ddraw=false -Denable_d3d8=false -Denable_d3d9=false -Denable_d3d10=false -Denable_d3d11=true -Denable_dxgi=true`.
 - `scripts/build.sh`: tambahkan `dxvk-sarek` ke `--help`, target `all`, dan case `dxvk-sarek`.
-- `scripts/package-runner.sh`: buat direktori `files/lib/dxvk-sarek/x86_64-windows`, salin hanya `d3d11.dll` + `dxgi.dll`, dan cantumkan `"dxvk_sarek"` di `hyperx-native.json`.
+- `scripts/package-runner.sh`: buat direktori `files/lib/dxvk-sarek/x86_64-windows`, salin hanya `d3d11.dll` + `dxgi.dll`, dan cantumkan `"dxvk_sarek"` di `dolphin-native.json`.
 - `README.md`: perbarui ringkasan singkat Scope (multi-vendor AMD/Intel/NVIDIA, DXVK-Sarek fallback, Rust rule engine).
 
 - [ ] **Step 4: Jalankan `cargo build --release && bash tests/packaging_smoke.sh`**
@@ -761,7 +761,7 @@ git commit -m "build(dxvk-sarek): bundle DXVK-Sarek v1.14.1 DX11/DXGI fallback i
 
 **Interfaces:**
 - Consumes: seluruh artefak Task 1–5.
-- Produces: runner terpasang mutakhir di `~/.local/share/hyperx-launcher/runners/HyperX-Proton/current` dengan DXVK-Sarek nyata tercompile + seluruh verifikasi lulus.
+- Produces: runner terpasang mutakhir di `~/.local/share/dolphin-launcher/runners/Dolphin Proton/current` dengan DXVK-Sarek nyata tercompile + seluruh verifikasi lulus.
 
 - [ ] **Step 1: Compile DXVK-Sarek `v1.14.1` nyata + rebuild release binary Rust**
 
@@ -779,7 +779,7 @@ Run:
 ./scripts/package-runner.sh
 ./scripts/install-local.sh
 ```
-Expected: `~/.local/share/hyperx-launcher/runners/HyperX-Proton/current` terpasang utuh dengan `dxvk-sarek` + binary `proton` Fase 2.
+Expected: `~/.local/share/dolphin-launcher/runners/Dolphin Proton/current` terpasang utuh dengan `dxvk-sarek` + binary `proton` Fase 2.
 
 - [ ] **Step 3: Verifikasi menyeluruh (`cargo test`, `packaging_smoke.sh`, `proton doctor`, inspeksi PE DLL, dan cek prefix existing aman)**
 
@@ -787,7 +787,7 @@ Run:
 ```bash
 cargo test
 bash tests/packaging_smoke.sh
-RUNNER="$HOME/.local/share/hyperx-launcher/runners/HyperX-Proton/current"
+RUNNER="$HOME/.local/share/dolphin-launcher/runners/Dolphin Proton/current"
 "$RUNNER/proton" version
 "$RUNNER/proton" doctor
 file "$RUNNER/files/lib/dxvk-sarek/x86_64-windows/d3d11.dll" "$RUNNER/files/lib/dxvk-sarek/x86_64-windows/dxgi.dll"

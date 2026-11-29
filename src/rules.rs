@@ -143,7 +143,7 @@ pub fn builtin_rules() -> Vec<GameRule> {
 
 pub fn resolve_custom_rules_dir(host_env: &BTreeMap<String, String>) -> Option<PathBuf> {
     if let Some(dir) = host_env
-        .get("HYPERX_PROTON_RULES_DIR")
+        .get("DOLPHIN_PROTON_RULES_DIR")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     {
@@ -155,14 +155,14 @@ pub fn resolve_custom_rules_dir(host_env: &BTreeMap<String, String>) -> Option<P
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     {
-        return Some(PathBuf::from(xdg).join("hyperx-proton/rules"));
+        return Some(PathBuf::from(xdg).join("dolphin-proton/rules"));
     }
 
     host_env
         .get("HOME")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .map(|home| PathBuf::from(home).join(".config/hyperx-proton/rules"))
+        .map(|home| PathBuf::from(home).join(".config/dolphin-proton/rules"))
 }
 
 pub fn load_rules(host_env: &BTreeMap<String, String>) -> LoadedRules {
@@ -301,7 +301,7 @@ pub fn evaluate_rules(
     host_env: &BTreeMap<String, String>,
 ) -> RuleEvaluation {
     if host_env
-        .get("HYPERX_PROTON_NO_RULES")
+        .get("DOLPHIN_PROTON_NO_RULES")
         .is_some_and(|v| v == "1")
     {
         return RuleEvaluation::default();
@@ -356,13 +356,13 @@ pub fn should_use_steam_shim(
         return false;
     }
     if host_env
-        .get("HYPERX_PROTON_NO_STEAM_SHIM")
+        .get("DOLPHIN_PROTON_NO_STEAM_SHIM")
         .is_some_and(|v| v == "1")
     {
         return false;
     }
     if host_env
-        .get("HYPERX_PROTON_FORCE_STEAM_SHIM")
+        .get("DOLPHIN_PROTON_FORCE_STEAM_SHIM")
         .is_some_and(|v| v == "1")
     {
         return true;

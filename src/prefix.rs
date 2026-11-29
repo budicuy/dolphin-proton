@@ -269,7 +269,7 @@ pub fn prefix_needs_wineboot(
     layout: &PrefixLayout,
     runner_version: &str,
 ) -> bool {
-    let version_stamp_path = layout.wineprefix.join(".hyperx-proton-version");
+    let version_stamp_path = layout.wineprefix.join(".dolphin-proton-version");
     let current_stamp = fs::read_to_string(&version_stamp_path)
         .ok()
         .map(|s| s.trim().to_string());
@@ -301,7 +301,7 @@ pub fn sync_prefix_dlls(
         remove_existing_if_present(&sys32.join("nvapi64.dll"))?;
     }
 
-    let version_stamp_path = layout.wineprefix.join(".hyperx-proton-version");
+    let version_stamp_path = layout.wineprefix.join(".dolphin-proton-version");
     let current_stamp = fs::read_to_string(&version_stamp_path)
         .ok()
         .map(|s| s.trim().to_string());

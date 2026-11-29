@@ -1,6 +1,6 @@
-use hyperx_proton::config::resolve_prefix_layout;
-use hyperx_proton::rules::RuleEvaluation;
-use hyperx_proton::runtime::{
+use dolphin_proton::config::resolve_prefix_layout;
+use dolphin_proton::rules::RuleEvaluation;
+use dolphin_proton::runtime::{
     SyncMode, build_runtime_env_with_sync, resolve_sync_mode,
     sanitize_steam_runtime_ld_library_path,
 };
@@ -45,7 +45,7 @@ fn resolve_sync_mode_falls_back_across_ntsync_fsync_esync_and_plain() {
 
 #[test]
 fn build_runtime_env_with_sync_sets_esync_and_sanitizes_steam_scout_ld_library_path() {
-    let runner = Path::new("/opt/hyperx-proton");
+    let runner = Path::new("/opt/dolphin-proton");
     let layout = resolve_prefix_layout(Some(Path::new("/tmp/SHARED")), None).unwrap();
 
     // 1. No ntsync & no fsync -> WINEESYNC=1; empty SYSTEM_LD_LIBRARY_PATH removes LD_LIBRARY_PATH completely
@@ -167,7 +167,7 @@ fn build_runtime_env_with_sync_sets_esync_and_sanitizes_steam_scout_ld_library_p
     );
 }
 
-use hyperx_proton::doctor::{CheckSeverity, check_glibc_floor, find_host_lib, parse_glibc_version};
+use dolphin_proton::doctor::{CheckSeverity, check_glibc_floor, find_host_lib, parse_glibc_version};
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
@@ -194,7 +194,7 @@ fn glibc_version_parser_and_floor_gating_work_across_distros() {
         libc_found.is_some(),
         "dlopen must resolve libc.so.6 via dynamic linker"
     );
-    assert!(find_host_lib("libhyperx_definitely_missing_999.so").is_none());
+    assert!(find_host_lib("libdolphin_definitely_missing_999.so").is_none());
 }
 
 #[test]
@@ -210,8 +210,8 @@ fn cli_runinprefix_bootstraps_prefix_and_skips_game_rules_and_steam_shim() {
 
     std::fs::create_dir_all(runner.join("files/bin")).unwrap();
     std::fs::write(
-        runner.join("hyperx-native.json"),
-        r#"{"schema_version":1,"runner_mode":"native","requires_steamrt":false,"name":"HyperX-Proton","version":"v1","arch":"x86_64"}"#,
+        runner.join("dolphin-native.json"),
+        r#"{"schema_version":1,"runner_mode":"native","requires_steamrt":false,"name":"Dolphin Proton","version":"v1","arch":"x86_64"}"#,
     )
     .unwrap();
     for (rel, content) in [
@@ -240,13 +240,13 @@ fn cli_runinprefix_bootstraps_prefix_and_skips_game_rules_and_steam_shim() {
     .unwrap();
     std::fs::set_permissions(&ws_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_hyperx-proton");
+    let bin = env!("CARGO_BIN_EXE_dolphin-proton");
     // 1. New prefix with StarRail.exe: must initialize prefix + sync DLLs, must NOT prepend steam.exe shim
     let st = Command::new(bin)
         .args(["runinprefix", "/tmp/HSR/StarRail.exe", "--helper"])
-        .env("HYPERX_PROTON_ROOT", &runner)
+        .env("DOLPHIN_PROTON_ROOT", &runner)
         .env("STEAM_COMPAT_DATA_PATH", &compat)
-        .env("HYPERX_PROTON_RULES_DIR", &rules_dir)
+        .env("DOLPHIN_PROTON_RULES_DIR", &rules_dir)
         .env("TEST_CALL_LOG", &log_file)
         .status()
         .unwrap();
@@ -273,9 +273,9 @@ fn cli_runinprefix_bootstraps_prefix_and_skips_game_rules_and_steam_shim() {
     std::fs::write(&wuwa_exe, b"EXE").unwrap();
     let st2 = Command::new(bin)
         .args(["runinprefix", wuwa_exe.to_str().unwrap(), "--check"])
-        .env("HYPERX_PROTON_ROOT", &runner)
+        .env("DOLPHIN_PROTON_ROOT", &runner)
         .env("STEAM_COMPAT_DATA_PATH", &compat)
-        .env("HYPERX_PROTON_RULES_DIR", &rules_dir)
+        .env("DOLPHIN_PROTON_RULES_DIR", &rules_dir)
         .env("TEST_CALL_LOG", &log_file)
         .status()
         .unwrap();
@@ -298,8 +298,8 @@ fn cli_runinprefix_bootstraps_prefix_and_skips_game_rules_and_steam_shim() {
     // 3. Doctor reports host:glibc and sync tier
     let doc = Command::new(bin)
         .arg("doctor")
-        .env("HYPERX_PROTON_ROOT", &runner)
-        .env("HYPERX_PROTON_RULES_DIR", &rules_dir)
+        .env("DOLPHIN_PROTON_ROOT", &runner)
+        .env("DOLPHIN_PROTON_RULES_DIR", &rules_dir)
         .output()
         .unwrap();
     let out = String::from_utf8_lossy(&doc.stdout);

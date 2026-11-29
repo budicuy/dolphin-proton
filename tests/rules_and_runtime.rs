@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use hyperx_proton::dll_overrides::merge_dll_overrides_with_extras;
-use hyperx_proton::rules::{
+use dolphin_proton::dll_overrides::merge_dll_overrides_with_extras;
+use dolphin_proton::rules::{
     EnsureFileRule, apply_ensure_files, builtin_rules, evaluate_rules, load_rules,
     should_use_steam_shim,
 };
@@ -38,11 +38,11 @@ fn builtin_rules_match_wuwa_and_hoyoverse_with_conditional_steam_shim() {
     assert!(!merged_overrides.contains("jsproxy=n,b"));
 
     let mut no_shim = BTreeMap::new();
-    no_shim.insert("HYPERX_PROTON_NO_STEAM_SHIM".to_string(), "1".to_string());
+    no_shim.insert("DOLPHIN_PROTON_NO_STEAM_SHIM".to_string(), "1".to_string());
     assert!(!should_use_steam_shim(&hsr, &no_shim, true));
 
     let mut force_shim = BTreeMap::new();
-    force_shim.insert("HYPERX_PROTON_FORCE_STEAM_SHIM".to_string(), "1".to_string());
+    force_shim.insert("DOLPHIN_PROTON_FORCE_STEAM_SHIM".to_string(), "1".to_string());
     assert!(should_use_steam_shim(&wuwa, &force_shim, true));
 
     // Unknown game does NOT trigger steam shim by default
@@ -84,7 +84,7 @@ fn custom_rules_support_multi_match_merge_same_id_replace_and_corrupt_json_fail_
     std::fs::write(rules_dir.join("03-broken.json"), "{ invalid json").unwrap();
 
     let mut env = BTreeMap::new();
-    env.insert("HYPERX_PROTON_RULES_DIR".to_string(), rules_dir.display().to_string());
+    env.insert("DOLPHIN_PROTON_RULES_DIR".to_string(), rules_dir.display().to_string());
 
     let loaded = load_rules(&env);
     assert_eq!(loaded.builtin_count, 4);
@@ -138,13 +138,13 @@ fn apply_ensure_files_creates_valid_flag_and_rejects_path_traversal() {
     assert!(!tmp.path().join("abs.flag").exists());
 }
 
-use hyperx_proton::config::resolve_prefix_layout;
-use hyperx_proton::rules::RuleEvaluation;
-use hyperx_proton::runtime::build_runtime_env_with_sync;
+use dolphin_proton::config::resolve_prefix_layout;
+use dolphin_proton::rules::RuleEvaluation;
+use dolphin_proton::runtime::build_runtime_env_with_sync;
 
 #[test]
 fn runtime_env_stays_neutral_and_supports_nvapi_opt_in() {
-    let runner = std::path::Path::new("/opt/hyperx-proton");
+    let runner = std::path::Path::new("/opt/dolphin-proton");
     let layout = resolve_prefix_layout(Some(std::path::Path::new("/tmp/SHARED")), None).unwrap();
 
     let host_env = BTreeMap::new();
@@ -183,23 +183,23 @@ fn runtime_env_stays_neutral_and_supports_nvapi_opt_in() {
     assert!(rt_nvapi.nvapi_enabled);
     assert!(rt_nvapi.env.get("WINEDLLOVERRIDES").unwrap().contains("nvapi64=n"));
 
-    let mut hyperx_nvapi_env = BTreeMap::new();
-    hyperx_nvapi_env.insert("HYPERX_PROTON_NVAPI".to_string(), "1".to_string());
-    let rt_hyperx_nvapi = build_runtime_env_with_sync(
+    let mut dolphin_nvapi_env = BTreeMap::new();
+    dolphin_nvapi_env.insert("DOLPHIN_PROTON_NVAPI".to_string(), "1".to_string());
+    let rt_dolphin_nvapi = build_runtime_env_with_sync(
         runner,
         &layout,
-        &hyperx_nvapi_env,
+        &dolphin_nvapi_env,
         true,
         true,
         &RuleEvaluation::default(),
     );
-    assert!(rt_hyperx_nvapi.nvapi_enabled);
-    assert!(rt_hyperx_nvapi.env.get("WINEDLLOVERRIDES").unwrap().contains("nvapi64=n"));
+    assert!(rt_dolphin_nvapi.nvapi_enabled);
+    assert!(rt_dolphin_nvapi.env.get("WINEDLLOVERRIDES").unwrap().contains("nvapi64=n"));
 }
 
 #[test]
 fn runtime_env_respects_user_over_rule_over_defaults_for_dxvk_config_and_opwr() {
-    let runner = std::path::Path::new("/opt/hyperx-proton");
+    let runner = std::path::Path::new("/opt/dolphin-proton");
     let layout = resolve_prefix_layout(Some(std::path::Path::new("/tmp/SHARED")), None).unwrap();
 
     let mut rule_env = BTreeMap::new();
@@ -239,7 +239,7 @@ fn runtime_env_respects_user_over_rule_over_defaults_for_dxvk_config_and_opwr() 
 fn genshin_impact_rule_enables_wine_timeout_fix_with_user_override() {
     let rules = builtin_rules();
     let empty_env = BTreeMap::new();
-    let runner = std::path::Path::new("/opt/hyperx-proton");
+    let runner = std::path::Path::new("/opt/dolphin-proton");
     let layout = resolve_prefix_layout(Some(std::path::Path::new("/tmp/SHARED")), None).unwrap();
 
     for exe in ["/games/Genshin/GenshinImpact.exe", "/games/YuanShen/YuanShen.exe"] {
@@ -274,7 +274,7 @@ fn genshin_impact_rule_enables_wine_timeout_fix_with_user_override() {
     }
 }
 
-use hyperx_proton::prefix::{prefix_needs_wineboot, sync_prefix_dlls};
+use dolphin_proton::prefix::{prefix_needs_wineboot, sync_prefix_dlls};
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
@@ -327,8 +327,8 @@ fn cli_launches_wuwa_without_steam_shim_and_hsr_with_steam_shim_and_doctor_repor
     // Minimal stub runner with dxvk, vkd3d, steam.exe shim
     std::fs::create_dir_all(runner.join("files/bin")).unwrap();
     std::fs::write(
-        runner.join("hyperx-native.json"),
-        r#"{"schema_version":1,"runner_mode":"native","requires_steamrt":false,"name":"HyperX-Proton","version":"v1","arch":"x86_64"}"#,
+        runner.join("dolphin-native.json"),
+        r#"{"schema_version":1,"runner_mode":"native","requires_steamrt":false,"name":"Dolphin Proton","version":"v1","arch":"x86_64"}"#,
     ).unwrap();
     for (rel, content) in [
         ("files/lib/dxvk/x86_64-windows/d3d11.dll", b"STD11".as_slice()),
@@ -356,12 +356,12 @@ fn cli_launches_wuwa_without_steam_shim_and_hsr_with_steam_shim_and_doctor_repor
     let wuwa_exe = wuwa_dir.join("Client-Win64-Shipping.exe");
     std::fs::write(&wuwa_exe, b"pe").unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_hyperx-proton");
+    let bin = env!("CARGO_BIN_EXE_dolphin-proton");
     let st1 = Command::new(bin)
         .args(["run", wuwa_exe.to_str().unwrap()])
-        .env("HYPERX_PROTON_ROOT", &runner)
+        .env("DOLPHIN_PROTON_ROOT", &runner)
         .env("STEAM_COMPAT_DATA_PATH", &compat)
-        .env("HYPERX_PROTON_RULES_DIR", &rules_dir)
+        .env("DOLPHIN_PROTON_RULES_DIR", &rules_dir)
         .env("TEST_CALL_LOG", &log_file)
         .status()
         .unwrap();
@@ -371,9 +371,9 @@ fn cli_launches_wuwa_without_steam_shim_and_hsr_with_steam_shim_and_doctor_repor
     // Launch HSR -> MUST prepend C:\windows\system32\steam.exe
     let st2 = Command::new(bin)
         .args(["run", "/tmp/HSR/StarRail.exe"])
-        .env("HYPERX_PROTON_ROOT", &runner)
+        .env("DOLPHIN_PROTON_ROOT", &runner)
         .env("STEAM_COMPAT_DATA_PATH", &compat)
-        .env("HYPERX_PROTON_RULES_DIR", &rules_dir)
+        .env("DOLPHIN_PROTON_RULES_DIR", &rules_dir)
         .env("TEST_CALL_LOG", &log_file)
         .status()
         .unwrap();
@@ -387,8 +387,8 @@ fn cli_launches_wuwa_without_steam_shim_and_hsr_with_steam_shim_and_doctor_repor
     // Doctor reports Phase 2 checks
     let doc = Command::new(bin)
         .arg("doctor")
-        .env("HYPERX_PROTON_ROOT", &runner)
-        .env("HYPERX_PROTON_RULES_DIR", &rules_dir)
+        .env("DOLPHIN_PROTON_ROOT", &runner)
+        .env("DOLPHIN_PROTON_RULES_DIR", &rules_dir)
         .output()
         .unwrap();
     let out = String::from_utf8_lossy(&doc.stdout);
@@ -397,7 +397,7 @@ fn cli_launches_wuwa_without_steam_shim_and_hsr_with_steam_shim_and_doctor_repor
 
 #[test]
 fn runtime_env_pins_shader_caches_and_respects_user_overrides() {
-    let runner = std::path::Path::new("/opt/hyperx-proton");
+    let runner = std::path::Path::new("/opt/dolphin-proton");
     let layout = resolve_prefix_layout(Some(std::path::Path::new("/tmp/SHARED")), None).unwrap();
 
     let rt_default = build_runtime_env_with_sync(

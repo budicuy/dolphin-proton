@@ -1,12 +1,12 @@
-use hyperx_proton::config::{PrefixLayout, load_manifest, resolve_prefix_layout};
-use hyperx_proton::doctor::{CheckSeverity, run_doctor};
-use hyperx_proton::prefix::{
+use dolphin_proton::config::{PrefixLayout, load_manifest, resolve_prefix_layout};
+use dolphin_proton::doctor::{CheckSeverity, run_doctor};
+use dolphin_proton::prefix::{
     acquire_prefix_lock, prefix_needs_wineboot, prune_foreign_runner_symlinks, sync_prefix_dlls,
 };
-use hyperx_proton::rules::{
+use dolphin_proton::rules::{
     RuleEvaluation, apply_ensure_files, evaluate_rules, load_rules, should_use_steam_shim,
 };
-use hyperx_proton::runtime::{
+use dolphin_proton::runtime::{
     RuntimeEnv, build_runtime_env_with_sync, is_fsync_available, is_ntsync_available,
 };
 use std::collections::BTreeMap;
@@ -39,7 +39,7 @@ fn raise_nofile_limit(target_soft: libc::rlim_t) -> Option<libc::rlim_t> {
 }
 
 fn resolve_runner_root() -> Result<PathBuf, String> {
-    if let Ok(override_root) = env::var("HYPERX_PROTON_ROOT")
+    if let Ok(override_root) = env::var("DOLPHIN_PROTON_ROOT")
         && !override_root.trim().is_empty()
     {
         return Ok(PathBuf::from(override_root));
@@ -182,7 +182,7 @@ fn run_launch(runner_root: &Path, wait_for_exit: bool, args: &[String]) -> Resul
     let host_env: BTreeMap<String, String> = env::vars().collect();
     let loaded_rules = load_rules(&host_env);
     for warn in &loaded_rules.warnings {
-        eprintln!("hyperx-proton: warning: {warn}");
+        eprintln!("dolphin-proton: warning: {warn}");
     }
     let rule_eval = evaluate_rules(&loaded_rules.rules, exe, &host_env);
 
@@ -250,7 +250,7 @@ fn main() -> ExitCode {
     let runner_root = match resolve_runner_root() {
         Ok(p) => p,
         Err(err) => {
-            eprintln!("hyperx-proton: {err}");
+            eprintln!("dolphin-proton: {err}");
             return ExitCode::from(1);
         }
     };
@@ -262,7 +262,7 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                eprintln!("hyperx-proton: {err}");
+                eprintln!("dolphin-proton: {err}");
                 ExitCode::from(1)
             }
         },
@@ -309,26 +309,26 @@ fn main() -> ExitCode {
         "waitforexitandrun" => match run_launch(&runner_root, true, &args[1..]) {
             Ok(code) => exit_code_from_i32(code),
             Err(err) => {
-                eprintln!("hyperx-proton: {err}");
+                eprintln!("dolphin-proton: {err}");
                 ExitCode::from(1)
             }
         },
         "run" => match run_launch(&runner_root, false, &args[1..]) {
             Ok(code) => exit_code_from_i32(code),
             Err(err) => {
-                eprintln!("hyperx-proton: {err}");
+                eprintln!("dolphin-proton: {err}");
                 ExitCode::from(1)
             }
         },
         "runinprefix" => match run_in_prefix(&runner_root, &args[1..]) {
             Ok(code) => exit_code_from_i32(code),
             Err(err) => {
-                eprintln!("hyperx-proton: {err}");
+                eprintln!("dolphin-proton: {err}");
                 ExitCode::from(1)
             }
         },
         other => {
-            eprintln!("hyperx-proton: unknown verb '{other}'");
+            eprintln!("dolphin-proton: unknown verb '{other}'");
             ExitCode::from(2)
         }
     }

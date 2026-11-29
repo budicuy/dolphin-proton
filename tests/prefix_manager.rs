@@ -1,8 +1,8 @@
 use std::fs;
 use std::sync::{Arc, Barrier};
 use std::thread;
-use hyperx_proton::config::resolve_prefix_layout;
-use hyperx_proton::prefix::{
+use dolphin_proton::config::resolve_prefix_layout;
+use dolphin_proton::prefix::{
     acquire_prefix_lock, has_foreign_runner_symlinks, prune_foreign_runner_symlinks,
     sync_prefix_dlls,
 };
@@ -69,7 +69,7 @@ fn prepare_prefix_preserves_existing_registry_and_user_files() {
     .unwrap();
 
     let layout = resolve_prefix_layout(Some(&compat), None).unwrap();
-    let report = sync_prefix_dlls(&runner, &layout, "hyperx-proton-11.0-20261125", false).unwrap();
+    let report = sync_prefix_dlls(&runner, &layout, "dolphin-proton-11.0-20261125", false).unwrap();
     assert!(report.dlls_updated);
     assert!(report.needs_wineboot);
     assert_eq!(
@@ -104,18 +104,18 @@ fn prepare_prefix_preserves_existing_registry_and_user_files() {
     assert!(!sys32.join("nvapi64.dll").exists());
     assert_eq!(
         fs::read_to_string(compat.join("version")).unwrap().trim(),
-        "hyperx-proton-11.0-20261125"
+        "dolphin-proton-11.0-20261125"
     );
     assert_eq!(
-        fs::read_to_string(pfx.join(".hyperx-proton-version"))
+        fs::read_to_string(pfx.join(".dolphin-proton-version"))
             .unwrap()
             .trim(),
-        "hyperx-proton-11.0-20261125"
+        "dolphin-proton-11.0-20261125"
     );
 
     // Second run with same version is idempotent
     let report2 =
-        sync_prefix_dlls(&runner, &layout, "hyperx-proton-11.0-20261125", false).unwrap();
+        sync_prefix_dlls(&runner, &layout, "dolphin-proton-11.0-20261125", false).unwrap();
     assert!(!report2.dlls_updated);
     assert!(!report2.needs_wineboot);
 }
@@ -123,7 +123,7 @@ fn prepare_prefix_preserves_existing_registry_and_user_files() {
 #[test]
 fn prefix_lock_serializes_concurrent_initialization() {
     let tmp = tempfile::tempdir().unwrap();
-    let lock_path = tmp.path().join(".hyperx-proton.lock");
+    let lock_path = tmp.path().join(".dolphin-proton.lock");
     let barrier = Arc::new(Barrier::new(2));
     let lp1 = lock_path.clone();
     let b1 = Arc::clone(&barrier);
@@ -145,7 +145,7 @@ fn prune_foreign_runner_symlinks_cleans_old_proton_links_without_touching_user_f
     use std::os::unix::fs::symlink;
 
     let tmp = tempfile::tempdir().unwrap();
-    let runner = tmp.path().join("hyperx-runner");
+    let runner = tmp.path().join("dolphin-runner");
     let foreign = tmp.path().join("GE-Proton11-14/files/lib/wine/x86_64-windows");
     let pfx = tmp.path().join("SHARED/pfx");
     let sys32 = pfx.join("drive_c/windows/system32");
@@ -180,12 +180,12 @@ fn prune_foreign_runner_symlinks_cleans_old_proton_links_without_touching_user_f
 
 #[test]
 fn prefix_needs_wineboot_uses_fast_sentinel_check_on_warm_launch() {
-    use hyperx_proton::config::resolve_prefix_layout;
-    use hyperx_proton::prefix::prefix_needs_wineboot;
+    use dolphin_proton::config::resolve_prefix_layout;
+    use dolphin_proton::prefix::prefix_needs_wineboot;
     use std::os::unix::fs::symlink;
 
     let tmp = tempfile::tempdir().unwrap();
-    let runner = tmp.path().join("hyperx-runner");
+    let runner = tmp.path().join("dolphin-runner");
     let runner_ntdll = runner.join("files/lib/wine/x86_64-windows/ntdll.dll");
     let foreign = tmp.path().join("GE-Proton11-14/files/lib/wine/x86_64-windows");
     let compat = tmp.path().join("SHARED");
@@ -198,11 +198,11 @@ fn prefix_needs_wineboot_uses_fast_sentinel_check_on_warm_launch() {
     fs::create_dir_all(&sys32).unwrap();
     fs::create_dir_all(&syswow64).unwrap();
 
-    fs::write(&runner_ntdll, b"HYPERX").unwrap();
+    fs::write(&runner_ntdll, b"DOLPHIN").unwrap();
     fs::write(foreign.join("ntdll.dll"), b"OLD_GE").unwrap();
     fs::write(foreign.join("other_foreign.dll"), b"OLD_GE").unwrap();
 
-    fs::write(layout.wineprefix.join(".hyperx-proton-version"), "v1\n").unwrap();
+    fs::write(layout.wineprefix.join(".dolphin-proton-version"), "v1\n").unwrap();
     fs::write(layout.wineprefix.join("system.reg"), "WINE REGISTRY").unwrap();
 
     // Matching sentinel symlink + arbitrary non-sentinel symlink -> warm launch skips full scan

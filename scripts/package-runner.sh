@@ -6,7 +6,7 @@ source "$SCRIPTS_DIR/common.sh"
 
 ARG_STAGE_DIR="$STAGE_DIR"
 ARG_OUT_DIR="$DIST_DIR"
-PROTON_BIN="$REPO_ROOT/target/release/hyperx-proton"
+PROTON_BIN="$REPO_ROOT/target/release/dolphin-proton"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -35,7 +35,7 @@ WINE_STAGE="$ARG_STAGE_DIR/wine/usr"
 [[ -x "$WINE_STAGE/bin/wine" ]] || { echo "Missing staged wine binary in $WINE_STAGE/bin" >&2; exit 1; }
 [[ -x "$WINE_STAGE/bin/wineserver" ]] || { echo "Missing staged wineserver binary in $WINE_STAGE/bin" >&2; exit 1; }
 
-RUNNER_DIR="$ARG_OUT_DIR/$HYPERX_PROTON_VERSION"
+RUNNER_DIR="$ARG_OUT_DIR/$DOLPHIN_PROTON_VERSION"
 rm -rf "$RUNNER_DIR"
 mkdir -p \
     "$RUNNER_DIR/files/bin" \
@@ -48,16 +48,16 @@ mkdir -p \
     "$RUNNER_DIR/files/share/wine"
 
 install -Dm755 "$PROTON_BIN" "$RUNNER_DIR/proton"
-printf '%s\n' "$HYPERX_PROTON_VERSION" > "$RUNNER_DIR/version"
+printf '%s\n' "$DOLPHIN_PROTON_VERSION" > "$RUNNER_DIR/version"
 
 WINE_SHORT="${WINE_REF:0:8}"
-cat > "$RUNNER_DIR/hyperx-native.json" <<EOF
+cat > "$RUNNER_DIR/dolphin-native.json" <<EOF
 {
   "schema_version": 1,
   "runner_mode": "native",
   "requires_steamrt": false,
-  "name": "HyperX-Proton",
-  "version": "$HYPERX_PROTON_VERSION",
+  "name": "Dolphin Proton",
+  "version": "$DOLPHIN_PROTON_VERSION",
   "arch": "x86_64",
   "components": {
     "wine": "wine-cachyos@${WINE_SHORT}",
@@ -73,10 +73,10 @@ cat > "$RUNNER_DIR/compatibilitytool.vdf" <<EOF
 {
   "compat_tools"
   {
-    "$HYPERX_PROTON_VERSION"
+    "$DOLPHIN_PROTON_VERSION"
     {
       "install_path" "."
-      "display_name" "HyperX-Proton ($HYPERX_PROTON_VERSION)"
+      "display_name" "Dolphin Proton ($DOLPHIN_PROTON_VERSION)"
       "from_oslist"  "windows"
       "to_oslist"    "linux"
     }
@@ -151,8 +151,8 @@ cp -f "$SHIM_SRC" "$RUNNER_DIR/files/lib/wine/x86_64-windows/steam.exe"
 # Drop developer-only static import archives (*.a) that are never used at runtime
 find "$RUNNER_DIR/files/lib/wine" -type f -name '*.a' -delete
 
-# Strip DWARF debug sections from real ELF and PE binaries (opt-out: HYPERX_PROTON_NO_STRIP=1)
-if [[ "${HYPERX_PROTON_NO_STRIP:-0}" != "1" ]]; then
+# Strip DWARF debug sections from real ELF and PE binaries (opt-out: DOLPHIN_PROTON_NO_STRIP=1)
+if [[ "${DOLPHIN_PROTON_NO_STRIP:-0}" != "1" ]]; then
     if command -v strip >/dev/null 2>&1; then
         strip --strip-unneeded "$RUNNER_DIR/proton" 2>/dev/null || true
         find "$RUNNER_DIR/files/bin" "$RUNNER_DIR/files/lib/wine/x86_64-unix" \
@@ -184,9 +184,9 @@ if [[ "${HYPERX_PROTON_NO_STRIP:-0}" != "1" ]]; then
     fi
 fi
 
-TARBALL="$ARG_OUT_DIR/${HYPERX_PROTON_VERSION}.tar.zst"
+TARBALL="$ARG_OUT_DIR/${DOLPHIN_PROTON_VERSION}.tar.zst"
 if command -v zstd >/dev/null 2>&1; then
-    tar -C "$ARG_OUT_DIR" --zstd -cf "$TARBALL" "$HYPERX_PROTON_VERSION"
+    tar -C "$ARG_OUT_DIR" --zstd -cf "$TARBALL" "$DOLPHIN_PROTON_VERSION"
     echo "[package] created $TARBALL"
 else
     echo "[package] zstd not found; skipped tarball creation"

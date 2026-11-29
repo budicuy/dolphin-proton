@@ -4,15 +4,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
-use hyperx_proton::config::resolve_prefix_layout;
-use hyperx_proton::rules::RuleEvaluation;
-use hyperx_proton::runtime::build_runtime_env_with_sync;
+use dolphin_proton::config::resolve_prefix_layout;
+use dolphin_proton::rules::RuleEvaluation;
+use dolphin_proton::runtime::build_runtime_env_with_sync;
 
 fn create_stub_runner(root: &Path, with_dlls: bool) {
     fs::create_dir_all(root.join("files/bin")).unwrap();
     fs::write(
-        root.join("hyperx-native.json"),
-        r#"{"schema_version":1,"runner_mode":"native","requires_steamrt":false,"name":"HyperX-Proton","version":"hyperx-proton-11.0-20261125","arch":"x86_64"}"#,
+        root.join("dolphin-native.json"),
+        r#"{"schema_version":1,"runner_mode":"native","requires_steamrt":false,"name":"Dolphin Proton","version":"dolphin-proton-11.0-20261125","arch":"x86_64"}"#,
     )
     .unwrap();
 
@@ -72,7 +72,7 @@ echo "wineserver:$*" >> "$TEST_CALL_LOG"
 
 #[test]
 fn build_runtime_env_enables_ntsync_when_device_present_and_respects_opt_out() {
-    let runner = Path::new("/opt/hyperx-proton");
+    let runner = Path::new("/opt/dolphin-proton");
     let layout = resolve_prefix_layout(Some(Path::new("/tmp/SHARED")), None).unwrap();
 
     let mut host_env = BTreeMap::new();
@@ -96,7 +96,7 @@ fn build_runtime_env_enables_ntsync_when_device_present_and_respects_opt_out() {
         rt.env
             .get("PATH")
             .unwrap()
-            .starts_with("/opt/hyperx-proton/files/bin:")
+            .starts_with("/opt/dolphin-proton/files/bin:")
     );
     let overrides = rt.env.get("WINEDLLOVERRIDES").unwrap();
     assert!(overrides.contains("jsproxy=n,b"));
@@ -154,15 +154,15 @@ fn cli_waitforexitandrun_runs_stub_wine_and_waits_for_wineserver() {
     let log_file = tmp.path().join("calls.log");
     create_stub_runner(&runner, true);
 
-    let bin = env!("CARGO_BIN_EXE_hyperx-proton");
+    let bin = env!("CARGO_BIN_EXE_dolphin-proton");
     let output = Command::new(bin)
         .args(["waitforexitandrun", "/tmp/fake.exe", "-dx11"])
-        .env("HYPERX_PROTON_ROOT", &runner)
+        .env("DOLPHIN_PROTON_ROOT", &runner)
         .env("STEAM_COMPAT_DATA_PATH", &compat)
         .env("TEST_CALL_LOG", &log_file)
         .env("TEST_WINE_EXIT", "7")
         .output()
-        .expect("run hyperx-proton");
+        .expect("run dolphin-proton");
 
     assert_eq!(output.status.code(), Some(7));
     let log = fs::read_to_string(&log_file).unwrap();
@@ -182,21 +182,21 @@ fn cli_version_and_doctor_commands() {
     let runner = tmp.path().join("runner");
     create_stub_runner(&runner, false);
 
-    let bin = env!("CARGO_BIN_EXE_hyperx-proton");
+    let bin = env!("CARGO_BIN_EXE_dolphin-proton");
     let ver_out = Command::new(bin)
         .arg("version")
-        .env("HYPERX_PROTON_ROOT", &runner)
+        .env("DOLPHIN_PROTON_ROOT", &runner)
         .output()
         .expect("run version");
     assert!(ver_out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&ver_out.stdout).trim(),
-        "hyperx-proton-11.0-20261125"
+        "dolphin-proton-11.0-20261125"
     );
 
     let doc_out = Command::new(bin)
         .arg("doctor")
-        .env("HYPERX_PROTON_ROOT", &runner)
+        .env("DOLPHIN_PROTON_ROOT", &runner)
         .output()
         .expect("run doctor");
     assert!(!doc_out.status.success());

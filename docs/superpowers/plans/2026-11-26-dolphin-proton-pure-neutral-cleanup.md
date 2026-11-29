@@ -1,7 +1,7 @@
-# Rencana Implementasi Pembersihan Tuning Opsional HyperX-Proton
+# Rencana Implementasi Pembersihan Tuning Opsional Dolphin Proton
 
-- **Spec:** [`2026-11-26-hyperx-proton-pure-neutral-cleanup-design.md`](../specs/2026-11-26-hyperx-proton-pure-neutral-cleanup-design.md)
-- **Repositori:** `/home/budicuy/Dokumen/PROJEK/hyperx-proton`
+- **Spec:** [`2026-11-26-dolphin-proton-pure-neutral-cleanup-design.md`](../specs/2026-11-26-dolphin-proton-pure-neutral-cleanup-design.md)
+- **Repositori:** `/home/budicuy/Dokumen/PROJEK/dolphin-proton`
 
 ### Task 1: Hapus modul & tes tuning opsional, pindahkan helper wajib
 - Hapus file `src/supervisor.rs`, `src/shader_warm.rs`, `src/topology.rs`, `src/sys_tune.rs`, dan `tests/phase1_performance.rs`.
@@ -21,5 +21,5 @@
 ### Task 4: Verifikasi penuh, repack, install lokal, dan commit
 - Jalankan `cargo test`, `cargo build --release`, dan `bash tests/packaging_smoke.sh`.
 - Jalankan `./scripts/package-runner.sh && ./scripts/install-local.sh`.
-- Jalankan live `~/.local/share/hyperx-launcher/runners/HyperX-Proton/current/proton doctor` dan pastikan 0 `[FAIL]` / 0 `[WARN]` tanpa `cpu:topology` / `kernel:pidfd`.
+- Jalankan live `~/.local/share/dolphin-launcher/runners/Dolphin Proton/current/proton doctor` dan pastikan 0 `[FAIL]` / 0 `[WARN]` tanpa `cpu:topology` / `kernel:pidfd`.
 - Commit bersih di branch `main` (tanpa push sebelum diminta pengguna).

@@ -126,7 +126,7 @@ fn check_gst_plugin(plugin: &str) -> Result<(), String> {
     }
 }
 
-/// Runs host and runner-bundle diagnostics for `hyperx-proton doctor`.
+/// Runs host and runner-bundle diagnostics for `dolphin-proton doctor`.
 pub fn run_doctor(runner_root: &Path) -> Vec<DoctorCheck> {
     let mut checks = Vec::new();
 

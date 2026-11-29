@@ -1,12 +1,12 @@
-# Maintainer: HyperXOS <hyperxos@local>
+# Maintainer: Dolphin Launcher <dolphin@local>
 # Repo-coupled PKGBUILD: reads versions.env and invokes scripts/build.sh + package-runner.sh
 
-pkgname=hyperx-proton
-pkgver=11.0.20261125
+pkgname=dolphin-proton
+pkgver=11.0.20261129
 pkgrel=1
-pkgdesc="Native Arch Linux Proton runner for HyperX-Launcher (DX11/DX12 + WebView)"
+pkgdesc="Native Arch Linux Proton runner for Dolphin Launcher (DX11/DX12 + WebView)"
 arch=('x86_64')
-url="https://github.com/budicuy/hyperx-proton"
+url="https://github.com/budicuy/dolphin-proton"
 license=('GPL-2.0-or-later')
 depends=(
     'gnutls'
@@ -47,15 +47,15 @@ makedepends=(
 )
 options=('!strip' '!debug')
 
-_repo_root="${HYPERX_PROTON_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+_repo_root="${DOLPHIN_PROTON_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 
 pkgver() {
     source "$_repo_root/versions.env"
-    printf '%s\n' "${HYPERX_PROTON_VERSION#hyperx-proton-}" | tr '-' '.'
+    printf '%s\n' "${DOLPHIN_PROTON_VERSION#dolphin-proton-}" | tr '-' '.'
 }
 
 build() {
-    export HYPERX_MARCH="${HYPERX_MARCH:-x86-64}"
+    export DOLPHIN_MARCH="${DOLPHIN_MARCH:-x86-64}"
     cd "$_repo_root"
     bash "$_repo_root/scripts/build.sh"
     bash "$_repo_root/scripts/package-runner.sh"
@@ -63,9 +63,9 @@ build() {
 
 package() {
     source "$_repo_root/versions.env"
-    local runner_dir="$_repo_root/dist/$HYPERX_PROTON_VERSION"
-    install -dm755 "$pkgdir/usr/share/hyperx-proton"
-    cp -a "$runner_dir/." "$pkgdir/usr/share/hyperx-proton/"
+    local runner_dir="$_repo_root/dist/$DOLPHIN_PROTON_VERSION"
+    install -dm755 "$pkgdir/usr/share/dolphin-proton"
+    cp -a "$runner_dir/." "$pkgdir/usr/share/dolphin-proton/"
     install -dm755 "$pkgdir/usr/bin"
-    ln -s /usr/share/hyperx-proton/proton "$pkgdir/usr/bin/hyperx-proton"
+    ln -s /usr/share/dolphin-proton/proton "$pkgdir/usr/bin/dolphin-proton"
 }

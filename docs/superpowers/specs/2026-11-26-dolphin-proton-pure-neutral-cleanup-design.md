@@ -1,14 +1,14 @@
-# Desain Pembersihan Tuning Opsional HyperX-Proton (Pure Neutral Runner)
+# Desain Pembersihan Tuning Opsional Dolphin Proton (Pure Neutral Runner)
 
 - **Tanggal:** 2026-11-26
 - **Status:** Disetujui
-- **Repositori:** `/home/budicuy/Dokumen/PROJEK/hyperx-proton`
+- **Repositori:** `/home/budicuy/Dokumen/PROJEK/dolphin-proton`
 
 ## Latar Belakang & Tujuan
 
-`HyperX-Proton` sebelumnya menyertakan modul optimasi/tuning performa agresif Fase 1 (`supervisor`, `shader_warm`, `topology`, `sys_tune`, serta injeksi otomatis env shader cache/thread/logging) yang membuat perilaku runner berbeda dari Proton murni dan berpotensi tumpang tindih dengan kebijakan scheduler kernel, driver GPU, atau launcher/container masa depan.
+`Dolphin Proton` sebelumnya menyertakan modul optimasi/tuning performa agresif Fase 1 (`supervisor`, `shader_warm`, `topology`, `sys_tune`, serta injeksi otomatis env shader cache/thread/logging) yang membuat perilaku runner berbeda dari Proton murni dan berpotensi tumpang tindih dengan kebijakan scheduler kernel, driver GPU, atau launcher/container masa depan.
 
-Tujuan perubahan ini adalah **mencabut seluruh tuning performa opsional** agar `HyperX-Proton` kembali menjadi **fork Proton yang murni, netral, dan universal**, sambil **mempertahankan 100% fitur wajib** untuk kompatibilitas game dan portabilitas lintas-distro/hardware.
+Tujuan perubahan ini adalah **mencabut seluruh tuning performa opsional** agar `Dolphin Proton` kembali menjadi **fork Proton yang murni, netral, dan universal**, sambil **mempertahankan 100% fitur wajib** untuk kompatibilitas game dan portabilitas lintas-distro/hardware.
 
 ## Ruang Lingkup
 
@@ -20,7 +20,7 @@ Tujuan perubahan ini adalah **mencabut seluruh tuning performa opsional** agar `
   - `src/sys_tune.rs` (`PR_SET_TIMERSLACK`, `PR_SET_CHILD_SUBREAPER`; dua helper non-tuning yang wajib tetap dipindahkan, lihat bagian 2)
   - `tests/phase1_performance.rs`
 - **Injeksi env otomatis yang dicabut dari `src/runtime.rs`:**
-  - `HYPERX_PROTON_SHADER_THREADS`
+  - `DOLPHIN_PROTON_SHADER_THREADS`
   - `DXVK_CONFIG` (`dxvk.numCompilerThreads = ...` tidak lagi di-append otomatis)
   - `VKD3D_WORKER_THREADS`
   - `DXVK_STATE_CACHE`
@@ -28,7 +28,7 @@ Tujuan perubahan ini adalah **mencabut seluruh tuning performa opsional** agar `
   - `__GL_SHADER_DISK_CACHE`, `__GL_SHADER_DISK_CACHE_SKIP_CLEANUP`, `__GL_SHADER_DISK_CACHE_SIZE`
   - `DXVK_LOG_LEVEL`, `VKD3D_DEBUG`
 - **Env override yang dihapus dari `src/main.rs` & `README.md`:**
-  - `HYPERX_PROTON_NO_TUNE`, `HYPERX_PROTON_TIMERSLACK_NS`, `HYPERX_PROTON_NO_PREWARM`, `HYPERX_PROTON_NO_SUPERVISOR`, `HYPERX_PROTON_SHADER_THREADS`
+  - `DOLPHIN_PROTON_NO_TUNE`, `DOLPHIN_PROTON_TIMERSLACK_NS`, `DOLPHIN_PROTON_NO_PREWARM`, `DOLPHIN_PROTON_NO_SUPERVISOR`, `DOLPHIN_PROTON_SHADER_THREADS`
 - **Diagnostik `doctor` yang dihapus dari `src/doctor.rs`:**
   - `cpu:topology`
   - `kernel:pidfd`

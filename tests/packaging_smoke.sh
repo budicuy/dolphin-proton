@@ -11,7 +11,7 @@ for f in scripts/*.sh packaging/arch/PKGBUILD; do
 done
 
 # 2. Ensure release binary exists for packaging smoke test
-if [[ ! -x "$REPO_ROOT/target/release/hyperx-proton" ]]; then
+if [[ ! -x "$REPO_ROOT/target/release/dolphin-proton" ]]; then
     cargo build --release
 fi
 
@@ -69,14 +69,14 @@ bash "$REPO_ROOT/scripts/package-runner.sh" \
     --out-dir "$OUT_DIR"
 
 source "$REPO_ROOT/versions.env"
-RUNNER_DIR="$OUT_DIR/$HYPERX_PROTON_VERSION"
+RUNNER_DIR="$OUT_DIR/$DOLPHIN_PROTON_VERSION"
 
 [[ -x "$RUNNER_DIR/proton" ]]
 [[ -f "$RUNNER_DIR/version" ]]
-[[ "$(tr -d '[:space:]' < "$RUNNER_DIR/version")" == "$HYPERX_PROTON_VERSION" ]]
+[[ "$(tr -d '[:space:]' < "$RUNNER_DIR/version")" == "$DOLPHIN_PROTON_VERSION" ]]
 
-# Validate hyperx-native.json using python3 or jq
-python3 - "$RUNNER_DIR/hyperx-native.json" "$HYPERX_PROTON_VERSION" <<'PY'
+# Validate dolphin-native.json using python3 or jq
+python3 - "$RUNNER_DIR/dolphin-native.json" "$DOLPHIN_PROTON_VERSION" <<'PY'
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     data = json.load(f)
@@ -88,7 +88,7 @@ PY
 
 # Verify Valve/Heroic VDF metadata exists, matches version & commandline, and has NO require_tool_appid
 [[ -f "$RUNNER_DIR/compatibilitytool.vdf" ]] || { echo "Missing compatibilitytool.vdf"; exit 1; }
-grep -qF "\"$HYPERX_PROTON_VERSION\"" "$RUNNER_DIR/compatibilitytool.vdf" || { echo "compatibilitytool.vdf missing version $HYPERX_PROTON_VERSION"; exit 1; }
+grep -qF "\"$DOLPHIN_PROTON_VERSION\"" "$RUNNER_DIR/compatibilitytool.vdf" || { echo "compatibilitytool.vdf missing version $DOLPHIN_PROTON_VERSION"; exit 1; }
 [[ -f "$RUNNER_DIR/toolmanifest.vdf" ]] || { echo "Missing toolmanifest.vdf"; exit 1; }
 grep -qF '"/proton %verb%"' "$RUNNER_DIR/toolmanifest.vdf" || { echo "toolmanifest.vdf missing commandline \"/proton %verb%\""; exit 1; }
 if grep -qi 'require_tool_appid' "$RUNNER_DIR/compatibilitytool.vdf" "$RUNNER_DIR/toolmanifest.vdf"; then
@@ -120,14 +120,14 @@ if find "$RUNNER_DIR" \( -name 'd3d9.dll' -o -name 'ddraw.dll' -o -name '*.a' \)
     exit 1
 fi
 
-[[ "$( "$RUNNER_DIR/proton" version )" == "$HYPERX_PROTON_VERSION" ]]
+[[ "$( "$RUNNER_DIR/proton" version )" == "$DOLPHIN_PROTON_VERSION" ]]
 "$RUNNER_DIR/proton" doctor
 
 # Verify release manifest generation (latest.json + <asset>.sha256)
-TARBALL="$OUT_DIR/${HYPERX_PROTON_VERSION}.tar.zst"
+TARBALL="$OUT_DIR/${DOLPHIN_PROTON_VERSION}.tar.zst"
 [[ -f "$TARBALL" ]] || { echo "Missing smoke tarball: $TARBALL (is zstd installed?)"; exit 1; }
 
-RELEASE_TAG="v${HYPERX_PROTON_VERSION#hyperx-proton-}"
+RELEASE_TAG="v${DOLPHIN_PROTON_VERSION#dolphin-proton-}"
 bash "$REPO_ROOT/scripts/generate-release-manifest.sh" \
     --tarball "$TARBALL" \
     --tag "$RELEASE_TAG" \
@@ -142,7 +142,7 @@ MANIFEST_FILE="$OUT_DIR/latest.json"
 (cd "$OUT_DIR" && sha256sum -c "$(basename "$SHA256_FILE")")
 
 EXPECTED_SHA256="$(sha256sum "$TARBALL" | awk '{print $1}')"
-python3 - "$MANIFEST_FILE" "$HYPERX_PROTON_VERSION" "$RELEASE_TAG" "$EXPECTED_SHA256" "$(basename "$TARBALL")" <<'PY'
+python3 - "$MANIFEST_FILE" "$DOLPHIN_PROTON_VERSION" "$RELEASE_TAG" "$EXPECTED_SHA256" "$(basename "$TARBALL")" <<'PY'
 import json, re, sys
 manifest_path, expected_ver, expected_tag, expected_sha, expected_asset = sys.argv[1:6]
 with open(manifest_path, "r", encoding="utf-8") as f:
@@ -154,7 +154,7 @@ assert data["asset_name"] == expected_asset, data
 assert re.fullmatch(r"[0-9a-f]{64}", data["sha256"]), data["sha256"]
 assert data["sha256"] == expected_sha, (data["sha256"], expected_sha)
 assert isinstance(data["size_bytes"], int) and data["size_bytes"] > 0, data["size_bytes"]
-assert "budicuy/hyperx-proton/releases/download/" in data["download_url"], data["download_url"]
+assert "budicuy/dolphin-proton/releases/download/" in data["download_url"], data["download_url"]
 assert data["download_url"].endswith(f"/{expected_tag}/{expected_asset}"), data["download_url"]
 assert data["min_glibc"] == "2.38", data["min_glibc"]
 assert isinstance(data["published_at"], str) and data["published_at"].endswith("Z"), data["published_at"]

@@ -6,7 +6,7 @@ source "$REPO_ROOT/versions.env"
 
 TARBALL=""
 TAG=""
-REPO="budicuy/hyperx-proton"
+REPO="budicuy/dolphin-proton"
 OUT_DIR=""
 RELEASE_NOTES=""
 
@@ -33,7 +33,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h|--help)
-            echo "Usage: $0 --tarball <path> --tag <v...> [--repo budicuy/hyperx-proton] [--out-dir <dir>] [--release-notes <text>]"
+            echo "Usage: $0 --tarball <path> --tag <v...> [--repo budicuy/dolphin-proton] [--out-dir <dir>] [--release-notes <text>]"
             exit 0
             ;;
         *)
@@ -63,7 +63,7 @@ DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${TAG}/${ASSET_NAME}"
 
 printf '%s  %s\n' "$SHA256" "$ASSET_NAME" > "${OUT_DIR}/${ASSET_NAME}.sha256"
 
-python3 - "${OUT_DIR}/latest.json" "$HYPERX_PROTON_VERSION" "$TAG" "$ASSET_NAME" "$DOWNLOAD_URL" "$SHA256" "$SIZE_BYTES" "$RELEASE_NOTES" <<'PY'
+python3 - "${OUT_DIR}/latest.json" "$DOLPHIN_PROTON_VERSION" "$TAG" "$ASSET_NAME" "$DOWNLOAD_URL" "$SHA256" "$SIZE_BYTES" "$RELEASE_NOTES" <<'PY'
 from datetime import datetime, timezone
 import json
 import sys

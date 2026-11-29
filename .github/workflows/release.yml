@@ -1,4 +1,4 @@
-name: Release HyperX-Proton
+name: Release Dolphin Proton
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag (optional; defaults to v<HYPERX_PROTON_VERSION> from versions.env)'
+        description: 'Release tag (optional; defaults to v<DOLPHIN_PROTON_VERSION> from versions.env)'
         required: false
         type: string
         default: ''
@@ -27,7 +27,7 @@ jobs:
         run: |
           set -euo pipefail
           source versions.env
-          EXPECTED_TAG="v${HYPERX_PROTON_VERSION#hyperx-proton-}"
+          EXPECTED_TAG="v${DOLPHIN_PROTON_VERSION#dolphin-proton-}"
 
           if [[ "${{ github.event_name }}" == "push" ]]; then
             RELEASE_TAG="${GITHUB_REF_NAME}"
@@ -41,12 +41,12 @@ jobs:
           fi
 
           if [[ "$RELEASE_TAG" != "$EXPECTED_TAG" ]]; then
-            echo "ERROR: release tag '$RELEASE_TAG' does not match versions.env expected tag '$EXPECTED_TAG' (HYPERX_PROTON_VERSION=$HYPERX_PROTON_VERSION)" >&2
+            echo "ERROR: release tag '$RELEASE_TAG' does not match versions.env expected tag '$EXPECTED_TAG' (DOLPHIN_PROTON_VERSION=$DOLPHIN_PROTON_VERSION)" >&2
             exit 1
           fi
 
           echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
-          echo "HYPERX_PROTON_VERSION=$HYPERX_PROTON_VERSION" >> "$GITHUB_ENV"
+          echo "DOLPHIN_PROTON_VERSION=$DOLPHIN_PROTON_VERSION" >> "$GITHUB_ENV"
 
       - name: Install Ubuntu 24.04 build dependencies
         run: |
@@ -119,7 +119,7 @@ jobs:
       - name: Run Rust unit and integration tests
         run: cargo test
 
-      - name: Build HyperX-Proton components
+      - name: Build Dolphin Proton components
         run: ./scripts/build.sh
 
       - name: Package runner
@@ -132,7 +132,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          RUNNER_DIR="dist/${HYPERX_PROTON_VERSION}"
+          RUNNER_DIR="dist/${DOLPHIN_PROTON_VERSION}"
           while IFS= read -r -d '' elf; do
             if [[ "$(od -An -tx1 -N4 "$elf" 2>/dev/null | tr -d ' \n')" == "7f454c46" ]]; then
               if readelf -d "$elf" | grep -E '\(NEEDED\).*(libav|libunwind)'; then
@@ -146,7 +146,7 @@ jobs:
       - name: Generate release manifest and checksum
         run: |
           ./scripts/generate-release-manifest.sh \
-            --tarball "dist/${HYPERX_PROTON_VERSION}.tar.zst" \
+            --tarball "dist/${DOLPHIN_PROTON_VERSION}.tar.zst" \
             --tag "${RELEASE_TAG}" \
             --repo "${{ github.repository }}" \
             --out-dir dist
@@ -155,8 +155,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          name: HyperX-Proton ${{ env.RELEASE_TAG }}
+          name: Dolphin Proton ${{ env.RELEASE_TAG }}
           files: |
-            dist/${{ env.HYPERX_PROTON_VERSION }}.tar.zst
-            dist/${{ env.HYPERX_PROTON_VERSION }}.tar.zst.sha256
+            dist/${{ env.DOLPHIN_PROTON_VERSION }}.tar.zst
+            dist/${{ env.DOLPHIN_PROTON_VERSION }}.tar.zst.sha256
             dist/latest.json

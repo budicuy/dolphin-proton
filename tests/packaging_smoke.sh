@@ -115,10 +115,13 @@ fi
 "$RUNNER_DIR/proton" doctor
 
 # Verify release manifest generation (latest.json + <asset>.sha256)
-TARBALL="$OUT_DIR/${DOLPHIN_PROTON_VERSION}.tar.zst"
+ARCH_LABEL="${DOLPHIN_MARCH:-x86-64-v3}"
+ARCH_LABEL="${ARCH_LABEL//-/_}"
+TARBALL_NAME="Dolphin-Proton-${ARCH_LABEL}-${DOLPHIN_PROTON_RELEASE_TAG}-${DOLPHIN_PROTON_RELEASE_DATE}.tar.zst"
+TARBALL="$OUT_DIR/${TARBALL_NAME}"
 [[ -f "$TARBALL" ]] || { echo "Missing smoke tarball: $TARBALL (is zstd installed?)"; exit 1; }
 
-RELEASE_TAG="v${DOLPHIN_PROTON_VERSION#dolphin-proton-}"
+RELEASE_TAG="${DOLPHIN_PROTON_RELEASE_TAG}"
 bash "$REPO_ROOT/scripts/generate-release-manifest.sh" \
     --tarball "$TARBALL" \
     --tag "$RELEASE_TAG" \

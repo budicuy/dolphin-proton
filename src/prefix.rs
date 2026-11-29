@@ -1,6 +1,6 @@
 use crate::config::PrefixLayout;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -134,16 +134,11 @@ fn target_prefix_files(
         ));
     }
 
-    // ICU 68.2 DLLs required by wine-cachyos icu.dll forwarders (.NET / Sharphereal).
-    for (arch_dir, dest_dir) in [
-        ("files/lib/wine/icu/x86_64-windows", "drive_c/windows/system32"),
-        ("files/lib/wine/icu/i386-windows", "drive_c/windows/syswow64"),
-    ] {
-        let src_dir = runner_root.join(arch_dir);
-        if src_dir.is_dir() {
-            for dll in ["icudt68.dll", "icuin68.dll", "icuuc68.dll"] {
-                list.push((src_dir.join(dll), dest_dir, dll));
-            }
+    // ICU 68.2 64-bit DLLs required by wine-cachyos icu.dll forwarders (.NET / Sharphereal).
+    let icu_src_dir = runner_root.join("files/lib/wine/icu/x86_64-windows");
+    if icu_src_dir.is_dir() {
+        for dll in ["icudt68.dll", "icuin68.dll", "icuuc68.dll"] {
+            list.push((icu_src_dir.join(dll), "drive_c/windows/system32", dll));
         }
     }
 
@@ -160,6 +155,37 @@ fn is_regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .map(|meta| meta.file_type().is_file())
         .unwrap_or(false)
+}
+
+fn write_file_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("stamp");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+
+    let write_result = (|| -> io::Result<()> {
+        let mut tmp_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        tmp_file.write_all(content)?;
+        tmp_file.sync_all()?;
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to write {}: {err}", path.display()));
+    }
+
+    Ok(())
 }
 
 fn remove_existing_if_present(path: &Path) -> Result<(), String> {
@@ -331,21 +357,12 @@ pub fn sync_prefix_dlls(
             reflink_or_copy(src, &dst)?;
         }
 
-        fs::write(&version_stamp_path, format!("{runner_version}\n")).map_err(|err| {
-            format!(
-                "failed to write {}: {err}",
-                version_stamp_path.display()
-            )
-        })?;
+        let stamp_bytes = format!("{runner_version}\n");
+        write_file_atomic(&version_stamp_path, stamp_bytes.as_bytes())?;
 
         if let Some(compat) = &layout.compat_data_dir {
             let compat_version = compat.join("version");
-            fs::write(&compat_version, format!("{runner_version}\n")).map_err(|err| {
-                format!(
-                    "failed to write {}: {err}",
-                    compat_version.display()
-                )
-            })?;
+            write_file_atomic(&compat_version, stamp_bytes.as_bytes())?;
         }
 
         true

@@ -3,7 +3,7 @@ set -euo pipefail
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
-STAMP_KEY="vkd3d:${VKD3D_PROTON_REF}:clang-thinlto"
+STAMP_KEY="vkd3d:${VKD3D_PROTON_REF}:${DOLPHIN_MARCH}:clang-thinlto"
 OUT_DLL_DIR="$STAGE_DIR/vkd3d/x86_64-windows"
 
 if stamp_matches "vkd3d" "$STAMP_KEY" && [[ -f "$OUT_DLL_DIR/d3d12.dll" ]] && [[ -f "$OUT_DLL_DIR/d3d12core.dll" ]]; then

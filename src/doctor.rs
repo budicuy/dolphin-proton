@@ -1,8 +1,11 @@
 use crate::config::load_manifest;
 use crate::rules::load_rules;
-use crate::runtime::{SyncMode, is_fsync_available, is_ntsync_available, resolve_sync_mode};
-use std::collections::BTreeMap;
+use crate::runtime::{
+    SyncMode, is_fsync_available, is_ntsync_available, is_nvidia_gpu_present, resolve_sync_mode,
+};
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CStr, CString};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -69,6 +72,55 @@ pub fn check_glibc_floor(raw: &str) -> DoctorCheck {
             severity: CheckSeverity::Warn,
             detail: format!("could not parse host glibc version '{raw}'"),
         },
+    }
+}
+
+/// Evaluates whether the host CPU advertises the required `x86-64-v3` ISA extensions
+/// (`sse4_2`, `popcnt`, `avx`, `avx2`, `bmi1`, `bmi2`, `f16c`, `fma`, `movbe`, and `abm`/`lzcnt`).
+pub fn check_cpu_x86_64_v3_flags(cpuinfo: &str) -> DoctorCheck {
+    let Some(flags_line) = cpuinfo
+        .lines()
+        .find(|line| line.starts_with("flags") && line.contains(':'))
+    else {
+        return DoctorCheck {
+            name: "host:cpu_isa",
+            severity: CheckSeverity::Warn,
+            detail: "could not parse CPU flags from /proc/cpuinfo".to_string(),
+        };
+    };
+
+    let flags: HashSet<&str> = flags_line
+        .split_once(':')
+        .map(|(_, rhs)| rhs.split_whitespace().collect())
+        .unwrap_or_default();
+
+    const REQUIRED: &[&str] = &[
+        "sse4_2", "popcnt", "avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "movbe",
+    ];
+    let mut missing: Vec<&str> = REQUIRED
+        .iter()
+        .copied()
+        .filter(|flag| !flags.contains(flag))
+        .collect();
+    if !flags.contains("abm") && !flags.contains("lzcnt") {
+        missing.push("abm/lzcnt");
+    }
+
+    if missing.is_empty() {
+        DoctorCheck {
+            name: "host:cpu_isa",
+            severity: CheckSeverity::Ok,
+            detail: "x86-64-v3 supported (avx2, fma, bmi1, bmi2, f16c, movbe)".to_string(),
+        }
+    } else {
+        DoctorCheck {
+            name: "host:cpu_isa",
+            severity: CheckSeverity::Fail,
+            detail: format!(
+                "CPU lacks x86-64-v3 flags: {} (requires Intel Haswell 2013+ / AMD Excavator/Ryzen 2015+)",
+                missing.join(", ")
+            ),
+        }
     }
 }
 
@@ -156,6 +208,28 @@ pub fn run_doctor(runner_root: &Path) -> Vec<DoctorCheck> {
         }
     };
     checks.push(check_glibc_floor(&glibc_raw));
+
+    match fs::read_to_string("/proc/cpuinfo") {
+        Ok(cpuinfo) => checks.push(check_cpu_x86_64_v3_flags(&cpuinfo)),
+        Err(err) => checks.push(DoctorCheck {
+            name: "host:cpu_isa",
+            severity: CheckSeverity::Warn,
+            detail: format!("could not read /proc/cpuinfo: {err}"),
+        }),
+    }
+
+    let nvidia_gpu = is_nvidia_gpu_present();
+    checks.push(DoctorCheck {
+        name: "gpu:nvapi",
+        severity: CheckSeverity::Ok,
+        detail: if nvidia_gpu {
+            "NVIDIA GPU detected (nvapi64.dll auto-enabled; opt-out via PROTON_DISABLE_NVAPI=1)"
+                .to_string()
+        } else {
+            "Non-NVIDIA GPU detected (nvapi64.dll disabled by default; opt-in via PROTON_ENABLE_NVAPI=1)"
+                .to_string()
+        },
+    });
 
     match load_manifest(runner_root) {
         Ok(m) => checks.push(DoctorCheck {

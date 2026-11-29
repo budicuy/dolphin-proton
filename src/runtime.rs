@@ -116,16 +116,148 @@ fn is_env_enabled(host_env: &BTreeMap<String, String>, key: &str) -> bool {
     host_env.get(key).map(String::as_str) == Some("1")
 }
 
-/// Builds the Wine execution environment with explicit `ntsync` and `fsync` availability,
-/// preserving host/game overrides while configuring 3-tier sync, Steam `LD_LIBRARY_PATH`
-/// sanitization, Wayland, `PATH`, `WINEDLLOVERRIDES`, NVAPI opt-in, and
-/// game rule overrides (`User > Rule > Defaults`).
+fn is_env_explicitly_disabled(host_env: &BTreeMap<String, String>, key: &str) -> bool {
+    host_env.get(key).map(String::as_str) == Some("0")
+}
+
+fn is_proton_log_enabled(env: &BTreeMap<String, String>) -> bool {
+    env.get("PROTON_LOG").is_some_and(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+    })
+}
+
+/// Detects whether an NVIDIA display controller (PCI vendor `0x10de`, class `0x03xxxx`)
+/// or `/dev/nvidiactl` is present on the Linux host without spawning subprocesses.
+pub fn is_nvidia_gpu_present() -> bool {
+    if Path::new("/dev/nvidiactl").exists() {
+        return true;
+    }
+
+    let Ok(entries) = std::fs::read_dir("/sys/bus/pci/devices") else {
+        return false;
+    };
+
+    for entry in entries.flatten() {
+        let dev_path = entry.path();
+        let Ok(vendor) = std::fs::read_to_string(dev_path.join("vendor")) else {
+            continue;
+        };
+        if !vendor.trim().eq_ignore_ascii_case("0x10de") {
+            continue;
+        }
+        let Ok(class) = std::fs::read_to_string(dev_path.join("class")) else {
+            continue;
+        };
+        if class.trim().to_ascii_lowercase().starts_with("0x03") {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Resolves whether `dxvk-nvapi` (`nvapi64.dll`) should be enabled.
+///
+/// Priority:
+/// 1. Explicit opt-out (`PROTON_DISABLE_NVAPI=1`, `PROTON_ENABLE_NVAPI=0`, `DOLPHIN_PROTON_NVAPI=0`) -> `false`
+/// 2. Explicit opt-in (`PROTON_ENABLE_NVAPI=1`, `DOLPHIN_PROTON_NVAPI=1`) -> `true`
+/// 3. Auto-detect default: enabled when an NVIDIA GPU is present, disabled on AMD/Intel.
+pub fn resolve_nvapi_enabled(host_env: &BTreeMap<String, String>, nvidia_gpu_present: bool) -> bool {
+    if is_env_enabled(host_env, "PROTON_DISABLE_NVAPI")
+        || is_env_explicitly_disabled(host_env, "PROTON_ENABLE_NVAPI")
+        || is_env_explicitly_disabled(host_env, "DOLPHIN_PROTON_NVAPI")
+    {
+        return false;
+    }
+
+    if is_env_enabled(host_env, "PROTON_ENABLE_NVAPI")
+        || is_env_enabled(host_env, "DOLPHIN_PROTON_NVAPI")
+    {
+        return true;
+    }
+
+    nvidia_gpu_present
+}
+
+/// Resolves the output file path when `PROTON_LOG=1` is enabled.
+/// Uses `PROTON_LOG_DIR` -> `HOME` -> `/tmp`, named `dolphin-proton-<exe-stem>.log`.
+pub fn resolve_proton_log_path(env: &BTreeMap<String, String>, exe: &str) -> Option<PathBuf> {
+    if !is_proton_log_enabled(env) {
+        return None;
+    }
+
+    let base_dir = env
+        .get("PROTON_LOG_DIR")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env.get("HOME")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+
+    let file_name = exe
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(exe)
+        .trim();
+    let raw_stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("game");
+    let sanitized: String = raw_stem
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = sanitized.trim_matches('_');
+    let final_stem = if stem.is_empty() { "game" } else { stem };
+
+    Some(base_dir.join(format!("dolphin-proton-{final_stem}.log")))
+}
+
+/// Builds the Wine execution environment with explicit `ntsync` and `fsync` availability
+/// (defaulting `nvidia_gpu_present` to `false` for deterministic non-GPU callers/tests).
 pub fn build_runtime_env_with_sync(
     runner_root: &Path,
     layout: &PrefixLayout,
     host_env: &BTreeMap<String, String>,
     ntsync_available: bool,
     fsync_available: bool,
+    rule_eval: &RuleEvaluation,
+) -> RuntimeEnv {
+    build_runtime_env_with_caps(
+        runner_root,
+        layout,
+        host_env,
+        ntsync_available,
+        fsync_available,
+        false,
+        rule_eval,
+    )
+}
+
+/// Builds the Wine execution environment with explicit `ntsync`, `fsync`, and NVIDIA GPU
+/// availability, preserving host/game overrides while configuring 3-tier sync, Steam
+/// `LD_LIBRARY_PATH` sanitization, Wayland, HDR, `PROTON_LOG`, `WINE_LARGE_ADDRESS_AWARE`,
+/// `PATH`, `WINEDLLOVERRIDES`, auto-NVIDIA NVAPI, and game rule overrides
+/// (`User > Rule > Defaults`).
+pub fn build_runtime_env_with_caps(
+    runner_root: &Path,
+    layout: &PrefixLayout,
+    host_env: &BTreeMap<String, String>,
+    ntsync_available: bool,
+    fsync_available: bool,
+    nvidia_gpu_present: bool,
     rule_eval: &RuleEvaluation,
 ) -> RuntimeEnv {
     let mut env = host_env.clone();
@@ -180,8 +312,11 @@ pub fn build_runtime_env_with_sync(
     // looking for a separate 32-bit i386-unix/wine binary.
     env.insert("WINEARCH".to_string(), "wow64".to_string());
 
-    let nvapi_enabled = is_env_enabled(&env, "PROTON_ENABLE_NVAPI")
-        || is_env_enabled(&env, "DOLPHIN_PROTON_NVAPI");
+    // Allow 32-bit WoW64 processes to use >2 GiB virtual address space by default.
+    env.entry("WINE_LARGE_ADDRESS_AWARE".to_string())
+        .or_insert_with(|| "1".to_string());
+
+    let nvapi_enabled = resolve_nvapi_enabled(&env, nvidia_gpu_present);
 
     let merged_overrides = merge_dll_overrides_with_extras(
         env.get("WINEDLLOVERRIDES").map(String::as_str),
@@ -259,6 +394,23 @@ pub fn build_runtime_env_with_sync(
         && env.get("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
     {
         env.insert("DISPLAY".to_string(), String::new());
+    }
+
+    if is_env_enabled(&env, "PROTON_ENABLE_HDR") {
+        env.entry("DXVK_HDR".to_string())
+            .or_insert_with(|| "1".to_string());
+        env.entry("ENABLE_HDR_WSI".to_string())
+            .or_insert_with(|| "1".to_string());
+    }
+
+    if is_proton_log_enabled(&env) {
+        env.entry("WINEDEBUG".to_string()).or_insert_with(|| {
+            "+timestamp,+pid,+tid,+seh,+unwind,+threadname,+debugstr,+loaddll,+mscoree".to_string()
+        });
+        env.entry("DXVK_LOG_LEVEL".to_string())
+            .or_insert_with(|| "info".to_string());
+        env.entry("VKD3D_DEBUG".to_string())
+            .or_insert_with(|| "warn".to_string());
     }
 
     RuntimeEnv {

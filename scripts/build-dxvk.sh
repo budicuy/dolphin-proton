@@ -3,7 +3,7 @@ set -euo pipefail
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
-STAMP_KEY="dxvk:${DXVK_REF}:clang-thinlto-dx11"
+STAMP_KEY="dxvk:${DXVK_REF}:${DOLPHIN_MARCH}:clang-thinlto-dx11"
 OUT_DLL_DIR="$STAGE_DIR/dxvk/x86_64-windows"
 
 if stamp_matches "dxvk" "$STAMP_KEY" && [[ -f "$OUT_DLL_DIR/d3d11.dll" ]] && [[ -f "$OUT_DLL_DIR/dxgi.dll" ]]; then

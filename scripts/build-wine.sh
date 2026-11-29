@@ -49,11 +49,11 @@ export AR="llvm-ar"
 export RANLIB="llvm-ranlib"
 export CFLAGS="${WINE_OPT_FLAGS} ${WINE_HOST_EXTRA_FLAGS} -march=${DOLPHIN_MARCH} -mtune=generic -flto=thin"
 export CXXFLAGS="${WINE_OPT_FLAGS} ${WINE_HOST_EXTRA_FLAGS} -march=${DOLPHIN_MARCH} -mtune=generic -flto=thin"
-export LDFLAGS="-fuse-ld=lld -flto=thin"
+export LDFLAGS="-fuse-ld=lld -flto=thin -Wl,-O2"
 # Wine PE modules (concrt140/msvcp*) define RTTI symbols via inline asm that ThinLTO DCE strips;
 # keep Wine PE on Clang + lld without LTO while Wine Unix, DXVK, VKD3D-Proton, and NVAPI use ThinLTO.
-export CROSSCFLAGS="${WINE_OPT_FLAGS}"
-export CROSSLDFLAGS="-fuse-ld=lld"
+export CROSSCFLAGS="${WINE_OPT_FLAGS} -march=${DOLPHIN_MARCH} -mtune=generic"
+export CROSSLDFLAGS="-fuse-ld=lld -Wl,-O2"
 
 if [[ ! -x "$WINE_SRC/configure" ]]; then
     echo "[wine] running autogen.sh"

@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  verify:
+    name: Rust Tests, Clippy & Packaging Smoke
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install smoke test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            zstd \
+            binutils \
+            python3 \
+            libvulkan1 \
+            libgnutls30 \
+            libgstreamer1.0-0 \
+            libfontconfig1 \
+            libfreetype6
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Shell syntax check
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for f in scripts/*.sh packaging/arch/PKGBUILD tests/*.sh; do
+            bash -n "$f"
+          done
+
+      - name: Run Rust unit and integration tests
+        run: cargo test
+
+      - name: Run Clippy lints
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build release binary & run packaging smoke test
+        run: |
+          cargo build --release
+          bash tests/packaging_smoke.sh

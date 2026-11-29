@@ -167,7 +167,9 @@ fn build_runtime_env_with_sync_sets_esync_and_sanitizes_steam_scout_ld_library_p
     );
 }
 
-use dolphin_proton::doctor::{CheckSeverity, check_glibc_floor, find_host_lib, parse_glibc_version};
+use dolphin_proton::doctor::{
+    CheckSeverity, check_cpu_x86_64_v3_flags, check_glibc_floor, find_host_lib, parse_glibc_version,
+};
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
@@ -196,6 +198,23 @@ fn glibc_version_parser_and_floor_gating_work_across_distros() {
         "dlopen must resolve libc.so.6 via dynamic linker"
     );
     assert!(find_host_lib("libdolphin_definitely_missing_999.so").is_none());
+}
+
+#[test]
+fn doctor_validates_x86_64_v3_cpu_isa_flags() {
+    let valid_intel = "processor\t: 0\nflags\t\t: fpu vme sse4_2 popcnt avx avx2 bmi1 bmi2 f16c fma movbe abm\n";
+    assert_eq!(check_cpu_x86_64_v3_flags(valid_intel).severity, CheckSeverity::Ok);
+
+    let valid_lzcnt = "flags\t: sse4_2 popcnt avx avx2 bmi1 bmi2 f16c fma movbe lzcnt\n";
+    assert_eq!(check_cpu_x86_64_v3_flags(valid_lzcnt).severity, CheckSeverity::Ok);
+
+    let old_cpu = "flags\t: fpu sse4_2 popcnt avx\n";
+    let fail = check_cpu_x86_64_v3_flags(old_cpu);
+    assert_eq!(fail.severity, CheckSeverity::Fail);
+    assert!(fail.detail.contains("avx2"), "detail: {}", fail.detail);
+    assert!(fail.detail.contains("fma"), "detail: {}", fail.detail);
+
+    assert_eq!(check_cpu_x86_64_v3_flags("no flags here").severity, CheckSeverity::Warn);
 }
 
 #[test]

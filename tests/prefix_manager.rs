@@ -26,16 +26,13 @@ fn prepare_prefix_preserves_existing_registry_and_user_files() {
     fs::create_dir_all(runner.join("files/lib/vkd3d-proton/x86_64-windows")).unwrap();
     fs::create_dir_all(runner.join("files/lib/nvapi/x86_64-windows")).unwrap();
     fs::create_dir_all(runner.join("files/lib/wine/icu/x86_64-windows")).unwrap();
-    fs::create_dir_all(runner.join("files/lib/wine/icu/i386-windows")).unwrap();
     fs::create_dir_all(runner.join("files/lib/wine/x86_64-windows")).unwrap();
-    for arch in ["x86_64-windows", "i386-windows"] {
-        for dll in ["icudt68.dll", "icuin68.dll", "icuuc68.dll"] {
-            fs::write(
-                runner.join(format!("files/lib/wine/icu/{arch}/{dll}")),
-                dll.as_bytes(),
-            )
-            .unwrap();
-        }
+    for dll in ["icudt68.dll", "icuin68.dll", "icuuc68.dll"] {
+        fs::write(
+            runner.join(format!("files/lib/wine/icu/x86_64-windows/{dll}")),
+            dll.as_bytes(),
+        )
+        .unwrap();
     }
     fs::write(
         runner.join("files/lib/wine/x86_64-windows/steam.exe"),
@@ -96,10 +93,7 @@ fn prepare_prefix_preserves_existing_registry_and_user_files() {
         b"VKD3D_CORE"
     );
     assert_eq!(fs::read(sys32.join("icuuc68.dll")).unwrap(), b"icuuc68.dll");
-    assert_eq!(
-        fs::read(pfx.join("drive_c/windows/syswow64/icuuc68.dll")).unwrap(),
-        b"icuuc68.dll"
-    );
+    assert!(!pfx.join("drive_c/windows/syswow64/icuuc68.dll").exists());
     assert_eq!(fs::read(sys32.join("steam.exe")).unwrap(), b"STEAM_SHIM");
     assert!(!sys32.join("nvapi64.dll").exists());
     assert_eq!(
@@ -112,6 +106,13 @@ fn prepare_prefix_preserves_existing_registry_and_user_files() {
             .trim(),
         "dolphin-proton-11.0-20261125"
     );
+    // Atomic stamp writes must not leave temporary files behind
+    for dir in [&pfx, &compat] {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".tmp."), "leftover atomic temp file: {name}");
+        }
+    }
 
     // Second run with same version is idempotent
     let report2 =

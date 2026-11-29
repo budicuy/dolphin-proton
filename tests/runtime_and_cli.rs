@@ -207,3 +207,105 @@ fn cli_version_and_doctor_commands() {
     );
     assert!(doc_text.contains("FAIL"), "doctor output:\n{doc_text}");
 }
+
+#[test]
+fn cli_proton_log_captures_stdout_and_stderr_into_log_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let runner = tmp.path().join("runner");
+    let compat = tmp.path().join("SHARED");
+    let log_dir = tmp.path().join("proton-logs");
+    let call_log = tmp.path().join("calls.log");
+    create_stub_runner(&runner, true);
+
+    // Override wine stub to emit stdout & stderr when launching the game
+    let wine_stub = runner.join("files/bin/wine");
+    fs::write(
+        &wine_stub,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "wine:$*" >> "$TEST_CALL_LOG"
+if [[ "${1:-}" == "wineboot" ]]; then
+  exit 0
+fi
+echo "STDOUT_GAME_LINE DXVK_LOG_LEVEL=${DXVK_LOG_LEVEL:-}"
+echo "STDERR_GAME_LINE VKD3D_DEBUG=${VKD3D_DEBUG:-}" >&2
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wine_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_dolphin-proton");
+    let status = Command::new(bin)
+        .args(["waitforexitandrun", "/games/MyGame/MyGame-Win64-Shipping.exe"])
+        .env("DOLPHIN_PROTON_ROOT", &runner)
+        .env("STEAM_COMPAT_DATA_PATH", &compat)
+        .env("TEST_CALL_LOG", &call_log)
+        .env("PROTON_LOG", "1")
+        .env("PROTON_LOG_DIR", &log_dir)
+        .status()
+        .expect("run dolphin-proton with PROTON_LOG=1");
+    assert!(status.success());
+
+    let proton_log = log_dir.join("dolphin-proton-MyGame-Win64-Shipping.log");
+    assert!(proton_log.is_file(), "expected {}", proton_log.display());
+    let contents = fs::read_to_string(&proton_log).unwrap();
+    assert!(contents.contains("Dolphin Proton: dolphin-proton-11.0-20261125"));
+    assert!(contents.contains("STDOUT_GAME_LINE DXVK_LOG_LEVEL=info"));
+    assert!(contents.contains("STDERR_GAME_LINE VKD3D_DEBUG=warn"));
+}
+
+#[test]
+fn cli_forwards_sigterm_to_child_and_kills_wineserver_to_prevent_zombies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let runner = tmp.path().join("runner");
+    let compat = tmp.path().join("SHARED");
+    let call_log = tmp.path().join("calls.log");
+    let ready_flag = tmp.path().join("wine.ready");
+    create_stub_runner(&runner, true);
+
+    let wine_stub = runner.join("files/bin/wine");
+    fs::write(
+        &wine_stub,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "wine:$*" >> "$TEST_CALL_LOG"
+if [[ "${1:-}" == "wineboot" ]]; then
+  exit 0
+fi
+trap 'echo "child_got_sigterm" >> "$TEST_CALL_LOG"; exit 143' TERM
+touch "$TEST_READY_FLAG"
+sleep 15 &
+wait $!
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wine_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_dolphin-proton");
+    let mut child = Command::new(bin)
+        .args(["waitforexitandrun", "/tmp/long-running.exe"])
+        .env("DOLPHIN_PROTON_ROOT", &runner)
+        .env("STEAM_COMPAT_DATA_PATH", &compat)
+        .env("TEST_CALL_LOG", &call_log)
+        .env("TEST_READY_FLAG", &ready_flag)
+        .spawn()
+        .expect("spawn dolphin-proton");
+
+    // Wait up to 3s for stub wine process to start and arm its TERM trap
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !ready_flag.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(ready_flag.exists(), "wine stub did not start in time");
+
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+
+    let status = child.wait().expect("wait for dolphin-proton");
+    assert_eq!(status.code(), Some(128 + libc::SIGTERM));
+
+    let log = fs::read_to_string(&call_log).unwrap();
+    assert!(log.contains("child_got_sigterm"), "log was:\n{log}");
+    assert!(log.contains("wineserver:-k"), "log was:\n{log}");
+}

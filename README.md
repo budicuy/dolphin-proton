@@ -1,24 +1,25 @@
 # Dolphin Proton
 
-Pure native, universal `x86-64` Proton runner built in Rust for Linux (`glibc >= 2.35`), running directly on the host without `steam-runtime` / `pressure-vessel` or `umu-launcher`.
+Pure native `x86-64-v3` Proton runner built in Rust for Linux (`glibc >= 2.35`), running directly on the host without `steam-runtime` / `pressure-vessel` or `umu-launcher`.
 
 ## Overview
 
-- **Universal `x86-64` & Clang ThinLTO Build:** Built 64-bit only with Clang + `llvm-mingw` + `lld` ThinLTO (`-march=x86-64 -mtune=generic`, zero debug/test overhead), and Wine configured `--without-ffmpeg --without-unwind` so media uses host GStreamer (`libgstreamer-1.0.so.0`) and unwinding uses standard `libgcc_s.so.1`.
-- **DirectX 12 & Graphics:** `d3d12.dll` / `d3d12core.dll` via VKD3D-Proton `v3.1`, DX11/DXGI via DXVK `v3.1.1`, and opt-in NVAPI (`dxvk-nvapi` `v0.9.3` via `PROTON_ENABLE_NVAPI=1`) — without overriding host GPU driver or shader cache defaults.
+- **`x86-64-v3` & Clang-23 ThinLTO Build:** Built 64-bit only with Clang 23 + `llvm-mingw` + `lld` ThinLTO (`-march=x86-64-v3 -mtune=generic -Wl,-O2`, zero debug/test overhead), and Wine configured `--without-ffmpeg --without-unwind` so media uses host GStreamer (`libgstreamer-1.0.so.0`) and unwinding uses standard `libgcc_s.so.1`. The Rust `proton` wrapper itself stays baseline `x86-64` so `proton doctor` can cleanly report missing `AVX2` flags on older CPUs.
+- **DirectX 12 & Graphics:** `d3d12.dll` / `d3d12core.dll` via VKD3D-Proton `v3.1`, DX11/DXGI via DXVK `v3.2`, and `dxvk-nvapi` `v0.9.3` **auto-enabled on NVIDIA GPUs** (disabled by default on AMD/Intel; override with `PROTON_DISABLE_NVAPI=1` or `PROTON_ENABLE_NVAPI=1`).
 - **3-Tier Kernel Sync:** Automatic runtime detection in priority order: `ntsync` (`/dev/ntsync`) → `fsync` (`futex_waitv`) → `esync` (`WINEESYNC=1`), with plain `wineserver` sync as final fallback.
 - **Native Game Rule Engine:** Built-in rules (Wuthering Waves, Honkai: Star Rail, Genshin Impact, Zenless Zone Zero) with conditional `steam.exe` shim and drop-in user JSON rules (`$XDG_CONFIG_HOME/dolphin-proton/rules/*.json`).
+- **Diagnostics, HDR & Graceful Shutdown:** Supports `PROTON_LOG=1` (+ `PROTON_LOG_DIR`), `PROTON_ENABLE_HDR=1` (`DXVK_HDR=1` + `ENABLE_HDR_WSI=1`), `WINE_LARGE_ADDRESS_AWARE=1` by default, atomic prefix version stamps, and `SIGINT`/`SIGTERM` forwarding with `wineserver -k` cleanup so stopped games never leave zombie processes behind.
 - **Steam Scout & Prefix Compatibility:** Automatically sanitizes injected `steam-runtime` / `ubuntu12_*` `LD_LIBRARY_PATH` entries (preserving `LD_PRELOAD` for overlays/MangoHud), supports `proton runinprefix` for redistributables and prefix helpers (`protontricks`, Winecfg/Winetricks), and guards prefix DLL sync with `flock` (using Btrfs `FICLONE` reflink when available).
-- **Upstream Pins:** Single source of truth in [`versions.env`](versions.env) (`dolphin-proton-11.0-20261130`).
+- **Upstream Pins:** Single source of truth in [`versions.env`](versions.env) (`v0.1.0`, `Dolphin-Proton-x86_64_v3-v0.1.0-20261130.tar.zst`). See [`CHANGELOG.md`](CHANGELOG.md) for release history.
 
 ## System Requirements
 
 | Component | Minimum | Recommended |
 | :--- | :--- | :--- |
-| **CPU** | Any 64-bit `x86-64` processor (Intel/AMD, no AVX2 required) | 4+ physical cores (for parallel shader compilation) |
+| **CPU** | 64-bit **`x86-64-v3`** processor with AVX2/FMA/BMI2 (Intel Haswell Gen 4 2013+ / AMD Excavator or Ryzen 2015+) | 4+ physical cores (for parallel shader compilation) |
 | **OS & `glibc`** | 64-bit Linux with **`glibc >= 2.35`** (see supported distros below) | Modern rolling or LTS distro (`glibc >= 2.35`) |
 | **Kernel & Sync** | Linux 5.x (`WINEESYNC`) | Linux `5.16+` (`WINEFSYNC` / `futex_waitv`) or **`6.14+` (`/dev/ntsync`)** |
-| **GPU & Vulkan** | Vulkan 1.3+ (**DXVK `v3.1.1` & VKD3D-Proton `v3.1`**): NVIDIA GTX 16xx/RTX 20xx+ (driver 550+), AMD RX 5000+ (Mesa RADV 23+), Intel Arc / Gen 11+ (Mesa ANV 23+) | Vulkan 1.3+ with modern Mesa RADV/ANV or NVIDIA 550+ drivers |
+| **GPU & Vulkan** | Vulkan 1.3+ (**DXVK `v3.2` & VKD3D-Proton `v3.1`**): NVIDIA GTX 16xx/RTX 20xx+ (driver 550+), AMD RX 5000+ (Mesa RADV 23+), Intel Arc / Gen 11+ (Mesa ANV 23+) | Vulkan 1.3+ with modern Mesa RADV/ANV or NVIDIA 550+ (620.70+ for Reflex) |
 | **RAM** | 8 GB | 16 GB+ |
 | **Storage** | 2 GB free for runner + game prefixes | SSD / NVMe (Btrfs enables zero-copy `FICLONE` prefix sync) |
 
@@ -79,7 +80,7 @@ After building and packaging (`./scripts/build.sh && ./scripts/package-runner.sh
   ```
 
 - **Lutris:**
-  Extract the packaged runner directory (`dist/dolphin-proton-11.0-20261129`) into `~/.local/share/lutris/runners/wine/`.
+  Extract the packaged runner directory (`dist/dolphin-proton-0.1.0`) into `~/.local/share/lutris/runners/wine/`.
 
 ## Environment Variables & Custom JSON Rules
 
@@ -90,8 +91,13 @@ After building and packaging (`./scripts/build.sh && ./scripts/package-runner.sh
 | `PROTON_NO_NTSYNC=1` | Disable `/dev/ntsync` and fall back to `fsync` (or `esync`) |
 | `PROTON_NO_FSYNC=1` | Disable `WINEFSYNC` (`futex_waitv`) and fall back to `esync` |
 | `PROTON_NO_ESYNC=1` | Disable `WINEESYNC` (falls back to plain `wineserver` sync if `ntsync`/`fsync` are also disabled) |
-| `PROTON_ENABLE_NVAPI=1` | Enable `dxvk-nvapi` (`nvapi64.dll`) |
+| `PROTON_DISABLE_NVAPI=1` | Disable `dxvk-nvapi` (`nvapi64.dll`), which is auto-enabled by default on NVIDIA GPUs |
+| `PROTON_ENABLE_NVAPI=1` | Force-enable `dxvk-nvapi` (`nvapi64.dll`) even when auto-detection sees a non-NVIDIA GPU |
 | `PROTON_ENABLE_WAYLAND=1` | Enable native Wine Wayland driver (`DISPLAY` unset) |
+| `PROTON_ENABLE_HDR=1` | Enable HDR output (`DXVK_HDR=1` and `ENABLE_HDR_WSI=1` unless overridden) |
+| `PROTON_LOG=1` | Capture Wine/DXVK/VKD3D diagnostic output to `dolphin-proton-<game>.log` (`WINEDEBUG`, `DXVK_LOG_LEVEL=info`, `VKD3D_DEBUG=warn` unless overridden) |
+| `PROTON_LOG_DIR` | Directory where `PROTON_LOG=1` writes log files (default: `$HOME`, fallback `/tmp`) |
+| `WINE_LARGE_ADDRESS_AWARE=0` | Opt out of default `WINE_LARGE_ADDRESS_AWARE=1` (32-bit WoW64 >2 GiB address space) |
 | `DOLPHIN_PROTON_NO_RULES=1` | Disable built-in and custom game rules |
 | `DOLPHIN_PROTON_RULES_DIR` | Override custom rules directory (default: `$XDG_CONFIG_HOME/dolphin-proton/rules`) |
 | `DOLPHIN_PROTON_NO_STEAM_SHIM=1` / `DOLPHIN_PROTON_FORCE_STEAM_SHIM=1` | Force-disable or force-enable the conditional `steam.exe` shim |

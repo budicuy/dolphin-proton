@@ -188,7 +188,7 @@ if [[ "${DOLPHIN_PROTON_NO_STRIP:-0}" != "1" ]]; then
     fi
 fi
 
-TARBALL="$ARG_OUT_DIR/${DOLPHIN_PROTON_VERSION}.tar.zst"
+TARBALL="$ARG_OUT_DIR/${DOLPHIN_PROTON_TARBALL_NAME}"
 if command -v zstd >/dev/null 2>&1; then
     tar -C "$ARG_OUT_DIR" --zstd -cf "$TARBALL" "$DOLPHIN_PROTON_VERSION"
     echo "[package] created $TARBALL"

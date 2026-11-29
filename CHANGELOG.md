@@ -1,0 +1,54 @@
+# Changelog
+
+All notable changes to Dolphin Proton are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-11-30
+
+First public beta release of Dolphin Proton (`x86_64_v3`), a native Linux Proton runner written in Rust that runs directly against host libraries (`glibc >= 2.35`) without `steam-runtime`, `pressure-vessel`, or `umu-launcher`.
+
+### Upstream Components
+
+| Component | Version / Ref | Notes |
+| :--- | :--- | :--- |
+| Wine (`CachyOS/wine-cachyos`) | `cd14106e4fc0` | 64-bit WoW64, `--without-ffmpeg --without-unwind` |
+| DXVK (`doitsujin/dxvk`) | `v3.2` | `d3d11.dll`, `dxgi.dll` |
+| VKD3D-Proton (`HansKristian-Work/vkd3d-proton`) | `v3.1` | `d3d12.dll`, `d3d12core.dll` |
+| DXVK-NVAPI (`jp7677/dxvk-nvapi`) | `v0.9.3` | `nvapi64.dll` |
+| ICU (`unicode-org/icu`) | `release-68-2` | `icudt68.dll`, `icuin68.dll`, `icuuc68.dll` (`x86_64`) |
+| Toolchain | Clang 23 + `llvm-mingw` `20261117` | `lld` ThinLTO, `-march=x86-64-v3 -mtune=generic -Wl,-O2` |
+
+### Added
+
+#### Build and Toolchain
+- 64-bit-only (`x86_64`) build pipeline using Clang 23, `llvm-mingw`, and `lld` ThinLTO for Wine Unix libraries, DXVK, VKD3D-Proton, DXVK-NVAPI, and the Rust wrapper.
+- Default `x86-64-v3` ISA target (`AVX2`, `FMA`, `BMI1`, `BMI2`, `F16C`, `MOVBE`) for Wine and graphics DLLs, while keeping the `proton` launcher binary on baseline `x86-64` so `proton doctor` reports unsupported CPUs cleanly.
+- Release stripping for Wine, DXVK, VKD3D-Proton, and NVAPI (`-g0 -DNDEBUG -DWINE_NO_TRACE_MSGS -DWINE_NO_DEBUG_MSGS`, `--strip`, `-Db_ndebug=true`) and removal of Wine static archives (`.a`) and test binaries.
+- Host-media configuration (`--without-ffmpeg --without-unwind`) using host GStreamer and `libgcc_s.so.1`, compiled against Ubuntu 22.04 to keep the `glibc` symbol ceiling at `<= 2.35`.
+
+#### Runtime Wrapper and Prefix Management
+- Native Rust `proton` CLI supporting `waitforexitandrun`, `run`, `runinprefix`, `doctor`, `version`, `getcompatpath`, and `getnativepath`.
+- Automatic 3-tier kernel synchronization fallback: `ntsync` (`/dev/ntsync`) -> `fsync` (`futex_waitv`) -> `esync` (`WINEESYNC=1`) -> plain `wineserver`, with opt-outs (`PROTON_NO_NTSYNC=1`, `PROTON_NO_FSYNC=1`, `PROTON_NO_ESYNC=1`) and automatic soft `RLIMIT_NOFILE` raise to `524288`.
+- Automatic GPU detection for `dxvk-nvapi`: `nvapi64.dll` is enabled by default on NVIDIA GPUs and disabled on AMD/Intel GPUs, with explicit overrides via `PROTON_DISABLE_NVAPI=1` and `PROTON_ENABLE_NVAPI=1`.
+- Diagnostic logging via `PROTON_LOG=1` and `PROTON_LOG_DIR`, capturing stdout and stderr into `dolphin-proton-<executable>.log` with default `WINEDEBUG`, `DXVK_LOG_LEVEL=info`, and `VKD3D_DEBUG=warn` values unless overridden.
+- HDR toggle (`PROTON_ENABLE_HDR=1` setting `DXVK_HDR=1` and `ENABLE_HDR_WSI=1`), Wayland mode (`PROTON_ENABLE_WAYLAND=1`), `WINE_LARGE_ADDRESS_AWARE=1` default, and per-prefix shader cache directory pinning for DXVK, VKD3D-Proton, NVIDIA, and Mesa.
+- `SIGINT` and `SIGTERM` forwarding to child `wine` processes followed by `wineserver -k` teardown to prevent orphaned Wine processes on shutdown.
+- `flock`-serialized prefix initialization, zero-copy `FICLONE` reflink DLL sync on supported filesystems, foreign-runner symlink pruning with fast warm-launch sentinel checks, atomic version stamp writes, and automatic Steam Scout `LD_LIBRARY_PATH` sanitization while keeping `LD_PRELOAD` intact.
+
+#### Game Rules and Diagnostics
+- Built-in rule engine for Wuthering Waves, Honkai: Star Rail, Genshin Impact, and Zenless Zone Zero, plus user JSON rules under `$XDG_CONFIG_HOME/dolphin-proton/rules/*.json`.
+- Minimal native `steam.exe` child-launcher shim activated conditionally per game rule, `WINE_DISABLE_VULKAN_OPWR=1` default for login WebView compatibility, and the `ws2_32` timeout fix patch for Genshin Impact.
+- `proton doctor` host and bundle check covering sync tier, `glibc >= 2.35`, `x86-64-v3` CPU flags, GPU NVAPI status, runner binaries, rule engine validation, host shared libraries via `dlopen`, and GStreamer plugins.
+
+#### Packaging and CI
+- Multi-launcher packaging (`dolphin-native.json`, `compatibilitytool.vdf`, `toolmanifest.vdf`, SHA-256 checksum, and `latest.json` manifest) for Dolphin Launcher, Steam, Heroic Games Launcher, and Lutris.
+- Release archive naming: `Dolphin-Proton-x86_64_v3-v0.1.0-20261130.tar.zst`.
+- Parallel GitHub Actions release pipeline (`build-wine`, `build-windows-dlls`, `build-rust`, `package-and-release`) with automated `readelf` checks enforcing `glibc <= 2.35` and forbidding `libav*`/`libunwind*` `DT_NEEDED` entries.
+- Push and pull-request CI workflow running shell syntax checks, `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `tests/packaging_smoke.sh`.
+
+### Requirements
+
+- 64-bit Linux distribution with `glibc >= 2.35` (Ubuntu 22.04+, Debian 12+, Fedora 39+, Arch Linux, openSUSE Tumbleweed, SteamOS 3.6+)
+- `x86-64-v3` CPU with `AVX2`, `FMA`, and `BMI2` (Intel Haswell 2013+ or AMD Excavator/Ryzen 2015+)
+- Vulkan 1.3+ capable GPU and host Vulkan/GStreamer/GnuTLS/Fontconfig/FreeType libraries

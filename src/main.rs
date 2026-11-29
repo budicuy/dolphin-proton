@@ -7,16 +7,99 @@ use dolphin_proton::rules::{
     RuleEvaluation, apply_ensure_files, evaluate_rules, load_rules, should_use_steam_shim,
 };
 use dolphin_proton::runtime::{
-    RuntimeEnv, build_runtime_env_with_sync, is_fsync_available, is_ntsync_available,
+    RuntimeEnv, build_runtime_env_with_caps, is_fsync_available, is_ntsync_available,
+    is_nvidia_gpu_present, resolve_proton_log_path,
 };
 use std::collections::BTreeMap;
 use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 /// Target soft `RLIMIT_NOFILE` ceiling so `WINEESYNC=1` does not hit `EMFILE`
 /// on distros that default to a 1024 soft file-descriptor limit.
 const TARGET_NOFILE_SOFT: libc::rlim_t = 524_288;
+
+static ACTIVE_CHILD_PID: AtomicI32 = AtomicI32::new(0);
+static RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn handle_termination_signal(sig: libc::c_int) {
+    RECEIVED_SIGNAL.store(sig, Ordering::SeqCst);
+    let pid = ACTIVE_CHILD_PID.load(Ordering::SeqCst);
+    if pid > 0 {
+        unsafe {
+            libc::kill(pid, sig);
+        }
+    }
+}
+
+fn install_signal_handlers() {
+    RECEIVED_SIGNAL.store(0, Ordering::SeqCst);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_termination_signal as *const () as usize;
+        sa.sa_flags = 0;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+fn has_bundled_nvidia_nvapi(runner_root: &Path) -> bool {
+    is_nvidia_gpu_present()
+        && runner_root
+            .join("files/lib/nvapi/x86_64-windows/nvapi64.dll")
+            .is_file()
+}
+
+fn spawn_and_wait_with_signal_cleanup(
+    cmd: &mut Command,
+    wine_bin: &Path,
+    wineserver_bin: &Path,
+    env: &BTreeMap<String, String>,
+    wait_for_exit: bool,
+) -> Result<i32, String> {
+    install_signal_handlers();
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("failed to execute {}: {err}", wine_bin.display()))?;
+
+    let pid = child.id() as i32;
+    ACTIVE_CHILD_PID.store(pid, Ordering::SeqCst);
+    let early_sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
+    if early_sig != 0 {
+        unsafe {
+            libc::kill(pid, early_sig);
+        }
+    }
+
+    let status = loop {
+        match child.wait() {
+            Ok(st) => break st,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                ACTIVE_CHILD_PID.store(0, Ordering::SeqCst);
+                return Err(format!("failed to wait for {}: {err}", wine_bin.display()));
+            }
+        }
+    };
+    ACTIVE_CHILD_PID.store(0, Ordering::SeqCst);
+
+    let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
+    if sig != 0 {
+        let _ = Command::new(wineserver_bin).arg("-k").envs(env).status();
+        return Ok(128 + sig);
+    }
+
+    if wait_for_exit {
+        let _ = Command::new(wineserver_bin).arg("-w").envs(env).status();
+    }
+
+    Ok(status.code().unwrap_or(1))
+}
 
 fn raise_nofile_limit(target_soft: libc::rlim_t) -> Option<libc::rlim_t> {
     let mut lim = libc::rlimit {
@@ -145,12 +228,13 @@ fn run_in_prefix(runner_root: &Path, args: &[String]) -> Result<i32, String> {
     let layout = resolve_prefix_layout(compat_env.as_deref(), prefix_env.as_deref())?;
 
     let host_env: BTreeMap<String, String> = env::vars().collect();
-    let rt = build_runtime_env_with_sync(
+    let rt = build_runtime_env_with_caps(
         runner_root,
         &layout,
         &host_env,
         is_ntsync_available(),
         is_fsync_available(),
+        has_bundled_nvidia_nvapi(runner_root),
         &RuleEvaluation::default(),
     );
 
@@ -158,14 +242,52 @@ fn run_in_prefix(runner_root: &Path, args: &[String]) -> Result<i32, String> {
 
     ensure_prefix_ready(runner_root, &layout, &manifest.version, &rt)?;
 
-    let status = Command::new(&rt.wine_bin)
-        .arg(exe)
-        .args(exe_args)
-        .envs(&rt.env)
-        .status()
-        .map_err(|err| format!("failed to execute {}: {err}", rt.wine_bin.display()))?;
+    let mut cmd = Command::new(&rt.wine_bin);
+    cmd.arg(exe).args(exe_args).envs(&rt.env);
 
-    Ok(status.code().unwrap_or(1))
+    spawn_and_wait_with_signal_cleanup(&mut cmd, &rt.wine_bin, &rt.wineserver_bin, &rt.env, false)
+}
+
+fn attach_proton_log_file(
+    cmd: &mut Command,
+    log_path: &Path,
+    version: &str,
+    exe: &str,
+    rt: &RuntimeEnv,
+) -> Result<(), String> {
+    if let Some(parent) = log_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "failed to create PROTON_LOG directory {}: {err}",
+                parent.display()
+            )
+        })?;
+    }
+
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(log_path)
+        .map_err(|err| format!("failed to open PROTON_LOG file {}: {err}", log_path.display()))?;
+
+    let _ = writeln!(
+        file,
+        "======================\nDolphin Proton: {version}\nExecutable: {exe}\nWINEPREFIX: {}\nNVAPI: {}\nNTSYNC: {} | FSYNC: {} | ESYNC: {}\n======================",
+        rt.env.get("WINEPREFIX").map(String::as_str).unwrap_or(""),
+        if rt.nvapi_enabled { "enabled" } else { "disabled" },
+        rt.env.get("PROTON_USE_NTSYNC").map(String::as_str).unwrap_or("0"),
+        rt.env.get("WINEFSYNC").map(String::as_str).unwrap_or("0"),
+        rt.env.get("WINEESYNC").map(String::as_str).unwrap_or("0"),
+    );
+
+    let stderr_file = file
+        .try_clone()
+        .map_err(|err| format!("failed to clone PROTON_LOG handle: {err}"))?;
+    cmd.stdout(Stdio::from(file)).stderr(Stdio::from(stderr_file));
+    Ok(())
 }
 
 fn run_launch(runner_root: &Path, wait_for_exit: bool, args: &[String]) -> Result<i32, String> {
@@ -186,12 +308,13 @@ fn run_launch(runner_root: &Path, wait_for_exit: bool, args: &[String]) -> Resul
     }
     let rule_eval = evaluate_rules(&loaded_rules.rules, exe, &host_env);
 
-    let rt = build_runtime_env_with_sync(
+    let rt = build_runtime_env_with_caps(
         runner_root,
         &layout,
         &host_env,
         is_ntsync_available(),
         is_fsync_available(),
+        has_bundled_nvidia_nvapi(runner_root),
         &rule_eval,
     );
 
@@ -213,25 +336,19 @@ fn run_launch(runner_root: &Path, wait_for_exit: bool, args: &[String]) -> Resul
     if should_use_steam_shim(&rule_eval, launch_env, has_steam_shim) {
         cmd.arg("C:\\windows\\system32\\steam.exe");
     }
-    let mut child = cmd
-        .arg(exe)
-        .args(exe_args)
-        .envs(launch_env)
-        .spawn()
-        .map_err(|err| format!("failed to execute {}: {err}", rt.wine_bin.display()))?;
+    cmd.arg(exe).args(exe_args).envs(launch_env);
 
-    let status = child
-        .wait()
-        .map_err(|err| format!("failed to wait for {}: {err}", rt.wine_bin.display()))?;
-
-    if wait_for_exit {
-        let _ = Command::new(&rt.wineserver_bin)
-            .arg("-w")
-            .envs(&rt.env)
-            .status();
+    if let Some(log_path) = resolve_proton_log_path(launch_env, exe) {
+        attach_proton_log_file(&mut cmd, &log_path, &manifest.version, exe, &rt)?;
     }
 
-    Ok(status.code().unwrap_or(1))
+    spawn_and_wait_with_signal_cleanup(
+        &mut cmd,
+        &rt.wine_bin,
+        &rt.wineserver_bin,
+        launch_env,
+        wait_for_exit,
+    )
 }
 
 fn exit_code_from_i32(code: i32) -> ExitCode {

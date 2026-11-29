@@ -140,7 +140,10 @@ fn apply_ensure_files_creates_valid_flag_and_rejects_path_traversal() {
 
 use dolphin_proton::config::resolve_prefix_layout;
 use dolphin_proton::rules::RuleEvaluation;
-use dolphin_proton::runtime::build_runtime_env_with_sync;
+use dolphin_proton::runtime::{
+    build_runtime_env_with_caps, build_runtime_env_with_sync, resolve_nvapi_enabled,
+    resolve_proton_log_path,
+};
 
 #[test]
 fn runtime_env_stays_neutral_and_supports_nvapi_opt_in() {
@@ -195,6 +198,127 @@ fn runtime_env_stays_neutral_and_supports_nvapi_opt_in() {
     );
     assert!(rt_dolphin_nvapi.nvapi_enabled);
     assert!(rt_dolphin_nvapi.env.get("WINEDLLOVERRIDES").unwrap().contains("nvapi64=n"));
+    assert_eq!(
+        rt_default.env.get("WINE_LARGE_ADDRESS_AWARE").map(String::as_str),
+        Some("1")
+    );
+}
+
+#[test]
+fn nvapi_auto_enables_on_nvidia_disables_on_amd_and_respects_overrides() {
+    let runner = std::path::Path::new("/opt/dolphin-proton");
+    let layout = resolve_prefix_layout(Some(std::path::Path::new("/tmp/SHARED")), None).unwrap();
+    let empty = BTreeMap::new();
+
+    // Auto-enabled when NVIDIA GPU is present, disabled when absent (AMD/Intel)
+    assert!(resolve_nvapi_enabled(&empty, true));
+    assert!(!resolve_nvapi_enabled(&empty, false));
+
+    let rt_nvidia = build_runtime_env_with_caps(
+        runner,
+        &layout,
+        &empty,
+        true,
+        true,
+        true,
+        &RuleEvaluation::default(),
+    );
+    assert!(rt_nvidia.nvapi_enabled);
+    assert!(
+        rt_nvidia
+            .env
+            .get("WINEDLLOVERRIDES")
+            .unwrap()
+            .contains("nvapi64=n")
+    );
+
+    let rt_amd = build_runtime_env_with_caps(
+        runner,
+        &layout,
+        &empty,
+        true,
+        true,
+        false,
+        &RuleEvaluation::default(),
+    );
+    assert!(!rt_amd.nvapi_enabled);
+    assert!(
+        !rt_amd
+            .env
+            .get("WINEDLLOVERRIDES")
+            .unwrap()
+            .contains("nvapi64=n")
+    );
+
+    // Explicit opt-out disables NVAPI even on NVIDIA
+    let mut disable_env = BTreeMap::new();
+    disable_env.insert("PROTON_DISABLE_NVAPI".to_string(), "1".to_string());
+    assert!(!resolve_nvapi_enabled(&disable_env, true));
+
+    let mut zero_env = BTreeMap::new();
+    zero_env.insert("PROTON_ENABLE_NVAPI".to_string(), "0".to_string());
+    assert!(!resolve_nvapi_enabled(&zero_env, true));
+
+    // Explicit opt-in enables NVAPI even on non-NVIDIA
+    let mut force_env = BTreeMap::new();
+    force_env.insert("PROTON_ENABLE_NVAPI".to_string(), "1".to_string());
+    assert!(resolve_nvapi_enabled(&force_env, false));
+}
+
+#[test]
+fn runtime_env_handles_hdr_proton_log_and_laa_with_user_overrides() {
+    let runner = std::path::Path::new("/opt/dolphin-proton");
+    let layout = resolve_prefix_layout(Some(std::path::Path::new("/tmp/SHARED")), None).unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("PROTON_ENABLE_HDR".to_string(), "1".to_string());
+    env.insert("PROTON_LOG".to_string(), "1".to_string());
+    env.insert("PROTON_LOG_DIR".to_string(), "/tmp/mylogs".to_string());
+    env.insert("WINE_LARGE_ADDRESS_AWARE".to_string(), "0".to_string());
+
+    let rt = build_runtime_env_with_sync(runner, &layout, &env, true, true, &RuleEvaluation::default());
+    assert_eq!(rt.env.get("DXVK_HDR").map(String::as_str), Some("1"));
+    assert_eq!(rt.env.get("ENABLE_HDR_WSI").map(String::as_str), Some("1"));
+    assert_eq!(
+        rt.env.get("WINE_LARGE_ADDRESS_AWARE").map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(rt.env.get("DXVK_LOG_LEVEL").map(String::as_str), Some("info"));
+    assert_eq!(rt.env.get("VKD3D_DEBUG").map(String::as_str), Some("warn"));
+    assert!(rt.env.get("WINEDEBUG").unwrap().contains("+timestamp"));
+
+    let log_path = resolve_proton_log_path(
+        &rt.env,
+        "/home/user/game/wuwa/Client-Win64-Shipping.exe",
+    )
+    .expect("PROTON_LOG=1 must resolve log path");
+    assert_eq!(
+        log_path,
+        std::path::PathBuf::from("/tmp/mylogs/dolphin-proton-Client-Win64-Shipping.log")
+    );
+
+    // User explicit debug/HDR overrides always win
+    env.insert("DXVK_HDR".to_string(), "0".to_string());
+    env.insert("DXVK_LOG_LEVEL".to_string(), "error".to_string());
+    env.insert("VKD3D_DEBUG".to_string(), "info".to_string());
+    env.insert("WINEDEBUG".to_string(), "-all".to_string());
+    let rt_override =
+        build_runtime_env_with_sync(runner, &layout, &env, true, true, &RuleEvaluation::default());
+    assert_eq!(rt_override.env.get("DXVK_HDR").map(String::as_str), Some("0"));
+    assert_eq!(
+        rt_override.env.get("DXVK_LOG_LEVEL").map(String::as_str),
+        Some("error")
+    );
+    assert_eq!(
+        rt_override.env.get("VKD3D_DEBUG").map(String::as_str),
+        Some("info")
+    );
+    assert_eq!(rt_override.env.get("WINEDEBUG").map(String::as_str), Some("-all"));
+
+    // Disabled PROTON_LOG resolves to None
+    let mut off_env = BTreeMap::new();
+    off_env.insert("PROTON_LOG".to_string(), "0".to_string());
+    assert!(resolve_proton_log_path(&off_env, "/tmp/game.exe").is_none());
 }
 
 #[test]

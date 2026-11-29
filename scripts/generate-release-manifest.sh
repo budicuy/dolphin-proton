@@ -53,7 +53,7 @@ fi
 mkdir -p "$OUT_DIR"
 
 if [[ -z "$RELEASE_NOTES" ]]; then
-    RELEASE_NOTES="Universal x86-64 build with DXVK ${DXVK_REF}, VKD3D-Proton ${VKD3D_PROTON_REF}."
+    RELEASE_NOTES="Dolphin Proton ${DOLPHIN_PROTON_RELEASE_TAG} (x86-64-v3) with Wine CachyOS, DXVK ${DXVK_REF}, VKD3D-Proton ${VKD3D_PROTON_REF}, and dxvk-nvapi ${DXVK_NVAPI_REF}."
 fi
 
 ASSET_NAME="$(basename "$TARBALL")"

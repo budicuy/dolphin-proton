@@ -9,7 +9,9 @@ SRC_DIR="${SRC_DIR:-$BUILD_DIR/src}"
 STAGE_DIR="${STAGE_DIR:-$BUILD_DIR/stage}"
 STAMP_DIR="${STAMP_DIR:-$BUILD_DIR/.stamps}"
 DIST_DIR="${DIST_DIR:-$REPO_ROOT/dist}"
-DOLPHIN_MARCH="${DOLPHIN_MARCH:-x86-64}"
+DOLPHIN_MARCH="${DOLPHIN_MARCH:-x86-64-v3}"
+DOLPHIN_ARCH_LABEL="${DOLPHIN_MARCH//-/_}"
+DOLPHIN_PROTON_TARBALL_NAME="${DOLPHIN_PROTON_TARBALL_NAME:-Dolphin-Proton-${DOLPHIN_ARCH_LABEL}-${DOLPHIN_PROTON_RELEASE_TAG}-${DOLPHIN_PROTON_RELEASE_DATE}.tar.zst}"
 LLVM_MINGW_DIR="${LLVM_MINGW_DIR:-$REPO_ROOT/build/toolchains/llvm-mingw}"
 
 mkdir -p "$BUILD_DIR" "$SRC_DIR" "$STAGE_DIR" "$STAMP_DIR" "$DIST_DIR"
@@ -93,10 +95,10 @@ strip = 'x86_64-w64-mingw32-strip'
 windres = 'x86_64-w64-mingw32-windres'
 
 [built-in options]
-c_args = ['-flto=thin']
-cpp_args = ['-flto=thin']
-c_link_args = ['-fuse-ld=lld', '-flto=thin']
-cpp_link_args = ['-fuse-ld=lld', '-flto=thin']
+c_args = ['-march=${DOLPHIN_MARCH}', '-mtune=generic', '-flto=thin']
+cpp_args = ['-march=${DOLPHIN_MARCH}', '-mtune=generic', '-flto=thin']
+c_link_args = ['-fuse-ld=lld', '-flto=thin', '-Wl,-O2']
+cpp_link_args = ['-fuse-ld=lld', '-flto=thin', '-Wl,-O2']
 
 [host_machine]
 system = 'windows'

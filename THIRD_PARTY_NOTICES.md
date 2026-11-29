@@ -63,3 +63,7 @@ Anyone who receives a binary distribution of Dolphin Proton may rebuild or repla
 ## Credits
 
 Dolphin Proton is made possible by the Wine Project, Valve Corporation (Proton and VKD3D-Proton), the CachyOS team (`wine-cachyos`), Philip Rebohle and the DXVK contributors, Jens Peters / Krzysztof Bogacki and the `dxvk-nvapi` contributors, the Unicode Consortium (ICU), Martin Storsjö (`llvm-mingw`), and the Rust ecosystem contributors.
+
+### Attribution and License Corrections
+
+Every bundled component in this project is intended to comply with its upstream license. If you are a copyright holder or maintainer and notice any missing attribution, inaccurate license text, or source-availability issue, please open an issue at https://github.com/budicuy/dolphin-proton/issues so it can be corrected promptly.

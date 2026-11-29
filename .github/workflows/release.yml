@@ -83,6 +83,9 @@ jobs:
             bison \
             flex \
             ccache \
+            curl \
+            meson \
+            ninja-build \
             pkg-config \
             binutils \
             libvulkan-dev \
@@ -110,10 +113,28 @@ jobs:
             wayland-protocols \
             libxkbcommon-dev \
             libxkbregistry-dev \
+            libxml2-dev \
             libsdl2-dev \
             libdrm-dev
           sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
           sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
+
+      - name: Build libxkbcommon 1.7.0 (for Wine 11 Wayland headers on Ubuntu 22.04)
+        if: steps.wine-stage-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/xkbcommon/libxkbcommon/archive/refs/tags/xkbcommon-1.7.0.tar.gz \
+            | tar -xz -C /tmp
+          meson setup /tmp/xkb-build /tmp/libxkbcommon-xkbcommon-1.7.0 \
+            --prefix=/usr/local \
+            -Denable-docs=false \
+            -Denable-x11=false \
+            -Denable-wayland=false \
+            -Denable-xkbregistry=true
+          ninja -C /tmp/xkb-build -j"$(nproc)"
+          sudo ninja -C /tmp/xkb-build install
+          sudo ldconfig
+          rm -rf /tmp/xkb-build /tmp/libxkbcommon-xkbcommon-1.7.0
 
       - name: Cache Wine ccache
         if: steps.wine-stage-cache.outputs.cache-hit != 'true'
@@ -129,6 +150,7 @@ jobs:
         if: steps.wine-stage-cache.outputs.cache-hit != 'true'
         env:
           CCACHE_MAXSIZE: 4G
+          PKG_CONFIG_PATH: /usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig
         run: |
           ./scripts/build.sh --component wine
           ccache -s || true

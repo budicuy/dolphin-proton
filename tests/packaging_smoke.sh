@@ -68,6 +68,11 @@ RUNNER_DIR="$OUT_DIR/$DOLPHIN_PROTON_VERSION"
 [[ -x "$RUNNER_DIR/proton" ]]
 [[ -f "$RUNNER_DIR/version" ]]
 [[ "$(tr -d '[:space:]' < "$RUNNER_DIR/version")" == "$DOLPHIN_PROTON_VERSION" ]]
+[[ -f "$RUNNER_DIR/LICENSE" ]] || { echo "Missing LICENSE in packaged runner"; exit 1; }
+[[ -f "$RUNNER_DIR/THIRD_PARTY_NOTICES.md" ]] || { echo "Missing THIRD_PARTY_NOTICES.md in packaged runner"; exit 1; }
+[[ -f "$RUNNER_DIR/licenses/LGPL-2.1.txt" ]] || { echo "Missing licenses/LGPL-2.1.txt in packaged runner"; exit 1; }
+[[ -f "$RUNNER_DIR/licenses/ICU-68.2-LICENSE.txt" ]] || { echo "Missing licenses/ICU-68.2-LICENSE.txt in packaged runner"; exit 1; }
+[[ -f "$RUNNER_DIR/licenses/DXVK-ZLIB.txt" ]] || { echo "Missing licenses/DXVK-ZLIB.txt in packaged runner"; exit 1; }
 
 # Validate dolphin-native.json using python3 or jq
 python3 - "$RUNNER_DIR/dolphin-native.json" "$DOLPHIN_PROTON_VERSION" <<'PY'

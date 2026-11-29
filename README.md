@@ -149,3 +149,9 @@ cargo test
 # Run cross-distro host & runner diagnostics
 ~/.local/share/dolphin-launcher/runners/Dolphin-Proton/current/proton doctor
 ```
+
+## License & Credits
+
+Original Dolphin Proton source code (Rust wrapper, build scripts, and `helpers/steam_shim.c`) is licensed under the **MIT License** ([`LICENSE`](LICENSE)). Patch files under `patches/wine/` are licensed under **LGPL-2.1-or-later** to match Wine.
+
+Bundled upstream components (Wine / `wine-cachyos`, VKD3D-Proton, DXVK, DXVK-NVAPI, ICU 68.2, `llvm-mingw` runtime, and Rust dependencies) remain under their respective open-source licenses. Full credits, verbatim license texts (`licenses/`), and LGPL-2.1 source code availability notices are documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and included in every release tarball.

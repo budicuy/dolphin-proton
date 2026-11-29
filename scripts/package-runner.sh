@@ -49,6 +49,13 @@ mkdir -p \
 install -Dm755 "$PROTON_BIN" "$RUNNER_DIR/proton"
 printf '%s\n' "$DOLPHIN_PROTON_VERSION" > "$RUNNER_DIR/version"
 
+# Bundle project license and third-party notices for compliant binary redistribution
+install -Dm644 "$REPO_ROOT/LICENSE" "$RUNNER_DIR/LICENSE"
+install -Dm644 "$REPO_ROOT/THIRD_PARTY_NOTICES.md" "$RUNNER_DIR/THIRD_PARTY_NOTICES.md"
+if [[ -d "$REPO_ROOT/licenses" ]]; then
+    cp -a "$REPO_ROOT/licenses" "$RUNNER_DIR/licenses"
+fi
+
 WINE_SHORT="${WINE_REF:0:8}"
 cat > "$RUNNER_DIR/dolphin-native.json" <<EOF
 {

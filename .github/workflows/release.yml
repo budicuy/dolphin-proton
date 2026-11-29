@@ -153,7 +153,9 @@ jobs:
           PKG_CONFIG_PATH: /opt/xkbcommon-1.7/lib/x86_64-linux-gnu/pkgconfig:/opt/xkbcommon-1.7/lib/pkgconfig:/usr/lib/x86_64-linux-gnu/pkgconfig:/usr/share/pkgconfig
         run: |
           if ! ./scripts/build.sh --component wine; then
-            tail -n 60 build/obj-wine/config.log 2>/dev/null || true
+            if [[ ! -f build/obj-wine/Makefile ]]; then
+              tail -n 60 build/obj-wine/config.log 2>/dev/null || true
+            fi
             exit 1
           fi
           ccache -s || true

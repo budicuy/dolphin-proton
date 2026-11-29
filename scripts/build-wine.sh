@@ -42,8 +42,16 @@ else
     export CXX="g++"
 fi
 WINE_OPT_FLAGS="-O2 -g0 -pipe -DNDEBUG -DWINE_NO_TRACE_MSGS -DWINE_NO_DEBUG_MSGS"
-export CFLAGS="${WINE_OPT_FLAGS} -march=${DOLPHIN_MARCH} -mtune=generic"
-export CXXFLAGS="${WINE_OPT_FLAGS} -march=${DOLPHIN_MARCH} -mtune=generic"
+WINE_HOST_EXTRA_FLAGS=""
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists gstreamer-1.0; then
+    if ! printf '#include <gst/gst.h>\nGstBufferMapInfo m;\n' \
+        | gcc $(pkg-config --cflags gstreamer-1.0) -fsyntax-only -x c - >/dev/null 2>&1; then
+        echo "[wine] GStreamer lacks GstBufferMapInfo (< 1.22); defining fallback GstMapInfo"
+        WINE_HOST_EXTRA_FLAGS="-DGstBufferMapInfo=GstMapInfo"
+    fi
+fi
+export CFLAGS="${WINE_OPT_FLAGS} ${WINE_HOST_EXTRA_FLAGS} -march=${DOLPHIN_MARCH} -mtune=generic"
+export CXXFLAGS="${WINE_OPT_FLAGS} ${WINE_HOST_EXTRA_FLAGS} -march=${DOLPHIN_MARCH} -mtune=generic"
 export CROSSCFLAGS="${WINE_OPT_FLAGS}"
 
 if [[ ! -x "$WINE_SRC/configure" ]]; then

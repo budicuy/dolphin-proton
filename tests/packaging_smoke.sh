@@ -156,7 +156,7 @@ assert data["sha256"] == expected_sha, (data["sha256"], expected_sha)
 assert isinstance(data["size_bytes"], int) and data["size_bytes"] > 0, data["size_bytes"]
 assert "budicuy/dolphin-proton/releases/download/" in data["download_url"], data["download_url"]
 assert data["download_url"].endswith(f"/{expected_tag}/{expected_asset}"), data["download_url"]
-assert data["min_glibc"] == "2.38", data["min_glibc"]
+assert data["min_glibc"] == "2.35", data["min_glibc"]
 assert isinstance(data["published_at"], str) and data["published_at"].endswith("Z"), data["published_at"]
 assert data["release_notes"] == "Smoke test release", data["release_notes"]
 PY

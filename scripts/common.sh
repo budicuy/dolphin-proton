@@ -26,15 +26,19 @@ ensure_git_checkout() {
     local dest="$3"
 
     if [[ ! -d "$dest/.git" ]]; then
-        git clone "$url" "$dest"
+        mkdir -p "$dest"
+        git -C "$dest" init -q
+        git -C "$dest" remote add origin "$url"
     fi
 
-    git -C "$dest" fetch --tags --force origin
-    git -C "$dest" checkout -f "$ref"
-    git -C "$dest" reset --hard "$ref"
+    if ! git -C "$dest" fetch --depth 1 --no-tags --force origin "$ref" 2>/dev/null; then
+        git -C "$dest" fetch --tags --force origin
+    fi
+    git -C "$dest" checkout -f FETCH_HEAD 2>/dev/null || git -C "$dest" checkout -f "$ref"
+    git -C "$dest" reset --hard HEAD
     git -C "$dest" clean -fdx
     if [[ -f "$dest/.gitmodules" ]]; then
-        git -C "$dest" submodule update --init --recursive
+        git -C "$dest" submodule update --init --depth 1 --recursive
     fi
 }
 

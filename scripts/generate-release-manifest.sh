@@ -87,7 +87,7 @@ manifest = {
     "download_url": download_url,
     "sha256": sha256,
     "size_bytes": int(size_bytes_raw),
-    "min_glibc": "2.38",
+    "min_glibc": "2.35",
     "published_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "release_notes": release_notes,
 }

@@ -1,6 +1,6 @@
 # Dolphin Proton
 
-Pure native, universal `x86-64` Proton runner built in Rust for Linux (`glibc >= 2.38`), running directly on the host without `steam-runtime` / `pressure-vessel` or `umu-launcher`.
+Pure native, universal `x86-64` Proton runner built in Rust for Linux (`glibc >= 2.35`), running directly on the host without `steam-runtime` / `pressure-vessel` or `umu-launcher`.
 
 ## Overview
 
@@ -16,16 +16,16 @@ Pure native, universal `x86-64` Proton runner built in Rust for Linux (`glibc >=
 | Component | Minimum | Recommended |
 | :--- | :--- | :--- |
 | **CPU** | Any 64-bit `x86-64` processor (Intel/AMD, no AVX2 required) | 4+ physical cores (for parallel shader compilation) |
-| **OS & `glibc`** | 64-bit Linux with **`glibc >= 2.38`** (see supported distros below) | Modern rolling or recent LTS distro (`glibc >= 2.38`) |
+| **OS & `glibc`** | 64-bit Linux with **`glibc >= 2.35`** (see supported distros below) | Modern rolling or LTS distro (`glibc >= 2.35`) |
 | **Kernel & Sync** | Linux 5.x (`WINEESYNC`) | Linux `5.16+` (`WINEFSYNC` / `futex_waitv`) or **`6.14+` (`/dev/ntsync`)** |
 | **GPU & Vulkan** | Vulkan 1.3+ (**DXVK `v3.1.1` & VKD3D-Proton `v3.1`**): NVIDIA GTX 16xx/RTX 20xx+ (driver 550+), AMD RX 5000+ (Mesa RADV 23+), Intel Arc / Gen 11+ (Mesa ANV 23+) | Vulkan 1.3+ with modern Mesa RADV/ANV or NVIDIA 550+ drivers |
 | **RAM** | 8 GB | 16 GB+ |
 | **Storage** | 2 GB free for runner + game prefixes | SSD / NVMe (Btrfs enables zero-copy `FICLONE` prefix sync) |
 
-### Supported Distributions (`glibc >= 2.38`)
+### Supported Distributions (`glibc >= 2.35`)
 
-- **Supported:** Ubuntu 24.04+, Linux Mint 22+, Debian 13 (Trixie)+, Fedora 39+, Nobara, Bazzite, Arch Linux, CachyOS, EndeavourOS, openSUSE Tumbleweed, SteamOS 3.6+.
-- **Not Supported (Level 1 Host Builds):** Older LTS distributions with `glibc < 2.38` such as Ubuntu 22.04 (`glibc 2.35`) or Debian 12 (`glibc 2.36`). `proton doctor` checks `host:glibc` and reports `[FAIL]` if `< 2.38`.
+- **Supported:** Ubuntu 22.04+, Linux Mint 21+, Debian 12 (Bookworm)+, Fedora 39+, Nobara, Bazzite, Arch Linux, CachyOS, EndeavourOS, openSUSE Tumbleweed, SteamOS 3.6+.
+- **Not Supported (Level 1 Host Builds):** Older distributions with `glibc < 2.35` (such as Ubuntu 20.04 or Debian 11). `proton doctor` checks `host:glibc` and reports `[FAIL]` if `< 2.35`.
 
 ## Host Dependencies per Distro
 

@@ -16,13 +16,19 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    runs-on: ubuntu-24.04
+  meta:
+    name: Validate & Resolve Metadata
+    runs-on: ubuntu-22.04
+    outputs:
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      proton_version: ${{ steps.resolve.outputs.proton_version }}
+      wine_ref: ${{ steps.resolve.outputs.wine_ref }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Validate release tag against versions.env
+        id: resolve
         shell: bash
         run: |
           set -euo pipefail
@@ -45,24 +51,38 @@ jobs:
             exit 1
           fi
 
-          echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
-          echo "DOLPHIN_PROTON_VERSION=$DOLPHIN_PROTON_VERSION" >> "$GITHUB_ENV"
+          {
+            echo "release_tag=$RELEASE_TAG"
+            echo "proton_version=$DOLPHIN_PROTON_VERSION"
+            echo "wine_ref=$WINE_REF"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Install Ubuntu 24.04 build dependencies
+  build-wine:
+    name: Build Wine (Ubuntu 22.04 / glibc 2.35)
+    needs: meta
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore cached Wine stage
+        id: wine-stage-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/stage/wine
+            build/.stamps/wine.stamp
+          key: wine-stage-u2204-${{ needs.meta.outputs.wine_ref }}-${{ hashFiles('scripts/build-wine.sh', 'patches/wine/**') }}
+
+      - name: Install Ubuntu 22.04 Wine build dependencies
+        if: steps.wine-stage-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             mingw-w64 \
-            meson \
-            ninja-build \
-            glslang-tools \
             bison \
             flex \
             ccache \
-            zstd \
-            curl \
-            unzip \
-            python3 \
             pkg-config \
             binutils \
             libvulkan-dev \
@@ -91,36 +111,144 @@ jobs:
             libxkbregistry-dev \
             libsdl2-dev \
             libdrm-dev
-          # DXVK & VKD3D-Proton require MinGW POSIX threads (Ubuntu defaults to win32)
           sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
           sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
+
+      - name: Cache Wine ccache
+        if: steps.wine-stage-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-wine-u2204-${{ needs.meta.outputs.wine_ref }}-${{ hashFiles('patches/wine/**') }}
+          restore-keys: |
+            ccache-wine-u2204-${{ needs.meta.outputs.wine_ref }}-
+            ccache-wine-u2204-
+
+      - name: Build Wine CachyOS
+        if: steps.wine-stage-cache.outputs.cache-hit != 'true'
+        env:
+          CCACHE_MAXSIZE: 4G
+        run: |
+          ./scripts/build.sh --component wine
+          ccache -s || true
+
+      - name: Pack Wine stage archive
+        run: |
+          tar --zstd -cf build/stage-wine.tar.zst -C build/stage wine
+
+      - name: Upload Wine stage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage-wine
+          path: build/stage-wine.tar.zst
+          retention-days: 1
+
+  build-windows-dlls:
+    name: Build DXVK, VKD3D, NVAPI, ICU & Shim
+    needs: meta
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Windows cross-compile toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mingw-w64 \
+            meson \
+            ninja-build \
+            glslang-tools \
+            ccache \
+            curl \
+            unzip
+          sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
+          sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
+
+      - name: Cache Windows DLL ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-win-dlls-u2404-${{ hashFiles('scripts/build-dxvk.sh', 'scripts/build-vkd3d.sh', 'scripts/build-nvapi.sh') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-win-dlls-u2404-${{ hashFiles('scripts/build-dxvk.sh', 'scripts/build-vkd3d.sh', 'scripts/build-nvapi.sh') }}-
+            ccache-win-dlls-u2404-
+
+      - name: Build DXVK, VKD3D-Proton, NVAPI, ICU, and Steam shim
+        env:
+          CCACHE_MAXSIZE: 2G
+        run: |
+          ./scripts/build.sh --component dxvk
+          ./scripts/build.sh --component vkd3d
+          ./scripts/build.sh --component nvapi
+          ./scripts/build.sh --component icu
+          ./scripts/build.sh --component shim
+          ccache -s || true
+
+      - name: Pack Windows DLLs stage archive
+        run: |
+          tar -cf build/stage-windows-dlls.tar -C build/stage dxvk vkd3d nvapi icu shim
+
+      - name: Upload Windows DLL stage artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage-windows-dlls
+          path: build/stage-windows-dlls.tar
+          retention-days: 1
+
+  build-rust:
+    name: Build & Test Rust Wrapper (Ubuntu 22.04 / glibc 2.35)
+    needs: meta
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache ccache
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ccache
-          key: ccache-ubuntu-24.04-${{ hashFiles('versions.env', 'scripts/*.sh', 'patches/**/*') }}
-          restore-keys: |
-            ccache-ubuntu-24.04-
-          save-always: true
-
-      - name: Cache Cargo target
-        uses: actions/cache@v4
-        with:
-          path: target
-          key: cargo-target-ubuntu-24.04-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
-          restore-keys: |
-            cargo-target-ubuntu-24.04-
-          save-always: true
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
 
       - name: Run Rust unit and integration tests
         run: cargo test
 
-      - name: Build Dolphin Proton components
-        run: ./scripts/build.sh
+      - name: Build dolphin-proton release binary
+        run: cargo build --release
+
+      - name: Upload dolphin-proton binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-bin
+          path: target/release/dolphin-proton
+          retention-days: 1
+
+  package-and-release:
+    name: Package, Audit glibc & Publish Release
+    needs: [meta, build-wine, build-windows-dlls, build-rust]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zstd binutils python3
+
+      - name: Download staged build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: build/stage
+
+      - name: Assemble staged directories
+        run: |
+          mkdir -p target/release
+          mv build/stage/rust-bin/dolphin-proton target/release/dolphin-proton
+          chmod +x target/release/dolphin-proton
+          tar --zstd -xf build/stage/stage-wine/stage-wine.tar.zst -C build/stage
+          tar -xf build/stage/stage-windows-dlls/stage-windows-dlls.tar -C build/stage
+          rm -rf build/stage/rust-bin build/stage/stage-wine build/stage/stage-windows-dlls
 
       - name: Package runner
         run: ./scripts/package-runner.sh
@@ -128,35 +256,40 @@ jobs:
       - name: Run packaging smoke tests
         run: bash tests/packaging_smoke.sh
 
-      - name: Audit ELF DT_NEEDED dependencies
+      - name: Audit ELF DT_NEEDED & glibc <= 2.35 ceiling
         shell: bash
         run: |
           set -euo pipefail
-          RUNNER_DIR="dist/${DOLPHIN_PROTON_VERSION}"
+          RUNNER_DIR="dist/${{ needs.meta.outputs.proton_version }}"
           while IFS= read -r -d '' elf; do
             if [[ "$(od -An -tx1 -N4 "$elf" 2>/dev/null | tr -d ' \n')" == "7f454c46" ]]; then
               if readelf -d "$elf" | grep -E '\(NEEDED\).*(libav|libunwind)'; then
                 echo "ERROR: forbidden DT_NEEDED dependency found in $elf" >&2
                 exit 1
               fi
+              if readelf -V "$elf" 2>/dev/null | grep -qE 'GLIBC_2\.(3[6-9]|[4-9][0-9])'; then
+                echo "ERROR: symbol requiring glibc > 2.35 found in $elf" >&2
+                readelf -V "$elf" | grep -E 'GLIBC_2\.(3[6-9]|[4-9][0-9])' >&2
+                exit 1
+              fi
             fi
           done < <(find "$RUNNER_DIR/proton" "$RUNNER_DIR/files/bin" "$RUNNER_DIR/files/lib/wine/x86_64-unix" -type f -print0)
-          echo "ELF audit passed: zero libav*/libunwind* DT_NEEDED dependencies."
+          echo "ELF audit passed: zero libav*/libunwind* DT_NEEDED and all symbols <= GLIBC_2.35."
 
       - name: Generate release manifest and checksum
         run: |
           ./scripts/generate-release-manifest.sh \
-            --tarball "dist/${DOLPHIN_PROTON_VERSION}.tar.zst" \
-            --tag "${RELEASE_TAG}" \
+            --tarball "dist/${{ needs.meta.outputs.proton_version }}.tar.zst" \
+            --tag "${{ needs.meta.outputs.release_tag }}" \
             --repo "${{ github.repository }}" \
             --out-dir dist
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ env.RELEASE_TAG }}
-          name: Dolphin Proton ${{ env.RELEASE_TAG }}
+          tag_name: ${{ needs.meta.outputs.release_tag }}
+          name: Dolphin Proton ${{ needs.meta.outputs.release_tag }}
           files: |
-            dist/${{ env.DOLPHIN_PROTON_VERSION }}.tar.zst
-            dist/${{ env.DOLPHIN_PROTON_VERSION }}.tar.zst.sha256
+            dist/${{ needs.meta.outputs.proton_version }}.tar.zst
+            dist/${{ needs.meta.outputs.proton_version }}.tar.zst.sha256
             dist/latest.json

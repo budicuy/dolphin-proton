@@ -179,9 +179,10 @@ fn glibc_version_parser_and_floor_gating_work_across_distros() {
     assert_eq!(parse_glibc_version("invalid"), None);
     assert_eq!(parse_glibc_version(""), None);
 
-    assert_eq!(check_glibc_floor("2.35").severity, CheckSeverity::Fail);
-    assert_eq!(check_glibc_floor("2.36").severity, CheckSeverity::Fail);
-    assert_eq!(check_glibc_floor("2.37").severity, CheckSeverity::Fail);
+    assert_eq!(check_glibc_floor("2.34").severity, CheckSeverity::Fail);
+    assert_eq!(check_glibc_floor("2.35").severity, CheckSeverity::Ok);
+    assert_eq!(check_glibc_floor("2.36").severity, CheckSeverity::Ok);
+    assert_eq!(check_glibc_floor("2.37").severity, CheckSeverity::Ok);
     assert_eq!(check_glibc_floor("2.38").severity, CheckSeverity::Ok);
     assert_eq!(check_glibc_floor("2.39").severity, CheckSeverity::Ok);
     assert_eq!(check_glibc_floor("2.44").severity, CheckSeverity::Ok);

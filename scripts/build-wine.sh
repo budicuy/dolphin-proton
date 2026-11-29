@@ -27,6 +27,14 @@ rm -rf "$WINE_OBJ" "$STAGE_DIR/wine"
 mkdir -p "$WINE_OBJ" "$STAGE_DIR/wine"
 
 if [[ -n "$CC_WRAPPER" ]]; then
+    CCACHE_BIN_DIR="$BUILD_DIR/ccache-bin"
+    mkdir -p "$CCACHE_BIN_DIR"
+    for tool in gcc g++ x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ i686-w64-mingw32-gcc i686-w64-mingw32-g++; do
+        if command -v "$tool" >/dev/null 2>&1; then
+            ln -sf "$(command -v ccache)" "$CCACHE_BIN_DIR/$tool"
+        fi
+    done
+    export PATH="$CCACHE_BIN_DIR:$PATH"
     export CC="ccache gcc"
     export CXX="ccache g++"
 else

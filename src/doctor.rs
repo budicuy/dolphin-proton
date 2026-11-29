@@ -6,7 +6,7 @@ use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const MIN_GLIBC_VERSION: (u16, u16) = (2, 38);
+pub const MIN_GLIBC_VERSION: (u16, u16) = (2, 35);
 
 #[repr(C)]
 struct LinkMap {
@@ -45,7 +45,7 @@ pub fn parse_glibc_version(raw: &str) -> Option<(u16, u16)> {
     Some((major, minor))
 }
 
-/// Evaluates whether the host glibc version meets `MIN_GLIBC_VERSION` (`2.38`).
+/// Evaluates whether the host glibc version meets `MIN_GLIBC_VERSION` (`2.35`).
 pub fn check_glibc_floor(raw: &str) -> DoctorCheck {
     match parse_glibc_version(raw) {
         Some(ver) if ver >= MIN_GLIBC_VERSION => DoctorCheck {

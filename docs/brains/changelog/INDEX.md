@@ -1,0 +1,7 @@
+# Indeks Changelog Proyek
+
+> Acuan cepat riwayat versi (terbaru di atas). Saat `systematic-debugging` Fase 1, pindai kolom **Area / File Utama** dan **Ringkasan** terlebih dahulu untuk menemukan versi yang menyentuh fitur bermasalah sebelum membuka file detailnya.
+
+| Versi | Tanggal | Topik | Ringkasan | Area / File Utama | File |
+|---|---|---|---|---|---|
+| `v0.1.3` | 05-12-26 | `prefix-fonts-before-wineboot` | Sinkronisasi font prefix sebelum wineboot -u untuk cegah stack overflow WebView | src/main.rs, Cargo.toml, CHANGELOG.md | [changelog-v0.1.3-prefix-fonts-before-wineboot-05-12-26.md](./changelog-v0.1.3-prefix-fonts-before-wineboot-05-12-26.md) |

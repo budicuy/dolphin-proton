@@ -4,6 +4,12 @@ All notable changes to Dolphin Proton are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-05
+
+### Fixed
+- Fixed in-game WebView (`KRWebClient.exe` / Chromium / CEF) still hitting `virtual_setup_exception` stack overflow on newly initialized prefixes by running `sync_prefix_fonts()` **before** `wineboot -u` in `ensure_prefix_ready()` (`src/main.rs`), so Wine registers core TrueType fonts (`tahoma.ttf`, `arial.ttf`, `segoeui.ttf`, etc.) into the prefix registry on first boot.
+- Automatically trigger `wineboot -u` when `sync_prefix_fonts()` links newly added fonts (`fonts_linked > 0`), repairing existing prefixes without requiring users to delete them.
+
 ## [0.1.2] - 2026-12-05
 
 ### Fixed

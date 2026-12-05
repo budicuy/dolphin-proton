@@ -161,7 +161,14 @@ fn ensure_prefix_ready(
     rt: &RuntimeEnv,
 ) -> Result<(), String> {
     let _lock = acquire_prefix_lock(&layout.lock_file)?;
-    let needs_boot = prefix_needs_wineboot(runner_root, layout, manifest_version);
+
+    // Populate drive_c/windows/Fonts BEFORE wineboot -u so Wine registers the core
+    // TrueType fonts (tahoma, arial, segoeui, etc.) in the prefix registry on first
+    // boot and prevents Chromium/CEF/WebView2 infinite font-fallback recursion
+    // (`uisettings2_get_TextScaleFactor` stack overflow).
+    let fonts_linked = sync_prefix_fonts(runner_root, layout)?;
+    let needs_boot =
+        prefix_needs_wineboot(runner_root, layout, manifest_version) || fonts_linked > 0;
 
     if needs_boot {
         // Remove stale symlinks left behind by foreign Proton/Wine builds (e.g. GE-Proton)
@@ -201,10 +208,6 @@ fn ensure_prefix_ready(
         manifest_version,
         rt.nvapi_enabled,
     )?;
-
-    // Ensure drive_c/windows/Fonts has core TrueType fonts so Chromium/CEF/WebView2
-    // does not recurse infinitely in font fallback (uisettings2_get_TextScaleFactor).
-    let _ = sync_prefix_fonts(runner_root, layout)?;
 
     for key in [
         "DXVK_SHADER_CACHE_PATH",

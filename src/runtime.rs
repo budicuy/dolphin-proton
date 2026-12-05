@@ -317,6 +317,12 @@ pub fn build_runtime_env_with_caps(
         .or_insert_with(|| "1".to_string());
 
     let nvapi_enabled = resolve_nvapi_enabled(&env, nvidia_gpu_present);
+    if nvapi_enabled {
+        // DXVK hides NVIDIA GPUs as AMD 0x1002:0x73df by default unless DXVK_ENABLE_NVAPI=1
+        // is set, which otherwise breaks dxvk-nvapi initialization (NVAPI_NVIDIA_DEVICE_NOT_FOUND).
+        env.entry("DXVK_ENABLE_NVAPI".to_string())
+            .or_insert_with(|| "1".to_string());
+    }
 
     let merged_overrides = merge_dll_overrides_with_extras(
         env.get("WINEDLLOVERRIDES").map(String::as_str),
@@ -535,6 +541,73 @@ mod tests {
         assert_eq!(
             rt.env.get("MESA_SHADER_CACHE_DISABLE").map(String::as_str),
             Some("true")
+        );
+    }
+
+    #[test]
+    fn nvapi_enabled_sets_dxvk_enable_nvapi_and_respects_user_override() {
+        let layout = test_layout(Some(PathBuf::from("/tmp/compat")));
+
+        // NVIDIA GPU present -> auto-enables NVAPI and sets DXVK_ENABLE_NVAPI=1
+        let rt_nv = build_runtime_env_with_caps(
+            Path::new("/tmp/runner"),
+            &layout,
+            &BTreeMap::new(),
+            true,
+            true,
+            true,
+            &RuleEvaluation::default(),
+        );
+        assert!(rt_nv.nvapi_enabled);
+        assert_eq!(
+            rt_nv.env.get("DXVK_ENABLE_NVAPI").map(String::as_str),
+            Some("1")
+        );
+
+        // Non-NVIDIA GPU -> NVAPI disabled, DXVK_ENABLE_NVAPI not set
+        let rt_non_nv = build_runtime_env_with_caps(
+            Path::new("/tmp/runner"),
+            &layout,
+            &BTreeMap::new(),
+            true,
+            true,
+            false,
+            &RuleEvaluation::default(),
+        );
+        assert!(!rt_non_nv.nvapi_enabled);
+        assert_eq!(rt_non_nv.env.get("DXVK_ENABLE_NVAPI"), None);
+
+        // Explicit opt-out via PROTON_DISABLE_NVAPI=1 -> DXVK_ENABLE_NVAPI not set
+        let mut opt_out = BTreeMap::new();
+        opt_out.insert("PROTON_DISABLE_NVAPI".to_string(), "1".to_string());
+        let rt_opt_out = build_runtime_env_with_caps(
+            Path::new("/tmp/runner"),
+            &layout,
+            &opt_out,
+            true,
+            true,
+            true,
+            &RuleEvaluation::default(),
+        );
+        assert!(!rt_opt_out.nvapi_enabled);
+        assert_eq!(rt_opt_out.env.get("DXVK_ENABLE_NVAPI"), None);
+
+        // User-provided DXVK_ENABLE_NVAPI=0 is preserved
+        let mut user_override = BTreeMap::new();
+        user_override.insert("DXVK_ENABLE_NVAPI".to_string(), "0".to_string());
+        let rt_override = build_runtime_env_with_caps(
+            Path::new("/tmp/runner"),
+            &layout,
+            &user_override,
+            true,
+            true,
+            true,
+            &RuleEvaluation::default(),
+        );
+        assert!(rt_override.nvapi_enabled);
+        assert_eq!(
+            rt_override.env.get("DXVK_ENABLE_NVAPI").map(String::as_str),
+            Some("0")
         );
     }
 }

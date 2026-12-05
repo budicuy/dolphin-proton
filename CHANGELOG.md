@@ -4,6 +4,11 @@ All notable changes to Dolphin Proton are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-06
+
+### Fixed
+- Fixed DXVK (`dxgi.dll`) hiding NVIDIA GPUs as AMD Radeon RX 6700 XT (`0x1002:0x73df`) and causing `dxvk-nvapi` (`nvapi64.dll`) to fail with `NvAPI_Initialize failed: 0xfffffffa` (`NVAPI_NVIDIA_DEVICE_NOT_FOUND`) even when auto-NVAPI was enabled, by automatically setting `DXVK_ENABLE_NVAPI=1` in `build_runtime_env_with_caps()` (`src/runtime.rs`) whenever `nvapi_enabled` is `true` (while preserving explicit user overrides such as `DXVK_ENABLE_NVAPI=0` or `PROTON_DISABLE_NVAPI=1`).
+
 ## [0.1.3] - 2026-12-05
 
 ### Fixed

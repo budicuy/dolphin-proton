@@ -4,6 +4,16 @@ All notable changes to Dolphin Proton are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-05
+
+### Fixed
+- Fixed Wuthering Waves force-closing with exit code `5` (AntiCheatExpert crash dump) when entering world loading by enabling full WoW64 (`--enable-archs=i386,x86_64`) in `scripts/build-wine.sh` and bundling `files/lib/wine/i386-windows` (`SysWOW64`) in `scripts/package-runner.sh`.
+
+### Changed
+- Added 32-bit `i386_CC` (`i686-w64-mingw32-clang`) and size-optimized `i386_CFLAGS` (`-Os -march=pentium4 -mtune=generic`) while keeping 64-bit Wine PE (`x86_64_CFLAGS`) and Unix libraries on `-O2 -march=x86-64-v3`.
+- Upgraded PE binary stripping in `scripts/package-runner.sh` to `x86_64-w64-mingw32-strip --strip-unneeded` across `x86_64-windows`, `i386-windows`, DXVK, VKD3D-Proton, and NVAPI, and removed unused 32-bit `i386-windows/winedbg.exe`.
+- Switched release tarball compression to `zstd -T0 -19`, reducing the WoW64 archive size from `86 MiB` to `57.4 MiB` (smaller than the previous `62 MiB` 64-bit-only archive; `372 MiB` installed).
+
 ## [0.1.0] - 2026-11-30
 
 First public beta release of Dolphin Proton (`x86_64_v3`), a native Linux Proton runner written in Rust that runs directly against host libraries (`glibc >= 2.35`) without `steam-runtime`, `pressure-vessel`, or `umu-launcher`.

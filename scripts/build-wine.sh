@@ -4,7 +4,7 @@ set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 PATCH_HASH="$(hash_patches "$REPO_ROOT/patches/wine")"
-STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-x64-v3:${PATCH_HASH}"
+STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-os-v3:${PATCH_HASH}"
 
 if stamp_matches "wine" "$STAMP_KEY" && [[ -x "$STAGE_DIR/wine/usr/bin/wine" ]]; then
     echo "[wine] stamp matches ($STAMP_KEY), skipping build"
@@ -40,10 +40,12 @@ if [[ -n "$CC_WRAPPER" ]]; then
     export CC="ccache clang -fuse-ld=lld -Qunused-arguments"
     export CXX="ccache clang++ -fuse-ld=lld -Qunused-arguments"
     export x86_64_CC="ccache x86_64-w64-mingw32-clang -fuse-ld=lld -Qunused-arguments"
+    export i386_CC="ccache i686-w64-mingw32-clang -fuse-ld=lld -Qunused-arguments"
 else
     export CC="clang -fuse-ld=lld -Qunused-arguments"
     export CXX="clang++ -fuse-ld=lld -Qunused-arguments"
     export x86_64_CC="x86_64-w64-mingw32-clang -fuse-ld=lld -Qunused-arguments"
+    export i386_CC="i686-w64-mingw32-clang -fuse-ld=lld -Qunused-arguments"
 fi
 export AR="llvm-ar"
 export RANLIB="llvm-ranlib"
@@ -52,7 +54,9 @@ export CXXFLAGS="${WINE_OPT_FLAGS} ${WINE_HOST_EXTRA_FLAGS} -march=${DOLPHIN_MAR
 export LDFLAGS="-fuse-ld=lld -flto=thin -Wl,-O2"
 # Wine PE modules (concrt140/msvcp*) define RTTI symbols via inline asm that ThinLTO DCE strips;
 # keep Wine PE on Clang + lld without LTO while Wine Unix, DXVK, VKD3D-Proton, and NVAPI use ThinLTO.
-export CROSSCFLAGS="${WINE_OPT_FLAGS} -march=${DOLPHIN_MARCH} -mtune=generic"
+export x86_64_CFLAGS="${WINE_OPT_FLAGS} -march=${DOLPHIN_MARCH} -mtune=generic"
+export i386_CFLAGS="-Os -g0 -pipe -DNDEBUG -DWINE_NO_TRACE_MSGS -DWINE_NO_DEBUG_MSGS -march=pentium4 -mtune=generic"
+export CROSSCFLAGS="${WINE_OPT_FLAGS}"
 export CROSSLDFLAGS="-fuse-ld=lld -Wl,-O2"
 
 if [[ ! -x "$WINE_SRC/configure" ]]; then
@@ -63,7 +67,7 @@ fi
 cd "$WINE_OBJ"
 "$WINE_SRC/configure" \
     --prefix=/usr \
-    --enable-archs=x86_64 \
+    --enable-archs=i386,x86_64 \
     --disable-tests \
     --with-x \
     --with-wayland \

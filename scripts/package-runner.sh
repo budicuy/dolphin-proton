@@ -101,7 +101,7 @@ EOF
 
 cp -a "$WINE_STAGE/bin/wine" "$RUNNER_DIR/files/bin/wine"
 cp -a "$WINE_STAGE/bin/wineserver" "$RUNNER_DIR/files/bin/wineserver"
-for sub in x86_64-unix x86_64-windows; do
+for sub in x86_64-unix x86_64-windows i386-windows; do
     if [[ -d "$WINE_STAGE/lib/wine/$sub" ]]; then
         cp -a "$WINE_STAGE/lib/wine/$sub" "$RUNNER_DIR/files/lib/wine/"
     fi
@@ -160,8 +160,9 @@ SHIM_SRC="$ARG_STAGE_DIR/shim/x86_64-windows/steam.exe"
 [[ -f "$SHIM_SRC" ]] || { echo "Missing staged steam.exe shim: $SHIM_SRC" >&2; exit 1; }
 cp -f "$SHIM_SRC" "$RUNNER_DIR/files/lib/wine/x86_64-windows/steam.exe"
 
-# Drop developer-only static import archives (*.a) that are never used at runtime
+# Drop developer-only static import archives (*.a) and 32-bit winedbg that are never used at runtime
 find "$RUNNER_DIR/files/lib/wine" -type f -name '*.a' -delete
+rm -f "$RUNNER_DIR/files/lib/wine/i386-windows/winedbg.exe"
 
 # Strip DWARF debug sections from real ELF and PE binaries (opt-out: DOLPHIN_PROTON_NO_STRIP=1)
 if [[ "${DOLPHIN_PROTON_NO_STRIP:-0}" != "1" ]]; then
@@ -181,6 +182,7 @@ if [[ "${DOLPHIN_PROTON_NO_STRIP:-0}" != "1" ]]; then
     if command -v x86_64-w64-mingw32-strip >/dev/null 2>&1; then
         find \
             "$RUNNER_DIR/files/lib/wine/x86_64-windows" \
+            "$RUNNER_DIR/files/lib/wine/i386-windows" \
             "$RUNNER_DIR/files/lib/dxvk" \
             "$RUNNER_DIR/files/lib/vkd3d-proton" \
             "$RUNNER_DIR/files/lib/nvapi" \
@@ -188,7 +190,7 @@ if [[ "${DOLPHIN_PROTON_NO_STRIP:-0}" != "1" ]]; then
             | xargs -0 -r -n 32 -P "$(nproc)" bash -c '
                 for f in "$@"; do
                     if [[ "$(od -An -tx1 -N2 "$f" 2>/dev/null | tr -d " \n")" == "4d5a" ]]; then
-                        x86_64-w64-mingw32-strip --strip-debug "$f" 2>/dev/null || true
+                        x86_64-w64-mingw32-strip --strip-unneeded "$f" 2>/dev/null || true
                     fi
                 done
             ' _
@@ -197,7 +199,7 @@ fi
 
 TARBALL="$ARG_OUT_DIR/${DOLPHIN_PROTON_TARBALL_NAME}"
 if command -v zstd >/dev/null 2>&1; then
-    tar -C "$ARG_OUT_DIR" --zstd -cf "$TARBALL" "$DOLPHIN_PROTON_VERSION"
+    tar -C "$ARG_OUT_DIR" -cf - "$DOLPHIN_PROTON_VERSION" | zstd -T0 -19 -f -o "$TARBALL"
     echo "[package] created $TARBALL"
 else
     echo "[package] zstd not found; skipped tarball creation"

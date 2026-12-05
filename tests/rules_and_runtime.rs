@@ -335,6 +335,17 @@ fn runtime_env_respects_user_over_rule_over_defaults_for_dxvk_config_and_opwr() 
         ..Default::default()
     };
 
+    // Default runtime without rule or user override does not force WINE_DISABLE_VULKAN_OPWR
+    let rt_default = build_runtime_env_with_sync(
+        runner,
+        &layout,
+        &BTreeMap::new(),
+        true,
+        true,
+        &RuleEvaluation::default(),
+    );
+    assert_eq!(rt_default.env.get("WINE_DISABLE_VULKAN_OPWR"), None);
+
     // Without user override: rule wins over runtime defaults and DXVK_CONFIG is passed verbatim
     let mut host_env = BTreeMap::new();
     host_env.insert("SteamGameId".to_string(), "0".to_string());

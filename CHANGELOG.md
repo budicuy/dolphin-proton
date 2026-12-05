@@ -4,6 +4,15 @@ All notable changes to Dolphin Proton are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-05
+
+### Fixed
+- Fixed in-game WebView (Chromium/CEF/WebView2) crashes across games (Wuthering Waves, Zenless Zone Zero, Honkai: Star Rail) caused by an empty `drive_c/windows/Fonts` directory triggering infinite font-fallback recursion (`uisettings2_get_TextScaleFactor` 1 MiB stack overflow). Added non-destructive `sync_prefix_fonts()` in `src/prefix.rs` (invoked during `ensure_prefix_ready()`) to link bundled Wine TrueType fonts (`files/share/wine/fonts/*.ttf`) and core Windows UI font aliases (`arial`, `segoeui`, `times`, `cour`, `verdana`, `micross`, `georgia`, `lucon`) to host Linux TrueType fonts with a safe fallback to bundled `tahoma.ttf`.
+- Fixed black login WebView screens by removing the forced `WINE_DISABLE_VULKAN_OPWR=1` default in `src/runtime.rs` (remains available as an opt-in override via environment variables or custom rules).
+
+### Changed
+- Documented `WINE_DISABLE_VULKAN_OPWR=1` as an optional override in `README.md`.
+
 ## [0.1.1] - 2026-12-05
 
 ### Fixed

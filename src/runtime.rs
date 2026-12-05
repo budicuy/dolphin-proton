@@ -355,11 +355,6 @@ pub fn build_runtime_env_with_caps(
         }
     }
 
-    // Avoid Vulkan OPWR login-webview input stalls and d3dcompiler issues
-    // (matches Proton-CachyOS fixes for WuWa, Genshin, and ZZZ) unless overridden.
-    env.entry("WINE_DISABLE_VULKAN_OPWR".to_string())
-        .or_insert_with(|| "1".to_string());
-
     // Pin GPU/DXVK/VKD3D shader caches under <compat_data>/shadercache (or
     // STEAM_COMPAT_SHADER_PATH) unless the user/rule already specified an override.
     let shader_root = env

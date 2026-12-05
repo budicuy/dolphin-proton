@@ -216,3 +216,52 @@ fn prefix_needs_wineboot_uses_fast_sentinel_check_on_warm_launch() {
     symlink(foreign.join("ntdll.dll"), sys32.join("ntdll.dll")).unwrap();
     assert!(prefix_needs_wineboot(&runner, &layout, "v1"));
 }
+
+#[test]
+fn sync_prefix_fonts_populates_core_fonts_and_preserves_user_fonts() {
+    use dolphin_proton::prefix::sync_prefix_fonts;
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let runner = tmp.path().join("runner");
+    let wine_fonts = runner.join("files/share/wine/fonts");
+    fs::create_dir_all(&wine_fonts).unwrap();
+    fs::write(wine_fonts.join("tahoma.ttf"), b"TAHOMA_TTF").unwrap();
+    fs::write(wine_fonts.join("tahomabd.ttf"), b"TAHOMABD_TTF").unwrap();
+    fs::write(wine_fonts.join("marlett.ttf"), b"MARLETT_TTF").unwrap();
+    fs::write(wine_fonts.join("vgafix.fon"), b"IGNORE_FON").unwrap();
+
+    let compat = tmp.path().join("SHARED");
+    let layout = resolve_prefix_layout(Some(&compat), None).unwrap();
+    let fonts_dir = layout.wineprefix.join("drive_c/windows/Fonts");
+    fs::create_dir_all(&fonts_dir).unwrap();
+
+    // Existing user-installed font must not be overwritten
+    fs::write(fonts_dir.join("arial.ttf"), b"USER_ARIAL").unwrap();
+    // Dangling symlink must be replaced
+    symlink(tmp.path().join("missing/tahoma.ttf"), fonts_dir.join("tahoma.ttf")).unwrap();
+
+    let count = sync_prefix_fonts(&runner, &layout).unwrap();
+    assert!(count > 0);
+
+    // Bundled .ttf linked, .fon ignored
+    assert!(fonts_dir.join("tahoma.ttf").is_file());
+    assert!(fonts_dir.join("tahomabd.ttf").is_file());
+    assert!(fonts_dir.join("marlett.ttf").is_file());
+    assert!(!fonts_dir.join("vgafix.fon").exists());
+
+    // Core Windows UI font aliases created for Chromium/CEF WebViews
+    for required in ["segoeui.ttf", "times.ttf", "cour.ttf", "verdana.ttf", "micross.ttf"] {
+        assert!(
+            fonts_dir.join(required).is_file(),
+            "expected core font {required} to exist"
+        );
+    }
+
+    // User font preserved untouched
+    assert_eq!(fs::read(fonts_dir.join("arial.ttf")).unwrap(), b"USER_ARIAL");
+
+    // Second run is idempotent (0 new links)
+    let count2 = sync_prefix_fonts(&runner, &layout).unwrap();
+    assert_eq!(count2, 0);
+}

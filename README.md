@@ -98,6 +98,7 @@ After building and packaging (`./scripts/build.sh && ./scripts/package-runner.sh
 | `PROTON_LOG=1` | Capture Wine/DXVK/VKD3D diagnostic output to `dolphin-proton-<game>.log` (`WINEDEBUG`, `DXVK_LOG_LEVEL=info`, `VKD3D_DEBUG=warn` unless overridden) |
 | `PROTON_LOG_DIR` | Directory where `PROTON_LOG=1` writes log files (default: `$HOME`, fallback `/tmp`) |
 | `WINE_LARGE_ADDRESS_AWARE=0` | Opt out of default `WINE_LARGE_ADDRESS_AWARE=1` (32-bit WoW64 >2 GiB address space) |
+| `WINE_DISABLE_VULKAN_OPWR=1` | Opt in to disabling Vulkan OPWR if a game hits login/WebView input stalls (unset by default so WebViews render without black screens) |
 | `DOLPHIN_PROTON_NO_RULES=1` | Disable built-in and custom game rules |
 | `DOLPHIN_PROTON_RULES_DIR` | Override custom rules directory (default: `$XDG_CONFIG_HOME/dolphin-proton/rules`) |
 | `DOLPHIN_PROTON_NO_STEAM_SHIM=1` / `DOLPHIN_PROTON_FORCE_STEAM_SHIM=1` | Force-disable or force-enable the conditional `steam.exe` shim |

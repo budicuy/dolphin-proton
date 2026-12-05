@@ -375,3 +375,174 @@ pub fn sync_prefix_dlls(
         needs_wineboot: version_changed || system_reg_missing,
     })
 }
+
+const SANS_REGULAR_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+];
+
+const SANS_BOLD_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+];
+
+const SERIF_REGULAR_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation2/LiberationSerif-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSerif-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSerif.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+];
+
+const MONO_REGULAR_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+];
+
+const MONO_BOLD_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/liberation/LiberationMono-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation2/LiberationMono-Bold.ttf",
+    "/usr/share/fonts/noto/NotoSansMono-Bold.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+];
+
+fn first_existing_font(candidates: &[&str], fallback: Option<&Path>) -> Option<PathBuf> {
+    for path in candidates {
+        let p = Path::new(path);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    fallback.filter(|p| p.is_file()).map(Path::to_path_buf)
+}
+
+fn ensure_font_link(src: &Path, dst: &Path) -> Result<bool, String> {
+    // Preserve any valid existing font file or valid symlink (e.g. winetricks corefonts).
+    if dst.is_file() {
+        return Ok(false);
+    }
+    // Remove dangling symlink if present.
+    if fs::symlink_metadata(dst).is_ok() {
+        fs::remove_file(dst).map_err(|err| {
+            format!(
+                "failed to remove dangling font entry {}: {err}",
+                dst.display()
+            )
+        })?;
+    }
+
+    #[cfg(unix)]
+    {
+        if std::os::unix::fs::symlink(src, dst).is_ok() {
+            return Ok(true);
+        }
+    }
+
+    reflink_or_copy(src, dst)?;
+    Ok(true)
+}
+
+/// Non-destructively populates `drive_c/windows/Fonts` with bundled Wine TrueType fonts
+/// (`files/share/wine/fonts/*.ttf`) and standard Windows UI font aliases (`arial.ttf`,
+/// `segoeui.ttf`, `times.ttf`, `cour.ttf`, `verdana.ttf`, etc.) mapped to host TrueType
+/// fonts with a safe fallback to bundled `tahoma.ttf`.
+///
+/// Prevents Chromium/CEF/WebView2 infinite font-fallback recursion (`uisettings2_get_TextScaleFactor`
+/// stack overflow) when `drive_c/windows/Fonts` lacks standard Windows UI fonts.
+pub fn sync_prefix_fonts(runner_root: &Path, layout: &PrefixLayout) -> Result<usize, String> {
+    let fonts_dir = layout.wineprefix.join("drive_c/windows/Fonts");
+    fs::create_dir_all(&fonts_dir).map_err(|err| {
+        format!(
+            "failed to create prefix Fonts dir {}: {err}",
+            fonts_dir.display()
+        )
+    })?;
+
+    let mut linked_count = 0usize;
+    let wine_fonts_dir = runner_root.join("files/share/wine/fonts");
+
+    // 1. Link all bundled Wine TrueType fonts (*.ttf, e.g. tahoma, tahomabd, marlett, symbol, webdings, wingding)
+    if let Ok(entries) = fs::read_dir(&wine_fonts_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_ttf = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("ttf"));
+            if !is_ttf || !path.is_file() {
+                continue;
+            }
+            if let Some(name) = path.file_name()
+                && ensure_font_link(&path, &fonts_dir.join(name))?
+            {
+                linked_count += 1;
+            }
+        }
+    }
+
+    // 2. Map core Windows UI font names expected by Chromium/CEF/WebView2 to host TrueType fonts
+    //    (falling back to bundled tahoma.ttf / tahomabd.ttf so it works even on minimal hosts).
+    let bundled_tahoma = wine_fonts_dir.join("tahoma.ttf");
+    let bundled_tahomabd = wine_fonts_dir.join("tahomabd.ttf");
+    let fallback_regular = bundled_tahoma
+        .is_file()
+        .then_some(bundled_tahoma.as_path());
+    let fallback_bold = bundled_tahomabd
+        .is_file()
+        .then_some(bundled_tahomabd.as_path())
+        .or(fallback_regular);
+
+    let sans_regular = first_existing_font(SANS_REGULAR_CANDIDATES, fallback_regular);
+    let sans_bold = first_existing_font(SANS_BOLD_CANDIDATES, fallback_bold)
+        .or_else(|| sans_regular.clone());
+    let serif_regular =
+        first_existing_font(SERIF_REGULAR_CANDIDATES, sans_regular.as_deref());
+    let mono_regular =
+        first_existing_font(MONO_REGULAR_CANDIDATES, sans_regular.as_deref());
+    let mono_bold = first_existing_font(MONO_BOLD_CANDIDATES, mono_regular.as_deref());
+
+    let mappings: &[(&str, &Option<PathBuf>)] = &[
+        ("arial.ttf", &sans_regular),
+        ("arialbd.ttf", &sans_bold),
+        ("segoeui.ttf", &sans_regular),
+        ("segoeuib.ttf", &sans_bold),
+        ("micross.ttf", &sans_regular),
+        ("verdana.ttf", &sans_regular),
+        ("verdanab.ttf", &sans_bold),
+        ("times.ttf", &serif_regular),
+        ("georgia.ttf", &serif_regular),
+        ("cour.ttf", &mono_regular),
+        ("courbd.ttf", &mono_bold),
+        ("lucon.ttf", &mono_regular),
+    ];
+
+    for (target_name, src_opt) in mappings {
+        if let Some(src) = src_opt
+            && ensure_font_link(src, &fonts_dir.join(target_name))?
+        {
+            linked_count += 1;
+        }
+    }
+
+    Ok(linked_count)
+}

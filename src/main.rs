@@ -2,6 +2,7 @@ use dolphin_proton::config::{PrefixLayout, load_manifest, resolve_prefix_layout}
 use dolphin_proton::doctor::{CheckSeverity, run_doctor};
 use dolphin_proton::prefix::{
     acquire_prefix_lock, prefix_needs_wineboot, prune_foreign_runner_symlinks, sync_prefix_dlls,
+    sync_prefix_fonts,
 };
 use dolphin_proton::rules::{
     RuleEvaluation, apply_ensure_files, evaluate_rules, load_rules, should_use_steam_shim,
@@ -200,6 +201,10 @@ fn ensure_prefix_ready(
         manifest_version,
         rt.nvapi_enabled,
     )?;
+
+    // Ensure drive_c/windows/Fonts has core TrueType fonts so Chromium/CEF/WebView2
+    // does not recurse infinitely in font fallback (uisettings2_get_TextScaleFactor).
+    let _ = sync_prefix_fonts(runner_root, layout)?;
 
     for key in [
         "DXVK_SHADER_CACHE_PATH",

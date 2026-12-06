@@ -4,5 +4,6 @@
 
 | Versi | Tanggal | Topik | Ringkasan | Area / File Utama | File |
 |---|---|---|---|---|---|
+| `v0.1.5` | 06-12-26 | `gst-disable-gpu-decoders-default` | Nonaktifkan default decoder video GPU GStreamer host (nvcodec/vulkan/va/vaapi) agar winegstreamer memakai FFmpeg gst-libav + tambah cek gst:isomp4 di doctor | src/runtime.rs, src/doctor.rs | [changelog-v0.1.5-gst-disable-gpu-decoders-default-06-12-26.md](./changelog-v0.1.5-gst-disable-gpu-decoders-default-06-12-26.md) |
 | `v0.1.4` | 06-12-26 | `dxvk-enable-nvapi-auto` | Otomatis setel DXVK_ENABLE_NVAPI=1 saat NVAPI aktif agar DXGI tidak menyamarkan GPU NVIDIA ke AMD | src/runtime.rs | [changelog-v0.1.4-dxvk-enable-nvapi-auto-06-12-26.md](./changelog-v0.1.4-dxvk-enable-nvapi-auto-06-12-26.md) |
 | `v0.1.3` | 05-12-26 | `prefix-fonts-before-wineboot` | Sinkronisasi font prefix sebelum wineboot -u untuk cegah stack overflow WebView | src/main.rs, Cargo.toml, CHANGELOG.md | [changelog-v0.1.3-prefix-fonts-before-wineboot-05-12-26.md](./changelog-v0.1.3-prefix-fonts-before-wineboot-05-12-26.md) |

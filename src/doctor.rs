@@ -357,6 +357,7 @@ pub fn run_doctor(runner_root: &Path) -> Vec<DoctorCheck> {
     for (name, plugin) in [
         ("gst:uridecodebin", "uridecodebin"),
         ("gst:libav", "libav"),
+        ("gst:isomp4", "isomp4"),
     ] {
         match check_gst_plugin(plugin) {
             Ok(()) => checks.push(DoctorCheck {

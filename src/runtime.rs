@@ -163,7 +163,10 @@ pub fn is_nvidia_gpu_present() -> bool {
 /// 1. Explicit opt-out (`PROTON_DISABLE_NVAPI=1`, `PROTON_ENABLE_NVAPI=0`, `DOLPHIN_PROTON_NVAPI=0`) -> `false`
 /// 2. Explicit opt-in (`PROTON_ENABLE_NVAPI=1`, `DOLPHIN_PROTON_NVAPI=1`) -> `true`
 /// 3. Auto-detect default: enabled when an NVIDIA GPU is present, disabled on AMD/Intel.
-pub fn resolve_nvapi_enabled(host_env: &BTreeMap<String, String>, nvidia_gpu_present: bool) -> bool {
+pub fn resolve_nvapi_enabled(
+    host_env: &BTreeMap<String, String>,
+    nvidia_gpu_present: bool,
+) -> bool {
     if is_env_enabled(host_env, "PROTON_DISABLE_NVAPI")
         || is_env_explicitly_disabled(host_env, "PROTON_ENABLE_NVAPI")
         || is_env_explicitly_disabled(host_env, "DOLPHIN_PROTON_NVAPI")
@@ -200,11 +203,7 @@ pub fn resolve_proton_log_path(env: &BTreeMap<String, String>, exe: &str) -> Opt
         })
         .unwrap_or_else(|| PathBuf::from("/tmp"));
 
-    let file_name = exe
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(exe)
-        .trim();
+    let file_name = exe.rsplit(['/', '\\']).next().unwrap_or(exe).trim();
     let raw_stem = Path::new(file_name)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -312,9 +311,36 @@ pub fn build_runtime_env_with_caps(
     // looking for a separate 32-bit i386-unix/wine binary.
     env.insert("WINEARCH".to_string(), "wow64".to_string());
 
+    /// Host GStreamer GPU hardware video decoders emit non-system memory caps
+    /// (`memory:CUDAMemory`, `memory:VAMemory`, `memory:VulkanImage`) that Wine's
+    /// `winegstreamer` downstream elements (`videoflip`/`deinterlace`) reject with
+    /// `not-negotiated (-4)` -> Media Foundation `0xc00d36bb`. Disabling their rank
+    /// by default forces `decodebin` to fall back cleanly to FFmpeg (`gst-libav` /
+    /// `avdec_*`) system-memory decoding across NVIDIA, AMD, and Intel hosts.
+    const DEFAULT_GST_PLUGIN_FEATURE_RANK: &str = "\
+nvh264dec:NONE,nvh265dec:NONE,nvh264sldec:NONE,nvh265sldec:NONE,nvav1dec:NONE,\
+nvvp8dec:NONE,nvvp9dec:NONE,nvmpeg2videodec:NONE,nvmpeg4videodec:NONE,\
+nvmpegvideodec:NONE,nvjpegdec:NONE,\
+vulkanh264dec:NONE,vulkanh265dec:NONE,\
+vah264dec:NONE,vah265dec:NONE,vavp8dec:NONE,vavp9dec:NONE,vaav1dec:NONE,\
+vampeg2dec:NONE,vajpegdec:NONE,\
+vaapidecodebin:NONE,vaapih264dec:NONE,vaapih265dec:NONE,vaapivp8dec:NONE,\
+vaapivp9dec:NONE,vaapiav1dec:NONE,vaapimpeg2dec:NONE";
+
     // Allow 32-bit WoW64 processes to use >2 GiB virtual address space by default.
     env.entry("WINE_LARGE_ADDRESS_AWARE".to_string())
         .or_insert_with(|| "1".to_string());
+
+    let should_set_gst_rank = match env.get("GST_PLUGIN_FEATURE_RANK") {
+        None => true,
+        Some(existing) => existing.trim().is_empty(),
+    };
+    if should_set_gst_rank {
+        env.insert(
+            "GST_PLUGIN_FEATURE_RANK".to_string(),
+            DEFAULT_GST_PLUGIN_FEATURE_RANK.to_string(),
+        );
+    }
 
     let nvapi_enabled = resolve_nvapi_enabled(&env, nvidia_gpu_present);
     if nvapi_enabled {
@@ -464,7 +490,9 @@ mod tests {
             Some("1")
         );
         assert_eq!(
-            rt.env.get("__GL_SHADER_DISK_CACHE_PATH").map(String::as_str),
+            rt.env
+                .get("__GL_SHADER_DISK_CACHE_PATH")
+                .map(String::as_str),
             Some("/tmp/compat/shadercache/nvidia")
         );
         assert_eq!(rt.env.get("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP"), None);
@@ -523,11 +551,15 @@ mod tests {
             Some("/tmp/per-game/wuthering-waves/vkd3d")
         );
         assert_eq!(
-            rt.env.get("__GL_SHADER_DISK_CACHE_PATH").map(String::as_str),
+            rt.env
+                .get("__GL_SHADER_DISK_CACHE_PATH")
+                .map(String::as_str),
             Some("/tmp/per-game/wuthering-waves/nvidia")
         );
         assert_eq!(
-            rt.env.get("__GL_SHADER_DISK_CACHE_SIZE").map(String::as_str),
+            rt.env
+                .get("__GL_SHADER_DISK_CACHE_SIZE")
+                .map(String::as_str),
             Some("4294967296")
         );
         assert_eq!(
@@ -608,6 +640,86 @@ mod tests {
         assert_eq!(
             rt_override.env.get("DXVK_ENABLE_NVAPI").map(String::as_str),
             Some("0")
+        );
+    }
+
+    #[test]
+    fn default_gst_plugin_feature_rank_disables_gpu_decoders_and_respects_user_override() {
+        let layout = test_layout(Some(PathBuf::from("/tmp/compat")));
+
+        // Default env -> sets GST_PLUGIN_FEATURE_RANK to disable GPU video decoders
+        // across NVIDIA (nvcodec), Vulkan, and AMD/Intel (va/vaapi) so winegstreamer
+        // falls back to FFmpeg software decoding (gst-libav / avdec_*).
+        let rt_default = build_runtime_env_with_caps(
+            Path::new("/tmp/runner"),
+            &layout,
+            &BTreeMap::new(),
+            true,
+            true,
+            true,
+            &RuleEvaluation::default(),
+        );
+        let rank = rt_default
+            .env
+            .get("GST_PLUGIN_FEATURE_RANK")
+            .map(String::as_str)
+            .expect("GST_PLUGIN_FEATURE_RANK must be set by default");
+        for expected in [
+            "nvh264dec:NONE",
+            "nvh265dec:NONE",
+            "nvh264sldec:NONE",
+            "nvh265sldec:NONE",
+            "vulkanh264dec:NONE",
+            "vah264dec:NONE",
+            "vaapidecodebin:NONE",
+        ] {
+            assert!(
+                rank.split(',').any(|entry| entry == expected),
+                "missing expected rank override {expected} in {rank}"
+            );
+        }
+
+        // Empty/whitespace user env -> still populated with safe default
+        let mut empty_env = BTreeMap::new();
+        empty_env.insert("GST_PLUGIN_FEATURE_RANK".to_string(), "   ".to_string());
+        let rt_empty = build_runtime_env_with_caps(
+            Path::new("/tmp/runner"),
+            &layout,
+            &empty_env,
+            true,
+            true,
+            false,
+            &RuleEvaluation::default(),
+        );
+        assert_eq!(
+            rt_empty
+                .env
+                .get("GST_PLUGIN_FEATURE_RANK")
+                .map(String::as_str),
+            Some(rank)
+        );
+
+        // Explicit user override -> preserved verbatim
+        let mut user_override = BTreeMap::new();
+        user_override.insert(
+            "GST_PLUGIN_FEATURE_RANK".to_string(),
+            "nvh264dec:PRIMARY".to_string(),
+        );
+        let rt_override = build_runtime_env_with_caps(
+            Path::new("/tmp/runner"),
+            &layout,
+            &user_override,
+            true,
+            true,
+            true,
+            &RuleEvaluation::default(),
+        );
+        assert_eq!(
+            rt_override
+                .env
+                .get("GST_PLUGIN_FEATURE_RANK")
+                .map(String::as_str),
+            Some("nvh264dec:PRIMARY")
         );
     }
 }

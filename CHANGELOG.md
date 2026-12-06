@@ -4,6 +4,14 @@ All notable changes to Dolphin Proton are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-06
+
+### Fixed
+- Fixed Media Foundation (`winegstreamer`) video playback crashes (`not-negotiated (-4)` / `MF_E_UNSUPPORTED_BYTESTREAM_TYPE` `0xc00d36bb`, e.g. in RE Engine MP4 cutscenes/menus) caused by host GStreamer GPU hardware video decoders emitting non-system memory buffers (`memory:CUDAMemory` / `memory:VAMemory` / `memory:VulkanImage`) rejected by downstream `winegstreamer` elements, by automatically setting `GST_PLUGIN_FEATURE_RANK` in `build_runtime_env_with_caps()` (`src/runtime.rs`) to disable `nvcodec` (including `nvh264sldec`/`nvh265sldec`), `vulkan`, `va`, and `vaapi` video decoders so `decodebin` falls back cleanly to FFmpeg (`gst-libav` / `avdec_*`) system-memory decoding across NVIDIA, AMD, and Intel hosts (while preserving explicit user overrides).
+
+### Added
+- Added `gst:isomp4` (`qtdemux`) host plugin verification to `proton doctor` (`src/doctor.rs`) alongside `gst:uridecodebin` and `gst:libav`.
+
 ## [0.1.4] - 2026-12-06
 
 ### Fixed

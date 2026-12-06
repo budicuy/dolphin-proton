@@ -5,7 +5,7 @@ Pure native `x86-64-v3` Proton runner built in Rust for Linux (`glibc >= 2.35`),
 ## Overview
 
 - **`x86-64-v3` & Clang-23 ThinLTO Build:** Built 64-bit only with Clang 23 + `llvm-mingw` + `lld` ThinLTO (`-march=x86-64-v3 -mtune=generic -Wl,-O2`, zero debug/test overhead), and Wine configured `--without-ffmpeg --without-unwind` so media uses host GStreamer (`libgstreamer-1.0.so.0`) and unwinding uses standard `libgcc_s.so.1`. The Rust `proton` wrapper itself stays baseline `x86-64` so `proton doctor` can cleanly report missing `AVX2` flags on older CPUs.
-- **DirectX 12 & Graphics:** `d3d12.dll` / `d3d12core.dll` via VKD3D-Proton `v3.1`, DX11/DXGI via DXVK `v3.2`, and `dxvk-nvapi` `v0.9.3` **auto-enabled on NVIDIA GPUs** (disabled by default on AMD/Intel; override with `PROTON_DISABLE_NVAPI=1` or `PROTON_ENABLE_NVAPI=1`).
+- **DirectX 12 & Graphics:** `d3d12.dll` / `d3d12core.dll` via VKD3D-Proton `v3.2`, DX11/DXGI via DXVK `v3.2`, and `dxvk-nvapi` `v0.9.3` **auto-enabled on NVIDIA GPUs** (disabled by default on AMD/Intel; override with `PROTON_DISABLE_NVAPI=1` or `PROTON_ENABLE_NVAPI=1`).
 - **3-Tier Kernel Sync:** Automatic runtime detection in priority order: `ntsync` (`/dev/ntsync`) → `fsync` (`futex_waitv`) → `esync` (`WINEESYNC=1`), with plain `wineserver` sync as final fallback.
 - **Native Game Rule Engine:** Built-in rules (Wuthering Waves, Honkai: Star Rail, Genshin Impact, Zenless Zone Zero) with conditional `steam.exe` shim and drop-in user JSON rules (`$XDG_CONFIG_HOME/dolphin-proton/rules/*.json`).
 - **Diagnostics, HDR & Graceful Shutdown:** Supports `PROTON_LOG=1` (+ `PROTON_LOG_DIR`), `PROTON_ENABLE_HDR=1` (`DXVK_HDR=1` + `ENABLE_HDR_WSI=1`), `WINE_LARGE_ADDRESS_AWARE=1` by default, atomic prefix version stamps, and `SIGINT`/`SIGTERM` forwarding with `wineserver -k` cleanup so stopped games never leave zombie processes behind.
@@ -19,7 +19,7 @@ Pure native `x86-64-v3` Proton runner built in Rust for Linux (`glibc >= 2.35`),
 | **CPU** | 64-bit **`x86-64-v3`** processor with AVX2/FMA/BMI2 (Intel Haswell Gen 4 2013+ / AMD Excavator or Ryzen 2015+) | 4+ physical cores (for parallel shader compilation) |
 | **OS & `glibc`** | 64-bit Linux with **`glibc >= 2.35`** (see supported distros below) | Modern rolling or LTS distro (`glibc >= 2.35`) |
 | **Kernel & Sync** | Linux 5.x (`WINEESYNC`) | Linux `5.16+` (`WINEFSYNC` / `futex_waitv`) or **`6.14+` (`/dev/ntsync`)** |
-| **GPU & Vulkan** | Vulkan 1.3+ (**DXVK `v3.2` & VKD3D-Proton `v3.1`**): NVIDIA GTX 16xx/RTX 20xx+ (driver 550+), AMD RX 5000+ (Mesa RADV 23+), Intel Arc / Gen 11+ (Mesa ANV 23+) | Vulkan 1.3+ with modern Mesa RADV/ANV or NVIDIA 550+ (620.70+ for Reflex) |
+| **GPU & Vulkan** | Vulkan 1.3+ (**DXVK `v3.2` & VKD3D-Proton `v3.2`**): NVIDIA GTX 16xx/RTX 20xx+ (driver 550+), AMD RX 5000+ (Mesa RADV 23+), Intel Arc / Gen 11+ (Mesa ANV 23+) | Vulkan 1.3+ with modern Mesa RADV/ANV or NVIDIA 550+ (620.70+ for Reflex) |
 | **RAM** | 8 GB | 16 GB+ |
 | **Storage** | 2 GB free for runner + game prefixes | SSD / NVMe (Btrfs enables zero-copy `FICLONE` prefix sync) |
 

@@ -10,8 +10,8 @@ Full verbatim license texts are included in the `licenses/` directory of both th
 | :--- | :--- | :--- | :--- | :--- |
 | Wine (`wine-cachyos`) | `cd14106e4fc0` | LGPL-2.1-or-later | https://github.com/CachyOS/wine-cachyos | `licenses/LGPL-2.1.txt`, `licenses/WINE-LICENSE.txt` |
 | Wine patches (`patches/wine/`) | Repository tree | LGPL-2.1-or-later | https://github.com/budicuy/dolphin-proton | `licenses/LGPL-2.1.txt` |
-| VKD3D-Proton | `v3.1` | LGPL-2.1-or-later | https://github.com/HansKristian-Work/vkd3d-proton | `licenses/LGPL-2.1.txt`, `licenses/VKD3D-PROTON-COPYING.txt` |
-| dxil-spirv (VKD3D-Proton subproject) | Bundled in `v3.1` | MIT | https://github.com/HansKristian-Work/dxil-spirv | `licenses/DXIL-SPIRV-MIT.txt` |
+| VKD3D-Proton | `v3.2` | LGPL-2.1-or-later | https://github.com/HansKristian-Work/vkd3d-proton | `licenses/LGPL-2.1.txt`, `licenses/VKD3D-PROTON-COPYING.txt` |
+| dxil-spirv (VKD3D-Proton subproject) | Bundled in `v3.2` | MIT | https://github.com/HansKristian-Work/dxil-spirv | `licenses/DXIL-SPIRV-MIT.txt` |
 | DXVK | `v3.2` | Zlib | https://github.com/doitsujin/dxvk | `licenses/DXVK-ZLIB.txt` |
 | dxbc-spirv (DXVK subproject) | Bundled in `v3.2` | MIT | https://github.com/doitsujin/dxbc-spirv | `licenses/DXBC-SPIRV-MIT.txt` |
 | libdisplay-info (DXVK subproject) | Bundled in `v3.2` | MIT | https://gitlab.freedesktop.org/emersion/libdisplay-info | `licenses/LIBDISPLAY-INFO-MIT.txt` |

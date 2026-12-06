@@ -4,6 +4,11 @@ All notable changes to Dolphin Proton are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] - 2026-12-07
+
+### Changed
+- Updated bundled **VKD3D-Proton** from `v3.1` to **`v3.2`** (`versions.env`, `README.md`, `THIRD_PARTY_NOTICES.md`), bringing default descriptor heap with robustness, the rewritten `dxil-spirv` control-flow structurizer, `precise FMA`/`WRITE_BACK`/`ClearUAV`/copy-barrier fixes, and additional NvAPI features.
+
 ## [0.1.5] - 2026-12-06
 
 ### Fixed

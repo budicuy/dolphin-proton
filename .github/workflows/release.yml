@@ -11,6 +11,11 @@ on:
         required: false
         type: string
         default: ''
+      dry_run:
+        description: 'Build, package, and audit without publishing a GitHub Release'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -24,6 +29,8 @@ jobs:
       proton_version: ${{ steps.resolve.outputs.proton_version }}
       tarball_name: ${{ steps.resolve.outputs.tarball_name }}
       wine_ref: ${{ steps.resolve.outputs.wine_ref }}
+      wine_stage_asset: ${{ steps.resolve.outputs.wine_stage_asset }}
+      win_dlls_stage_asset: ${{ steps.resolve.outputs.win_dlls_stage_asset }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -52,11 +59,38 @@ jobs:
             exit 1
           fi
 
+          WINE_INPUT_HASH="$(
+            {
+              printf 'WINE_REPO=%s\nWINE_REF=%s\n' "$WINE_REPO" "$WINE_REF"
+              sha256sum scripts/build-wine.sh scripts/common.sh scripts/fetch-llvm-mingw.sh
+              if [[ -d patches/wine ]]; then
+                find patches/wine -type f | LC_ALL=C sort | xargs -r sha256sum
+              fi
+            } | sha256sum | cut -c1-12
+          )"
+          WINE_STAGE_ASSET="wine-stage-clang23-v3-u2204-${WINE_REF:0:12}-${WINE_INPUT_HASH}.tar.zst"
+
+          WIN_DLLS_INPUT_HASH="$(
+            {
+              printf 'DXVK_REPO=%s\nDXVK_REF=%s\nVKD3D_PROTON_REPO=%s\nVKD3D_PROTON_REF=%s\nDXVK_NVAPI_REPO=%s\nDXVK_NVAPI_REF=%s\nICU_RELEASE=%s\nICU_WIN64_URL=%s\nICU_WIN64_SHA256=%s\n' \
+                "$DXVK_REPO" "$DXVK_REF" "$VKD3D_PROTON_REPO" "$VKD3D_PROTON_REF" \
+                "$DXVK_NVAPI_REPO" "$DXVK_NVAPI_REF" "$ICU_RELEASE" "$ICU_WIN64_URL" "$ICU_WIN64_SHA256"
+              sha256sum scripts/build-dxvk.sh scripts/build-vkd3d.sh scripts/build-nvapi.sh \
+                scripts/build-icu.sh scripts/build-shim.sh scripts/common.sh scripts/fetch-llvm-mingw.sh
+              if [[ -d helpers ]]; then
+                find helpers -type f | LC_ALL=C sort | xargs -r sha256sum
+              fi
+            } | sha256sum | cut -c1-12
+          )"
+          WIN_DLLS_STAGE_ASSET="win-dlls-stage-clang-${WIN_DLLS_INPUT_HASH}.tar.zst"
+
           {
             echo "release_tag=$RELEASE_TAG"
             echo "proton_version=$DOLPHIN_PROTON_VERSION"
             echo "tarball_name=$DOLPHIN_PROTON_TARBALL_NAME"
             echo "wine_ref=$WINE_REF"
+            echo "wine_stage_asset=$WINE_STAGE_ASSET"
+            echo "win_dlls_stage_asset=$WIN_DLLS_STAGE_ASSET"
           } >> "$GITHUB_OUTPUT"
 
   build-wine:
@@ -67,14 +101,26 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Restore cached Wine stage
+      - name: Restore prebuilt Wine stage from build-cache release
         id: wine-stage-cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            build/stage/wine
-            build/.stamps/wine.stamp
-          key: wine-stage-clang23-v3-u2204-${{ needs.meta.outputs.wine_ref }}-${{ hashFiles('scripts/build-wine.sh', 'scripts/common.sh', 'patches/wine/**') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_NAME: ${{ needs.meta.outputs.wine_stage_asset }}
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          if gh release download build-cache \
+            -R "${GITHUB_REPOSITORY}" \
+            -p "${ASSET_NAME}" \
+            -D build \
+            --clobber 2>/dev/null && [[ -s "build/${ASSET_NAME}" ]]; then
+            mv -f "build/${ASSET_NAME}" build/stage-wine.tar.zst
+            echo "Restored prebuilt Wine stage from build-cache: ${ASSET_NAME}"
+            echo "cache-hit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No prebuilt Wine stage found in build-cache for ${ASSET_NAME}; building from source."
+            echo "cache-hit=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Install Ubuntu 22.04 Clang-23 + Wine build dependencies
         if: steps.wine-stage-cache.outputs.cache-hit != 'true'
@@ -189,8 +235,28 @@ jobs:
           ccache -s || true
 
       - name: Pack Wine stage archive
+        if: steps.wine-stage-cache.outputs.cache-hit != 'true'
         run: |
           tar --zstd -cf build/stage-wine.tar.zst -C build/stage wine
+
+      - name: Publish prebuilt Wine stage to build-cache release
+        if: steps.wine-stage-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_NAME: ${{ needs.meta.outputs.wine_stage_asset }}
+        run: |
+          set -euo pipefail
+          if ! gh release view build-cache -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create build-cache \
+              -R "${GITHUB_REPOSITORY}" \
+              --title "Prebuilt Build Cache (Internal)" \
+              --notes "Automated cross-tag build stage cache for Wine and Windows DLL components. Do not use as a release." \
+              --prerelease \
+              --latest=false || true
+          fi
+          cp -f build/stage-wine.tar.zst "build/${ASSET_NAME}"
+          gh release upload build-cache "build/${ASSET_NAME}" -R "${GITHUB_REPOSITORY}" --clobber || true
+          rm -f "build/${ASSET_NAME}"
 
       - name: Upload Wine stage artifact
         uses: actions/upload-artifact@v4
@@ -207,7 +273,29 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Restore prebuilt Windows DLLs stage from build-cache release
+        id: win-dlls-cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_NAME: ${{ needs.meta.outputs.win_dlls_stage_asset }}
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          if gh release download build-cache \
+            -R "${GITHUB_REPOSITORY}" \
+            -p "${ASSET_NAME}" \
+            -D build \
+            --clobber 2>/dev/null && [[ -s "build/${ASSET_NAME}" ]]; then
+            mv -f "build/${ASSET_NAME}" build/stage-windows-dlls.tar.zst
+            echo "Restored prebuilt Windows DLLs stage from build-cache: ${ASSET_NAME}"
+            echo "cache-hit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No prebuilt Windows DLLs stage found in build-cache for ${ASSET_NAME}; building from source."
+            echo "cache-hit=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install build utilities
+        if: steps.win-dlls-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -217,18 +305,22 @@ jobs:
             ccache \
             curl \
             unzip \
-            xz-utils
+            xz-utils \
+            zstd
 
       - name: Cache llvm-mingw toolchain
+        if: steps.win-dlls-cache.outputs.cache-hit != 'true'
         uses: actions/cache@v4
         with:
           path: build/toolchains/llvm-mingw
           key: llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64
 
       - name: Fetch llvm-mingw toolchain
+        if: steps.win-dlls-cache.outputs.cache-hit != 'true'
         run: ./scripts/fetch-llvm-mingw.sh
 
       - name: Cache Windows DLL ccache
+        if: steps.win-dlls-cache.outputs.cache-hit != 'true'
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
@@ -238,6 +330,7 @@ jobs:
             ccache-win-dlls-clang-
 
       - name: Build DXVK, VKD3D-Proton, NVAPI, ICU, and Steam shim (Clang + ThinLTO)
+        if: steps.win-dlls-cache.outputs.cache-hit != 'true'
         env:
           CCACHE_MAXSIZE: 2G
         run: |
@@ -249,14 +342,34 @@ jobs:
           ccache -s || true
 
       - name: Pack Windows DLLs stage archive
+        if: steps.win-dlls-cache.outputs.cache-hit != 'true'
         run: |
-          tar -cf build/stage-windows-dlls.tar -C build/stage dxvk vkd3d nvapi icu shim
+          tar --zstd -cf build/stage-windows-dlls.tar.zst -C build/stage dxvk vkd3d nvapi icu shim
+
+      - name: Publish prebuilt Windows DLLs stage to build-cache release
+        if: steps.win-dlls-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_NAME: ${{ needs.meta.outputs.win_dlls_stage_asset }}
+        run: |
+          set -euo pipefail
+          if ! gh release view build-cache -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create build-cache \
+              -R "${GITHUB_REPOSITORY}" \
+              --title "Prebuilt Build Cache (Internal)" \
+              --notes "Automated cross-tag build stage cache for Wine and Windows DLL components. Do not use as a release." \
+              --prerelease \
+              --latest=false || true
+          fi
+          cp -f build/stage-windows-dlls.tar.zst "build/${ASSET_NAME}"
+          gh release upload build-cache "build/${ASSET_NAME}" -R "${GITHUB_REPOSITORY}" --clobber || true
+          rm -f "build/${ASSET_NAME}"
 
       - name: Upload Windows DLL stage artifacts
         uses: actions/upload-artifact@v4
         with:
           name: stage-windows-dlls
-          path: build/stage-windows-dlls.tar
+          path: build/stage-windows-dlls.tar.zst
           retention-days: 1
 
   build-rust:
@@ -310,7 +423,7 @@ jobs:
           mv build/stage/rust-bin/dolphin-proton target/release/dolphin-proton
           chmod +x target/release/dolphin-proton
           tar --zstd -xf build/stage/stage-wine/stage-wine.tar.zst -C build/stage
-          tar -xf build/stage/stage-windows-dlls/stage-windows-dlls.tar -C build/stage
+          tar --zstd -xf build/stage/stage-windows-dlls/stage-windows-dlls.tar.zst -C build/stage
           rm -rf build/stage/rust-bin build/stage/stage-wine build/stage/stage-windows-dlls
 
       - name: Package runner
@@ -364,6 +477,7 @@ jobs:
           PY
 
       - name: Publish GitHub Release
+        if: ${{ inputs.dry_run != true }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.meta.outputs.release_tag }}

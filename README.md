@@ -7,7 +7,7 @@ Pure native `x86-64-v3` Proton runner built in Rust for Linux (`glibc >= 2.35`),
 - **`x86-64-v3` & Clang-23 ThinLTO Build:** Built 64-bit only with Clang 23 + `llvm-mingw` + `lld` ThinLTO (`-march=x86-64-v3 -mtune=generic -Wl,-O2`, zero debug/test overhead), and Wine configured `--without-ffmpeg --without-unwind` so media uses host GStreamer (`libgstreamer-1.0.so.0`) and unwinding uses standard `libgcc_s.so.1`. The Rust `proton` wrapper itself stays baseline `x86-64` so `proton doctor` can cleanly report missing `AVX2` flags on older CPUs.
 - **DirectX 12 & Graphics:** `d3d12.dll` / `d3d12core.dll` via VKD3D-Proton `v3.2`, DX11/DXGI via DXVK `v3.2`, and `dxvk-nvapi` `v0.9.3` **auto-enabled on NVIDIA GPUs** (disabled by default on AMD/Intel; override with `PROTON_DISABLE_NVAPI=1` or `PROTON_ENABLE_NVAPI=1`).
 - **3-Tier Kernel Sync:** Automatic runtime detection in priority order: `ntsync` (`/dev/ntsync`) → `fsync` (`futex_waitv`) → `esync` (`WINEESYNC=1`), with plain `wineserver` sync as final fallback.
-- **Native Game Rule Engine:** Built-in rules (Wuthering Waves, Honkai: Star Rail, Genshin Impact, Zenless Zone Zero) with conditional `steam.exe` shim and drop-in user JSON rules (`$XDG_CONFIG_HOME/dolphin-proton/rules/*.json`).
+- **Native Game Rule Engine:** Built-in rules (Wuthering Waves, Honkai: Star Rail, Genshin Impact, Zenless Zone Zero, Arknights: Endfield) with conditional `steam.exe` shim and drop-in user JSON rules (`$XDG_CONFIG_HOME/dolphin-proton/rules/*.json`).
 - **Diagnostics, HDR & Graceful Shutdown:** Supports `PROTON_LOG=1` (+ `PROTON_LOG_DIR`), `PROTON_ENABLE_HDR=1` (`DXVK_HDR=1` + `ENABLE_HDR_WSI=1`), `WINE_LARGE_ADDRESS_AWARE=1` by default, atomic prefix version stamps, and `SIGINT`/`SIGTERM` forwarding with `wineserver -k` cleanup so stopped games never leave zombie processes behind.
 - **Steam Scout & Prefix Compatibility:** Automatically sanitizes injected `steam-runtime` / `ubuntu12_*` `LD_LIBRARY_PATH` entries (preserving `LD_PRELOAD` for overlays/MangoHud), supports `proton runinprefix` for redistributables and prefix helpers (`protontricks`, Winecfg/Winetricks), and guards prefix DLL sync with `flock` (using Btrfs `FICLONE` reflink when available).
 - **Upstream Pins:** Single source of truth in [`versions.env`](versions.env) (`v0.1.0`, `Dolphin-Proton-x86_64_v3-v0.1.0-20261130.tar.zst`). See [`CHANGELOG.md`](CHANGELOG.md) for release history.
@@ -98,7 +98,7 @@ After building and packaging (`./scripts/build.sh && ./scripts/package-runner.sh
 | `PROTON_LOG=1` | Capture Wine/DXVK/VKD3D diagnostic output to `dolphin-proton-<game>.log` (`WINEDEBUG`, `DXVK_LOG_LEVEL=info`, `VKD3D_DEBUG=warn` unless overridden) |
 | `PROTON_LOG_DIR` | Directory where `PROTON_LOG=1` writes log files (default: `$HOME`, fallback `/tmp`) |
 | `WINE_LARGE_ADDRESS_AWARE=0` | Opt out of default `WINE_LARGE_ADDRESS_AWARE=1` (32-bit WoW64 >2 GiB address space) |
-| `WINE_DISABLE_VULKAN_OPWR=1` | Opt in to disabling Vulkan OPWR if a game hits login/WebView input stalls (unset by default so WebViews render without black screens) |
+| `WINE_DISABLE_VULKAN_OPWR=1` | Opt in to disabling Vulkan OPWR if a game hits login/WebView input stalls (unset by default in the runner so WebViews render without black screens; enabled automatically by built-in rules for Genshin Impact and Zenless Zone Zero, and can be overridden with `WINE_DISABLE_VULKAN_OPWR=0`) |
 | `DOLPHIN_PROTON_NO_RULES=1` | Disable built-in and custom game rules |
 | `DOLPHIN_PROTON_RULES_DIR` | Override custom rules directory (default: `$XDG_CONFIG_HOME/dolphin-proton/rules`) |
 | `DOLPHIN_PROTON_NO_STEAM_SHIM=1` / `DOLPHIN_PROTON_FORCE_STEAM_SHIM=1` | Force-disable or force-enable the conditional `steam.exe` shim |
@@ -121,12 +121,21 @@ Drop a single rule object or a JSON array of rule objects into `~/.config/dolphi
   "env": {
     "DXVK_HUD": "fps"
   },
+  "unset_env": ["SteamOS", "SteamDeck"],
   "dll_overrides": ["example_ext=n,b"],
   "use_steam_shim": false,
   "ensure_files": [
     {
       "if_exists_rel": "Engine/Binaries/Win64/Helper.exe",
       "create_rel": "Engine/Binaries/Win64/usebitmap.flag"
+    }
+  ],
+  "prefix_symlinks": [
+    {
+      "user_dir_rel": "AppData/LocalLow",
+      "name_prefix": "EXAMPLE_MMAP",
+      "count": 64,
+      "target_root": "dev_shm"
     }
   ]
 }

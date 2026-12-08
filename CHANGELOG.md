@@ -4,6 +4,19 @@ All notable changes to Dolphin Proton are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-08
+
+### Added
+- Added declarative `unset_env` and `prefix_symlinks` (targeting UID- and prefix-isolated `0o700` `/dev/shm` directories with traversal and intermediate-symlink protection) to `GameRule` (`src/rules.rs`, `src/main.rs`).
+- Added built-in **`arknights-endfield`** rule matching `endfield.exe` and `dolphin-endfield-bridge.exe` with `HG_IL2CPP_MMAP0..63` symlinked into `/dev/shm`.
+
+### Changed
+- Updated built-in **`genshin-impact`** and **`zenless-zone-zero`** rules to set `WINE_DISABLE_VULKAN_OPWR=1` by default (respecting explicit user overrides).
+- Updated built-in **`wuthering-waves`** rule to strip `SteamOS` and `SteamDeck` via `unset_env`.
+- Retained `STUB_WINTRUST=1` alongside `jsproxy=n,b` on **`honkai-star-rail`** (required by `jsproxy.dll` for in-memory `wintrust.dll` patching).
+- Automatically synchronize numeric `SteamAppId` from effective `SteamGameId` when `SteamAppId` is missing, empty, or `0`, enabling VKD3D-Proton app-ID detection (e.g. `Detected SteamAppID 3513350` for Wuthering Waves) while respecting non-numeric `umu-*` IDs and explicit user overrides (`src/runtime.rs`).
+- Enforced `.env_clear().envs(...)` across all Wine/Proton subprocess spawns in `src/main.rs` so unset or sanitized host environment variables never leak into child processes, while protecting core runner variables (`PATH`, `WINEPREFIX`, `WINEARCH`, `WINEDLLPATH`, `WINEDLLOVERRIDES`).
+
 ## [0.1.6] - 2026-12-07
 
 ### Changed

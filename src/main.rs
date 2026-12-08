@@ -5,7 +5,8 @@ use dolphin_proton::prefix::{
     sync_prefix_fonts,
 };
 use dolphin_proton::rules::{
-    RuleEvaluation, apply_ensure_files, evaluate_rules, load_rules, should_use_steam_shim,
+    RuleEvaluation, apply_ensure_files, apply_prefix_symlinks, evaluate_rules, load_rules,
+    should_use_steam_shim,
 };
 use dolphin_proton::runtime::{
     RuntimeEnv, build_runtime_env_with_caps, is_fsync_available, is_ntsync_available,
@@ -91,12 +92,20 @@ fn spawn_and_wait_with_signal_cleanup(
 
     let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
     if sig != 0 {
-        let _ = Command::new(wineserver_bin).arg("-k").envs(env).status();
+        let _ = Command::new(wineserver_bin)
+            .arg("-k")
+            .env_clear()
+            .envs(env)
+            .status();
         return Ok(128 + sig);
     }
 
     if wait_for_exit {
-        let _ = Command::new(wineserver_bin).arg("-w").envs(env).status();
+        let _ = Command::new(wineserver_bin)
+            .arg("-w")
+            .env_clear()
+            .envs(env)
+            .status();
     }
 
     Ok(status.code().unwrap_or(1))
@@ -177,6 +186,7 @@ fn ensure_prefix_ready(
 
         let boot_status = Command::new(&rt.wine_bin)
             .args(["wineboot", "-u"])
+            .env_clear()
             .envs(&rt.env)
             .status()
             .map_err(|err| format!("failed to run wineboot: {err}"))?;
@@ -189,6 +199,7 @@ fn ensure_prefix_ready(
 
         let wait_status = Command::new(&rt.wineserver_bin)
             .arg("-w")
+            .env_clear()
             .envs(&rt.env)
             .status()
             .map_err(|err| format!("failed to run wineserver -w after wineboot: {err}"))?;
@@ -251,7 +262,7 @@ fn run_in_prefix(runner_root: &Path, args: &[String]) -> Result<i32, String> {
     ensure_prefix_ready(runner_root, &layout, &manifest.version, &rt)?;
 
     let mut cmd = Command::new(&rt.wine_bin);
-    cmd.arg(exe).args(exe_args).envs(&rt.env);
+    cmd.arg(exe).args(exe_args).env_clear().envs(&rt.env);
 
     spawn_and_wait_with_signal_cleanup(&mut cmd, &rt.wine_bin, &rt.wineserver_bin, &rt.env, false)
 }
@@ -298,6 +309,19 @@ fn attach_proton_log_file(
     Ok(())
 }
 
+fn resolve_active_user(host_env: &BTreeMap<String, String>) -> Option<&str> {
+    host_env
+        .get("USER")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            host_env
+                .get("LOGNAME")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+        })
+}
+
 fn run_launch(runner_root: &Path, wait_for_exit: bool, args: &[String]) -> Result<i32, String> {
     let exe = args
         .first()
@@ -333,6 +357,11 @@ fn run_launch(runner_root: &Path, wait_for_exit: bool, args: &[String]) -> Resul
     if let Some(exe_dir) = Path::new(exe).parent() {
         let _ = apply_ensure_files(exe_dir, &rule_eval.ensure_files);
     }
+    let _ = apply_prefix_symlinks(
+        &layout.wineprefix,
+        &rule_eval.prefix_symlinks,
+        resolve_active_user(&host_env),
+    );
 
     let launch_env = &rt.env;
     let has_steam_shim = layout
@@ -344,7 +373,7 @@ fn run_launch(runner_root: &Path, wait_for_exit: bool, args: &[String]) -> Resul
     if should_use_steam_shim(&rule_eval, launch_env, has_steam_shim) {
         cmd.arg("C:\\windows\\system32\\steam.exe");
     }
-    cmd.arg(exe).args(exe_args).envs(launch_env);
+    cmd.arg(exe).args(exe_args).env_clear().envs(launch_env);
 
     if let Some(log_path) = resolve_proton_log_path(launch_env, exe) {
         attach_proton_log_file(&mut cmd, &log_path, &manifest.version, exe, &rt)?;
@@ -468,5 +497,25 @@ mod tests {
         assert_eq!(exit_code_from_i32(0), ExitCode::from(0));
         assert_eq!(exit_code_from_i32(258), ExitCode::from(2));
         assert_eq!(exit_code_from_i32(-1), ExitCode::from(255));
+    }
+
+    #[test]
+    fn resolve_active_user_prefers_user_then_logname_and_trims() {
+        let mut env = BTreeMap::new();
+        assert_eq!(resolve_active_user(&env), None);
+
+        env.insert("LOGNAME".to_string(), "  fallback_user  ".to_string());
+        assert_eq!(resolve_active_user(&env), Some("fallback_user"));
+
+        env.insert("USER".to_string(), "   ".to_string());
+        assert_eq!(resolve_active_user(&env), Some("fallback_user"));
+
+        env.insert("USER".to_string(), "  budicuy \t".to_string());
+        assert_eq!(resolve_active_user(&env), Some("budicuy"));
+
+        let mut blank_env = BTreeMap::new();
+        blank_env.insert("USER".to_string(), "".to_string());
+        blank_env.insert("LOGNAME".to_string(), "  \n ".to_string());
+        assert_eq!(resolve_active_user(&blank_env), None);
     }
 }

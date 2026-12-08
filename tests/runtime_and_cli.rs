@@ -309,3 +309,64 @@ wait $!
     assert!(log.contains("child_got_sigterm"), "log was:\n{log}");
     assert!(log.contains("wineserver:-k"), "log was:\n{log}");
 }
+
+#[test]
+fn cli_env_clear_prevents_sanitized_steam_runtime_ld_library_path_leak() {
+    let tmp = tempfile::tempdir().unwrap();
+    let runner = tmp.path().join("runner");
+    let compat = tmp.path().join("SHARED");
+    let call_log = tmp.path().join("calls.log");
+    create_stub_runner(&runner, true);
+
+    let wine_stub = runner.join("files/bin/wine");
+    fs::write(
+        &wine_stub,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "wine:$*" >> "$TEST_CALL_LOG"
+echo "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-<UNSET>}" >> "$TEST_CALL_LOG"
+echo "CUSTOM_HOST_MARKER=${CUSTOM_HOST_MARKER:-<UNSET>}" >> "$TEST_CALL_LOG"
+if [[ "${1:-}" == "wineboot" ]]; then
+  exit 0
+fi
+exit 0
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wine_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_dolphin-proton");
+    let output = Command::new(bin)
+        .args(["run", "/tmp/fake.exe"])
+        .env("DOLPHIN_PROTON_ROOT", &runner)
+        .env("STEAM_COMPAT_DATA_PATH", &compat)
+        .env("TEST_CALL_LOG", &call_log)
+        .env(
+            "LD_LIBRARY_PATH",
+            "/home/test/.local/share/Steam/ubuntu12_32/steam-runtime/lib/x86_64-linux-gnu",
+        )
+        .env_remove("SYSTEM_LD_LIBRARY_PATH")
+        .env("CUSTOM_HOST_MARKER", "keep-me")
+        .output()
+        .expect("run dolphin-proton");
+
+    assert!(
+        output.status.success(),
+        "dolphin-proton failed with status {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let log = fs::read_to_string(&call_log).unwrap();
+    assert!(log.contains("wine:/tmp/fake.exe"), "log was:\n{log}");
+    assert!(log.contains("LD_LIBRARY_PATH=<UNSET>"), "log was:\n{log}");
+    assert!(
+        !log.contains("steam-runtime"),
+        "sanitized steam-runtime LD_LIBRARY_PATH leaked to child process:\n{log}"
+    );
+    assert!(
+        log.contains("CUSTOM_HOST_MARKER=keep-me"),
+        "log was:\n{log}"
+    );
+}

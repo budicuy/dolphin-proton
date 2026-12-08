@@ -5,6 +5,21 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+const PROTECTED_UNSET_ENV: &[&str] = &[
+    "PATH",
+    "WINEPREFIX",
+    "WINEARCH",
+    "WINEDLLPATH",
+    "WINEDLLOVERRIDES",
+];
+
+fn is_positive_numeric_app_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.bytes().all(|b| b.is_ascii_digit())
+        && trimmed.bytes().any(|b| b != b'0')
+}
+
 /// Resolved runtime environment and Wine binary paths.
 #[derive(Debug, Clone)]
 pub struct RuntimeEnv {
@@ -275,6 +290,14 @@ pub fn build_runtime_env_with_caps(
         }
     }
 
+    for raw_key in &rule_eval.unset_env {
+        let key = raw_key.trim();
+        if key.is_empty() || PROTECTED_UNSET_ENV.contains(&key) {
+            continue;
+        }
+        env.remove(key);
+    }
+
     for (key, val) in &rule_eval.env {
         env.entry(key.clone()).or_insert_with(|| val.clone());
     }
@@ -286,6 +309,18 @@ pub fn build_runtime_env_with_caps(
         };
         if should_fill {
             env.insert("SteamGameId".to_string(), rule_steam_id.clone());
+        }
+    }
+
+    if let Some(effective_id) = env.get("SteamGameId").map(|s| s.trim().to_string())
+        && is_positive_numeric_app_id(&effective_id)
+    {
+        let should_sync_app_id = match env.get("SteamAppId").map(|s| s.trim()) {
+            None | Some("") | Some("0") => true,
+            Some(_) => false,
+        };
+        if should_sync_app_id {
+            env.insert("SteamAppId".to_string(), effective_id);
         }
     }
 
@@ -720,6 +755,184 @@ mod tests {
                 .get("GST_PLUGIN_FEATURE_RANK")
                 .map(String::as_str),
             Some("nvh264dec:PRIMARY")
+        );
+    }
+
+    #[test]
+    fn unset_env_strips_host_vars_protects_runner_invariants_and_preserves_host_path_and_dll_overrides()
+     {
+        let layout = test_layout(Some(PathBuf::from("/tmp/compat")));
+        let mut host_env = BTreeMap::new();
+        host_env.insert("SteamOS".to_string(), "1".to_string());
+        host_env.insert("SteamDeck".to_string(), "1".to_string());
+        host_env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+        host_env.insert("WINEDLLOVERRIDES".to_string(), "custom=n".to_string());
+
+        let rule_eval = RuleEvaluation {
+            unset_env: vec![
+                "SteamOS".to_string(),
+                "SteamDeck".to_string(),
+                "PATH".to_string(),
+                "WINEPREFIX".to_string(),
+                "WINEARCH".to_string(),
+                "WINEDLLPATH".to_string(),
+                "WINEDLLOVERRIDES".to_string(),
+            ],
+            ..RuleEvaluation::default()
+        };
+
+        let rt = build_runtime_env_with_sync(
+            Path::new("/tmp/runner"),
+            &layout,
+            &host_env,
+            true,
+            true,
+            &rule_eval,
+        );
+
+        assert_eq!(rt.env.get("SteamOS"), None);
+        assert_eq!(rt.env.get("SteamDeck"), None);
+
+        let path = rt.env.get("PATH").map(String::as_str).unwrap_or("");
+        assert!(
+            path.starts_with("/tmp/runner/files/bin:"),
+            "PATH must keep runner bin prefix, got: {path}"
+        );
+        assert!(
+            path.contains("/usr/bin:/bin"),
+            "PATH must preserve host PATH entries, got: {path}"
+        );
+
+        let dll_overrides = rt
+            .env
+            .get("WINEDLLOVERRIDES")
+            .map(String::as_str)
+            .unwrap_or("");
+        assert!(
+            dll_overrides.contains("custom=n"),
+            "WINEDLLOVERRIDES must preserve host user override, got: {dll_overrides}"
+        );
+
+        assert_eq!(
+            rt.env.get("WINEPREFIX").map(String::as_str),
+            Some("/tmp/compat/pfx")
+        );
+        assert_eq!(rt.env.get("WINEARCH").map(String::as_str), Some("wow64"));
+        assert_eq!(
+            rt.env.get("WINEDLLPATH").map(String::as_str),
+            Some("/tmp/runner/files/lib/wine")
+        );
+    }
+
+    #[test]
+    fn steam_app_id_syncs_from_effective_numeric_steam_game_id_without_split_brain() {
+        let layout = test_layout(Some(PathBuf::from("/tmp/compat")));
+        let rule_with_id = RuleEvaluation {
+            steam_game_id: Some("3513350".to_string()),
+            ..RuleEvaluation::default()
+        };
+
+        // Kasus 1: host SteamAppId="0", rule steam_game_id="3513350"
+        let mut host_case1 = BTreeMap::new();
+        host_case1.insert("SteamAppId".to_string(), "0".to_string());
+        let rt1 = build_runtime_env_with_sync(
+            Path::new("/tmp/runner"),
+            &layout,
+            &host_case1,
+            true,
+            true,
+            &rule_with_id,
+        );
+        assert_eq!(
+            rt1.env.get("SteamGameId").map(String::as_str),
+            Some("3513350")
+        );
+        assert_eq!(
+            rt1.env.get("SteamAppId").map(String::as_str),
+            Some("3513350")
+        );
+
+        // Kasus 2: host SteamGameId="999999", SteamAppId="", rule 3513350 -> keduanya "999999"
+        let mut host_case2 = BTreeMap::new();
+        host_case2.insert("SteamGameId".to_string(), "999999".to_string());
+        host_case2.insert("SteamAppId".to_string(), "".to_string());
+        let rt2 = build_runtime_env_with_sync(
+            Path::new("/tmp/runner"),
+            &layout,
+            &host_case2,
+            true,
+            true,
+            &rule_with_id,
+        );
+        assert_eq!(
+            rt2.env.get("SteamGameId").map(String::as_str),
+            Some("999999")
+        );
+        assert_eq!(rt2.env.get("SteamAppId").map(String::as_str), Some("999999"));
+
+        // Kasus 3: host SteamAppId="777777", rule 3513350 -> SteamAppId tetap "777777"
+        let mut host_case3 = BTreeMap::new();
+        host_case3.insert("SteamAppId".to_string(), "777777".to_string());
+        let rt3 = build_runtime_env_with_sync(
+            Path::new("/tmp/runner"),
+            &layout,
+            &host_case3,
+            true,
+            true,
+            &rule_with_id,
+        );
+        assert_eq!(rt3.env.get("SteamAppId").map(String::as_str), Some("777777"));
+
+        // Kasus 4: host SteamGameId=" 3513350 " (spasi tepi), SteamAppId hilang -> SteamAppId="3513350"
+        let mut host_case4 = BTreeMap::new();
+        host_case4.insert("SteamGameId".to_string(), " 3513350 ".to_string());
+        let rt4 = build_runtime_env_with_sync(
+            Path::new("/tmp/runner"),
+            &layout,
+            &host_case4,
+            true,
+            true,
+            &RuleEvaluation::default(),
+        );
+        assert_eq!(
+            rt4.env.get("SteamAppId").map(String::as_str),
+            Some("3513350")
+        );
+
+        // Kasus 5: host SteamGameId="umu-3513350" atau "0" -> SteamAppId tetap None
+        for non_numeric in ["umu-3513350", "0"] {
+            let mut host_case5 = BTreeMap::new();
+            host_case5.insert("SteamGameId".to_string(), non_numeric.to_string());
+            let rt5 = build_runtime_env_with_sync(
+                Path::new("/tmp/runner"),
+                &layout,
+                &host_case5,
+                true,
+                true,
+                &RuleEvaluation::default(),
+            );
+            assert_eq!(
+                rt5.env.get("SteamAppId"),
+                None,
+                "SteamAppId must remain None for SteamGameId={non_numeric:?}"
+            );
+        }
+
+        // Kasus 6: tanpa rule matched, host SteamGameId="1245620", SteamAppId="0" -> SteamAppId="1245620"
+        let mut host_case6 = BTreeMap::new();
+        host_case6.insert("SteamGameId".to_string(), "1245620".to_string());
+        host_case6.insert("SteamAppId".to_string(), "0".to_string());
+        let rt6 = build_runtime_env_with_sync(
+            Path::new("/tmp/runner"),
+            &layout,
+            &host_case6,
+            true,
+            true,
+            &RuleEvaluation::default(),
+        );
+        assert_eq!(
+            rt6.env.get("SteamAppId").map(String::as_str),
+            Some("1245620")
         );
     }
 }

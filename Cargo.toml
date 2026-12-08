@@ -1,6 +1,6 @@
 [package]
 name = "dolphin-proton"
-version = "0.1.6"
+version = "0.2.0"
 edition = "2024"
 description = "Native Linux Proton runner for Dolphin Launcher (DX11/DX12 + WebView)"
 license = "MIT"

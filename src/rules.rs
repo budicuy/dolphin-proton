@@ -183,6 +183,22 @@ pub fn builtin_rules() -> Vec<GameRule> {
             prefix_symlinks: Vec::new(),
         },
         GameRule {
+            id: "honkai-impact-3rd".to_string(),
+            name: "Honkai Impact 3rd".to_string(),
+            match_criteria: RuleMatch {
+                exe_all: Vec::new(),
+                exe_any: vec!["bh3.exe".to_string()],
+                steam_app_ids: Vec::new(),
+            },
+            steam_game_id: None,
+            env: BTreeMap::new(),
+            unset_env: Vec::new(),
+            dll_overrides: Vec::new(),
+            use_steam_shim: Some(true),
+            ensure_files: Vec::new(),
+            prefix_symlinks: Vec::new(),
+        },
+        GameRule {
             id: "arknights-endfield".to_string(),
             name: "Arknights: Endfield".to_string(),
             match_criteria: RuleMatch {
@@ -810,9 +826,15 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
-    fn builtin_rules_have_five_entries_with_updated_opwr_unset_and_endfield() {
+    fn builtin_rules_have_six_entries_with_updated_opwr_unset_hi3_and_endfield() {
         let rules = builtin_rules();
-        assert_eq!(rules.len(), 5);
+        assert_eq!(rules.len(), 6);
+
+        let hi3 = rules
+            .iter()
+            .find(|r| r.id == "honkai-impact-3rd")
+            .expect("honkai-impact-3rd rule missing");
+        assert_eq!(hi3.use_steam_shim, Some(true));
 
         let wuwa = rules
             .iter()

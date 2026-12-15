@@ -83,6 +83,12 @@ fn builtin_rules_match_wuwa_and_hoyoverse_with_conditional_steam_shim() {
         Some("0")
     );
 
+    // HI3 enables steam.exe shim for HoYoProtect anti-cheat on Linux
+    let hi3 = evaluate_rules(&rules, "/games/HI3/BH3.exe", &empty_env);
+    assert_eq!(hi3.matched_rule_ids, vec!["honkai-impact-3rd"]);
+    assert_eq!(hi3.use_steam_shim, Some(true));
+    assert!(should_use_steam_shim(&hi3, &empty_env, true));
+
     // Endfield matches Endfield.exe and dolphin-endfield-bridge.exe without steam shim
     for exe in [
         "/games/Endfield/Endfield.exe",
@@ -177,7 +183,7 @@ fn custom_rules_support_multi_match_merge_same_id_replace_and_corrupt_json_fail_
     );
 
     let loaded = load_rules(&env);
-    assert_eq!(loaded.builtin_count, 5);
+    assert_eq!(loaded.builtin_count, 6);
     assert_eq!(loaded.custom_count, 2);
     assert_eq!(loaded.warnings.len(), 2);
     assert!(

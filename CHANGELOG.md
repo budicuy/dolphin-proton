@@ -4,6 +4,17 @@ All notable changes to Dolphin Proton are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-15
+
+### Fixed
+- **Honkai Impact 3rd (`BH3.exe`) startup crash:** Added built-in `honkai-impact-3rd` rule with `use_steam_shim: true` (`src/rules.rs`) to resolve `HoYoKProtect` / `MHYPBase.dll` startup crashes (`Access Violation 0xc0000005`, `ZwLoadDriver c0000355`).
+
+### Changed
+- **Wine (`CachyOS/wine-cachyos`) update:** Updated pin from `cd14106e4fc0` (`cachyos_11.0_20261014/main`) to **`2f5e30a7f25b`** (`cachyos_11.0_20261203/main`).
+- **DXVK `v3.2.1` update:** Updated bundled DXVK from `v3.2` to **`v3.2.1`** (WebView2 initialization fix, shader compiler lockup fix, Blackwell RTX 50 descriptor heap workaround, and Unity Engine crash fixes).
+- **`llvm-mingw` toolchain update:** Updated build toolchain from `20261117` to **`20261202`** (LLVM 23.1.7) in `scripts/fetch-llvm-mingw.sh`.
+- **Rust dependency updates:** Updated `Cargo.lock` runtime crates (`serde` `1.0.230`, `serde_json` `1.0.157`, `memchr` `2.8.4`).
+
 ## [0.2.0] - 2026-12-08
 
 ### Added

@@ -265,3 +265,119 @@ fn sync_prefix_fonts_populates_core_fonts_and_preserves_user_fonts() {
     let count2 = sync_prefix_fonts(&runner, &layout).unwrap();
     assert_eq!(count2, 0);
 }
+
+#[test]
+fn resolve_unix_exe_to_dos_path_prefers_longest_non_z_match_and_ignores_special_entries() {
+    use dolphin_proton::prefix::resolve_unix_exe_to_dos_path;
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let pfx = tmp.path().join("pfx");
+    let dosdevices = pfx.join("dosdevices");
+    let drive_c = pfx.join("drive_c/windows/system32");
+    let games_root = tmp.path().join("games");
+    let zzz_dir = games_root.join("ZZZ");
+    let other_dir = games_root.join("Other/Client/Sub");
+
+    fs::create_dir_all(&dosdevices).unwrap();
+    fs::create_dir_all(&drive_c).unwrap();
+    fs::create_dir_all(&zzz_dir).unwrap();
+    fs::create_dir_all(&other_dir).unwrap();
+
+    let zzz_exe = zzz_dir.join("ZenlessZoneZero.exe");
+    let other_exe = other_dir.join("Game.exe");
+    let notepad_exe = drive_c.join("notepad.exe");
+    fs::write(&zzz_exe, b"").unwrap();
+    fs::write(&other_exe, b"").unwrap();
+    fs::write(&notepad_exe, b"").unwrap();
+
+    // Relative symlink (must resolve relative to dosdevices/, not CWD)
+    symlink("../drive_c", dosdevices.join("c:")).unwrap();
+    // Rootfs mapping must be ignored
+    symlink("/", dosdevices.join("z:")).unwrap();
+    // Raw device / special entries must be ignored
+    symlink("/dev/null", dosdevices.join("d::")).unwrap();
+    fs::write(dosdevices.join("com1"), b"").unwrap();
+    // Overlapping prefixes: g: is more specific than h:
+    symlink(&games_root, dosdevices.join("h:")).unwrap();
+    symlink(&zzz_dir, dosdevices.join("g:")).unwrap();
+
+    assert_eq!(
+        resolve_unix_exe_to_dos_path(&pfx, &zzz_exe).as_deref(),
+        Some("G:\\ZenlessZoneZero.exe")
+    );
+    assert_eq!(
+        resolve_unix_exe_to_dos_path(&pfx, &other_exe).as_deref(),
+        Some("H:\\Other\\Client\\Sub\\Game.exe")
+    );
+    assert_eq!(
+        resolve_unix_exe_to_dos_path(&pfx, &notepad_exe).as_deref(),
+        Some("C:\\windows\\system32\\notepad.exe")
+    );
+}
+
+#[test]
+fn ensure_game_drive_mapping_creates_g_or_next_free_letter_without_overwriting_valid_drive() {
+    use dolphin_proton::prefix::ensure_game_drive_mapping;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let pfx = tmp.path().join("pfx");
+    let dosdevices = pfx.join("dosdevices");
+    let game_a_dir = tmp.path().join("GameA");
+    let game_b_dir = tmp.path().join("GameB");
+    let game_c_dir = tmp.path().join("GameC");
+    fs::create_dir_all(&dosdevices).unwrap();
+    fs::create_dir_all(&game_a_dir).unwrap();
+    fs::create_dir_all(&game_b_dir).unwrap();
+    fs::create_dir_all(&game_c_dir).unwrap();
+
+    let game_a_exe = game_a_dir.join("GameA.exe");
+    let game_b_exe = game_b_dir.join("GameB.exe");
+    let game_c_exe = game_c_dir.join("GameC.exe");
+    fs::write(&game_a_exe, b"").unwrap();
+    fs::write(&game_b_exe, b"").unwrap();
+    fs::write(&game_c_exe, b"").unwrap();
+
+    // Dangling i: should be skipped until g: and h: are occupied, then reused
+    symlink(tmp.path().join("deleted_game"), dosdevices.join("i:")).unwrap();
+
+    assert_eq!(
+        ensure_game_drive_mapping(&pfx, &game_a_exe).unwrap().as_deref(),
+        Some("G:\\GameA.exe")
+    );
+    assert_eq!(
+        fs::canonicalize(dosdevices.join("g:")).unwrap(),
+        fs::canonicalize(&game_a_dir).unwrap()
+    );
+
+    assert_eq!(
+        ensure_game_drive_mapping(&pfx, &game_b_exe).unwrap().as_deref(),
+        Some("H:\\GameB.exe")
+    );
+    // g: must remain intact
+    assert_eq!(
+        fs::canonicalize(dosdevices.join("g:")).unwrap(),
+        fs::canonicalize(&game_a_dir).unwrap()
+    );
+    assert_eq!(
+        fs::canonicalize(dosdevices.join("h:")).unwrap(),
+        fs::canonicalize(&game_b_dir).unwrap()
+    );
+
+    assert_eq!(
+        ensure_game_drive_mapping(&pfx, &game_c_exe).unwrap().as_deref(),
+        Some("I:\\GameC.exe")
+    );
+    assert_eq!(
+        fs::canonicalize(dosdevices.join("i:")).unwrap(),
+        fs::canonicalize(&game_c_dir).unwrap()
+    );
+
+    // Must never map / as a game drive
+    assert_eq!(
+        ensure_game_drive_mapping(&pfx, Path::new("/root_only.exe")).unwrap(),
+        None
+    );
+}

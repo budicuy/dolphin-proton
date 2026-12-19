@@ -16,6 +16,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdlib.h>
+#include <string.h>
 #include <wchar.h>
 
 typedef struct {
@@ -83,8 +84,45 @@ static int wbuf_append_quoted(WBuf *b, const wchar_t *arg) {
     return wbuf_push_ch(b, L'"');
 }
 
+typedef WCHAR *(__cdecl *wine_get_dos_file_name_fn)(LPCSTR str);
+
+static wchar_t *resolve_wine_dos_path(const wchar_t *arg) {
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (!k32) return NULL;
+    FARPROC proc = GetProcAddress(k32, "wine_get_dos_file_name");
+    if (!proc) return NULL;
+
+    wine_get_dos_file_name_fn fn = NULL;
+    memcpy(&fn, &proc, sizeof(fn));
+
+    int utf8_len = WideCharToMultiByte(CP_UTF8, 0, arg, -1, NULL, 0, NULL, NULL);
+    if (utf8_len <= 0) return NULL;
+    char *utf8 = (char *)malloc((size_t)utf8_len);
+    if (!utf8) return NULL;
+    if (WideCharToMultiByte(CP_UTF8, 0, arg, -1, utf8, utf8_len, NULL, NULL) <= 0) {
+        free(utf8);
+        return NULL;
+    }
+
+    WCHAR *dos_path = fn(utf8);
+    free(utf8);
+    if (!dos_path) return NULL;
+
+    size_t dos_len = wcslen(dos_path);
+    wchar_t *out = (wchar_t *)malloc((dos_len + 1) * sizeof(wchar_t));
+    if (!out) {
+        HeapFree(GetProcessHeap(), 0, dos_path);
+        return NULL;
+    }
+    memcpy(out, dos_path, (dos_len + 1) * sizeof(wchar_t));
+    HeapFree(GetProcessHeap(), 0, dos_path);
+    return out;
+}
+
 static wchar_t *convert_unix_path_if_needed(const wchar_t *arg) {
     if (arg[0] != L'/') return NULL;
+    wchar_t *wine_path = resolve_wine_dos_path(arg);
+    if (wine_path) return wine_path;
     size_t len = wcslen(arg);
     wchar_t *out = (wchar_t *)malloc((len + 3) * sizeof(wchar_t));
     if (!out) return NULL;

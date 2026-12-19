@@ -546,3 +546,155 @@ pub fn sync_prefix_fonts(runner_root: &Path, layout: &PrefixLayout) -> Result<us
 
     Ok(linked_count)
 }
+
+fn parse_dos_drive_letter(name: &std::ffi::OsStr) -> Option<char> {
+    let s = name.to_str()?;
+    let bytes = s.as_bytes();
+    if bytes.len() == 2 && bytes[1] == b':' && matches!(bytes[0], b'a'..=b'y') {
+        Some(bytes[0] as char)
+    } else {
+        None
+    }
+}
+
+fn canonicalize_exe_path(exe: &Path) -> Option<PathBuf> {
+    if !exe.is_absolute() {
+        return None;
+    }
+    let parent = exe.parent()?;
+    let file_name = exe.file_name()?;
+    let canon_parent = fs::canonicalize(parent).ok()?;
+    Some(canon_parent.join(file_name))
+}
+
+fn format_dos_path(letter: char, rel: &Path) -> String {
+    let mut out = String::new();
+    out.push(letter.to_ascii_uppercase());
+    out.push(':');
+    for comp in rel.components() {
+        if let std::path::Component::Normal(part) = comp {
+            out.push('\\');
+            out.push_str(&part.to_string_lossy());
+        }
+    }
+    if out.len() == 2 {
+        out.push('\\');
+    }
+    out
+}
+
+/// Resolves an absolute Unix executable path to a Wine DOS path using the
+/// longest matching non-`Z:` symlink in `wineprefix/dosdevices/`.
+///
+/// Relative symlink targets (e.g. `c: -> ../drive_c`) are resolved relative to
+/// `dosdevices/`. Special entries (such as `com1`, `d::`, `z:`) and mappings
+/// pointing to `/` are ignored.
+pub fn resolve_unix_exe_to_dos_path(wineprefix: &Path, exe: &Path) -> Option<String> {
+    let canon_exe = canonicalize_exe_path(exe)?;
+    let dosdevices_dir = wineprefix.join("dosdevices");
+    let entries = fs::read_dir(&dosdevices_dir).ok()?;
+
+    let mut best: Option<(usize, char, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let Some(letter) = parse_dos_drive_letter(&entry.file_name()) else {
+            continue;
+        };
+        let Ok(target) = fs::read_link(entry.path()) else {
+            continue;
+        };
+        let resolved_target = if target.is_absolute() {
+            target
+        } else {
+            dosdevices_dir.join(target)
+        };
+        let Ok(canon_target) = fs::canonicalize(&resolved_target) else {
+            continue;
+        };
+        if !canon_target.is_dir() || canon_target == Path::new("/") {
+            continue;
+        }
+        let Ok(rel) = canon_exe.strip_prefix(&canon_target) else {
+            continue;
+        };
+        let match_len = canon_target.as_os_str().len();
+        let is_better = match &best {
+            None => true,
+            Some((best_len, best_letter, _)) => {
+                match_len > *best_len || (match_len == *best_len && letter < *best_letter)
+            }
+        };
+        if is_better {
+            best = Some((match_len, letter, rel.to_path_buf()));
+        }
+    }
+
+    best.map(|(_, letter, rel)| format_dos_path(letter, &rel))
+}
+
+/// Ensures `exe`'s parent directory is mapped to a non-`Z:` DOS drive letter in
+/// `wineprefix/dosdevices/` and returns the resolved DOS path for `exe`.
+///
+/// Existing valid drive symlinks are never overwritten. When no existing drive
+/// matches, the first missing or dangling letter in `g..=y`, then `d..=f` is
+/// linked to the canonical parent directory (refusing to map `/`).
+pub fn ensure_game_drive_mapping(wineprefix: &Path, exe: &Path) -> Result<Option<String>, String> {
+    if let Some(existing) = resolve_unix_exe_to_dos_path(wineprefix, exe) {
+        return Ok(Some(existing));
+    }
+    if !exe.is_absolute() {
+        return Ok(None);
+    }
+    let Some(parent) = exe.parent() else {
+        return Ok(None);
+    };
+    let Ok(canon_parent) = fs::canonicalize(parent) else {
+        return Ok(None);
+    };
+    if !canon_parent.is_dir() || canon_parent == Path::new("/") {
+        return Ok(None);
+    }
+
+    let dosdevices_dir = wineprefix.join("dosdevices");
+    fs::create_dir_all(&dosdevices_dir).map_err(|err| {
+        format!(
+            "failed to create dosdevices dir {}: {err}",
+            dosdevices_dir.display()
+        )
+    })?;
+
+    for letter in ('g'..='y').chain('d'..='f') {
+        let link_path = dosdevices_dir.join(format!("{letter}:"));
+        match fs::symlink_metadata(&link_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() && !link_path.exists() {
+                    fs::remove_file(&link_path).map_err(|err| {
+                        format!(
+                            "failed to remove dangling drive symlink {}: {err}",
+                            link_path.display()
+                        )
+                    })?;
+                } else {
+                    continue;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "failed to inspect drive entry {}: {err}",
+                    link_path.display()
+                ));
+            }
+        }
+
+        std::os::unix::fs::symlink(&canon_parent, &link_path).map_err(|err| {
+            format!(
+                "failed to link {} -> {}: {err}",
+                link_path.display(),
+                canon_parent.display()
+            )
+        })?;
+        return Ok(resolve_unix_exe_to_dos_path(wineprefix, exe));
+    }
+
+    Ok(None)
+}

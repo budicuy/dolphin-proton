@@ -659,9 +659,13 @@ fn cli_launches_wuwa_without_steam_shim_and_hsr_with_steam_shim_and_doctor_repor
     assert!(st1.success());
     assert!(webview.join("usebitmap.flag").is_file());
 
-    // Launch HSR -> MUST prepend C:\windows\system32\steam.exe
+    // Launch HSR -> MUST prepend C:\windows\system32\steam.exe and map to H: without overwriting G:
+    let hsr_dir = tmp.path().join("HSR");
+    std::fs::create_dir_all(&hsr_dir).unwrap();
+    let hsr_exe = hsr_dir.join("StarRail.exe");
+    std::fs::write(&hsr_exe, b"pe").unwrap();
     let st2 = Command::new(bin)
-        .args(["run", "/tmp/HSR/StarRail.exe"])
+        .args(["run", hsr_exe.to_str().unwrap()])
         .env("DOLPHIN_PROTON_ROOT", &runner)
         .env("STEAM_COMPAT_DATA_PATH", &compat)
         .env("DOLPHIN_PROTON_RULES_DIR", &rules_dir)
@@ -671,9 +675,17 @@ fn cli_launches_wuwa_without_steam_shim_and_hsr_with_steam_shim_and_doctor_repor
     assert!(st2.success());
 
     let log = std::fs::read_to_string(&log_file).unwrap();
-    assert!(log.contains(&format!("wine:{}", wuwa_exe.display())), "log:\n{log}");
-    assert!(!log.contains(&format!("steam.exe {}", wuwa_exe.display())), "WuWa must not use steam shim:\n{log}");
-    assert!(log.contains("wine:C:\\windows\\system32\\steam.exe /tmp/HSR/StarRail.exe"), "HSR must use steam shim:\n{log}");
+    assert!(log.contains("wine:G:\\Client-Win64-Shipping.exe"), "log:\n{log}");
+    assert!(!log.contains("steam.exe G:\\Client-Win64-Shipping.exe"), "WuWa must not use steam shim:\n{log}");
+    assert!(log.contains("wine:C:\\windows\\system32\\steam.exe H:\\StarRail.exe"), "HSR must use steam shim with DOS drive path:\n{log}");
+    assert_eq!(
+        std::fs::canonicalize(compat.join("pfx/dosdevices/g:")).unwrap(),
+        std::fs::canonicalize(&wuwa_dir).unwrap()
+    );
+    assert_eq!(
+        std::fs::canonicalize(compat.join("pfx/dosdevices/h:")).unwrap(),
+        std::fs::canonicalize(&hsr_dir).unwrap()
+    );
 
     // Doctor reports Phase 2 checks
     let doc = Command::new(bin)

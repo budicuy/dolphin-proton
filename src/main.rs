@@ -1,8 +1,8 @@
 use dolphin_proton::config::{PrefixLayout, load_manifest, resolve_prefix_layout};
 use dolphin_proton::doctor::{CheckSeverity, run_doctor};
 use dolphin_proton::prefix::{
-    acquire_prefix_lock, prefix_needs_wineboot, prune_foreign_runner_symlinks, sync_prefix_dlls,
-    sync_prefix_fonts,
+    acquire_prefix_lock, ensure_game_drive_mapping, prefix_needs_wineboot,
+    prune_foreign_runner_symlinks, sync_prefix_dlls, sync_prefix_fonts,
 };
 use dolphin_proton::rules::{
     RuleEvaluation, apply_ensure_files, apply_prefix_symlinks, evaluate_rules, load_rules,
@@ -363,6 +363,15 @@ fn run_launch(runner_root: &Path, wait_for_exit: bool, args: &[String]) -> Resul
         resolve_active_user(&host_env),
     );
 
+    let launch_exe = match ensure_game_drive_mapping(&layout.wineprefix, Path::new(exe)) {
+        Ok(Some(dos_path)) => dos_path,
+        Ok(None) => exe.clone(),
+        Err(err) => {
+            eprintln!("dolphin-proton: warning: failed to map game drive for {exe}: {err}");
+            exe.clone()
+        }
+    };
+
     let launch_env = &rt.env;
     let has_steam_shim = layout
         .wineprefix
@@ -373,7 +382,10 @@ fn run_launch(runner_root: &Path, wait_for_exit: bool, args: &[String]) -> Resul
     if should_use_steam_shim(&rule_eval, launch_env, has_steam_shim) {
         cmd.arg("C:\\windows\\system32\\steam.exe");
     }
-    cmd.arg(exe).args(exe_args).env_clear().envs(launch_env);
+    cmd.arg(&launch_exe)
+        .args(exe_args)
+        .env_clear()
+        .envs(launch_env);
 
     if let Some(log_path) = resolve_proton_log_path(launch_env, exe) {
         attach_proton_log_file(&mut cmd, &log_path, &manifest.version, exe, &rt)?;

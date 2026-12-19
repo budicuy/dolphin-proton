@@ -167,7 +167,7 @@ fn cli_waitforexitandrun_runs_stub_wine_and_waits_for_wineserver() {
     assert_eq!(output.status.code(), Some(7));
     let log = fs::read_to_string(&log_file).unwrap();
     assert!(log.contains("wine:wineboot -u"), "log was:\n{log}");
-    assert!(log.contains("wine:/tmp/fake.exe -dx11"), "log was:\n{log}");
+    assert!(log.contains("wine:G:\\fake.exe -dx11"), "log was:\n{log}");
     assert!(log.contains("wineserver:-w"), "log was:\n{log}");
     assert!(
         compat
@@ -359,7 +359,7 @@ exit 0
     );
 
     let log = fs::read_to_string(&call_log).unwrap();
-    assert!(log.contains("wine:/tmp/fake.exe"), "log was:\n{log}");
+    assert!(log.contains("wine:G:\\fake.exe"), "log was:\n{log}");
     assert!(log.contains("LD_LIBRARY_PATH=<UNSET>"), "log was:\n{log}");
     assert!(
         !log.contains("steam-runtime"),

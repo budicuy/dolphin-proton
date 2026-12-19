@@ -4,6 +4,12 @@ All notable changes to Dolphin Proton are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-19
+
+### Fixed
+- **Game drive DOS path resolution (`dosdevices`):** Resolve Unix executable paths to the longest matching non-`Z:` drive letter (auto-mapping free letters in `g:`–`y:`, then `d:`–`f:` without overwriting valid drives or mapping `/`) before invoking Wine or `steam.exe`, fixing false *"Insufficient storage"* errors on multi-partition setups such as SteamOS where `Z:` (`/`) is a small rootfs separate from `/home`.
+- **`steam.exe` shim Unix path resolution:** Dynamically call `wine_get_dos_file_name` from `kernel32.dll` in `helpers/steam_shim.c` before falling back to `Z:` conversion when invoked directly with a Unix path.
+
 ## [0.2.1] - 2026-12-15
 
 ### Fixed

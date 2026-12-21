@@ -4,6 +4,14 @@ All notable changes to Dolphin Proton are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-21
+
+### Fixed
+- **Honkai: Star Rail startup compatibility:** Added built-in Wine fixes for networking and signature checks so the game launches out of the box without requiring extra helper DLLs (`jsproxy.dll`) or manual environment variables.
+
+### Changed
+- **Simplified Honkai: Star Rail game rule:** Removed the `STUB_WINTRUST=1` and `jsproxy=n,b` defaults since both workarounds are now built directly into Dolphin Proton. Both can still be toggled manually via `STUB_WINTRUST` and `BLOCK_FIRST_REQ` if needed.
+
 ## [0.2.2] - 2026-12-19
 
 ### Fixed

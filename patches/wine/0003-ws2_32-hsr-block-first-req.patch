@@ -1,0 +1,133 @@
+diff --git a/dlls/ws2_32/socket.c b/dlls/ws2_32/socket.c
+index ef4c514..cfaed40 100644
+--- a/dlls/ws2_32/socket.c
++++ b/dlls/ws2_32/socket.c
+@@ -1331,6 +1331,110 @@ int WINAPI closesocket( SOCKET s )
+ }
+ 
+ 
++static BOOL block_first_req_name_equals( const WCHAR *base, size_t base_len, const WCHAR *target )
++{
++    size_t target_len = wcslen( target );
++    return base_len == target_len && !_wcsnicmp( base, target, target_len );
++}
++
++static BOOL should_block_first_req(void)
++{
++    static LONG block_first_req_state = 0; /* 0 = uninit, 1 = enabled, -1 = disabled */
++    LONG state = InterlockedCompareExchange( &block_first_req_state, 0, 0 );
++
++    if (state == 0)
++    {
++        static const WCHAR * const skip_procs[] = {
++            L"services.exe", L"winedevice.exe", L"explorer.exe", L"rpcss.exe",
++            L"plugplay.exe", L"svchost.exe", L"steam.exe", L"wineboot.exe",
++            L"conhost.exe", L"tabtip.exe", L"start.exe"
++        };
++        const char *env = getenv( "BLOCK_FIRST_REQ" );
++        const RTL_USER_PROCESS_PARAMETERS *params;
++        const WCHAR *base = NULL;
++        size_t base_len = 0;
++        LONG next = -1;
++
++        params = NtCurrentTeb()->Peb ? NtCurrentTeb()->Peb->ProcessParameters : NULL;
++        if (params && params->ImagePathName.Buffer && params->ImagePathName.Length)
++        {
++            const WCHAR *buf = params->ImagePathName.Buffer;
++            const WCHAR *end = buf + params->ImagePathName.Length / sizeof(WCHAR);
++            const WCHAR *p;
++
++            base = buf;
++            for (p = buf; p < end; p++)
++            {
++                if (*p == L'\\' || *p == L'/')
++                    base = p + 1;
++            }
++            base_len = (size_t)(end - base);
++        }
++
++        if (env && *env)
++        {
++            if (strcmp( env, "1" ) == 0)
++            {
++                unsigned int i;
++                next = 1;
++                if (base && base_len)
++                {
++                    for (i = 0; i < ARRAY_SIZE(skip_procs); i++)
++                    {
++                        if (block_first_req_name_equals( base, base_len, skip_procs[i] ))
++                        {
++                            next = -1;
++                            break;
++                        }
++                    }
++                }
++            }
++        }
++        else if (base && block_first_req_name_equals( base, base_len, L"StarRail.exe" ))
++        {
++            next = 1;
++        }
++
++        InterlockedCompareExchange( &block_first_req_state, next, 0 );
++        state = InterlockedCompareExchange( &block_first_req_state, 0, 0 );
++    }
++
++    return state > 0;
++}
++
++static BOOL block_first_connect_once(void)
++{
++    static LONG connect_blocked = 0;
++
++    if (!should_block_first_req())
++        return FALSE;
++
++    if (InterlockedCompareExchange( &connect_blocked, 1, 0 ) == 0)
++    {
++        TRACE( "HSR BLOCK_FIRST_REQ: refusing initial connect()\n" );
++        SetLastError( WSAECONNREFUSED );
++        return TRUE;
++    }
++    return FALSE;
++}
++
++static BOOL block_first_send_once(void)
++{
++    static LONG send_blocked = 0;
++
++    if (!should_block_first_req())
++        return FALSE;
++
++    if (InterlockedCompareExchange( &send_blocked, 1, 0 ) == 0)
++    {
++        TRACE( "HSR BLOCK_FIRST_REQ: refusing initial send()\n" );
++        SetLastError( WSAECONNREFUSED );
++        return TRUE;
++    }
++    return FALSE;
++}
++
++
+ /***********************************************************************
+  *      connect   (ws2_32.4)
+  */
+@@ -1346,6 +1450,8 @@ int WINAPI connect( SOCKET s, const struct sockaddr *addr, int len )
+ 
+     TRACE( "socket %#Ix, addr %s, len %d\n", s, debugstr_sockaddr(addr), len );
+ 
++    if (block_first_connect_once()) return SOCKET_ERROR;
++
+     if (!(sync_event = get_sync_event())) return -1;
+ 
+     if (addr && addr->sa_family == AF_UNIX && *addr->sa_data)
+@@ -3255,6 +3361,8 @@ int WINAPI send( SOCKET s, const char *buf, int len, int flags )
+     DWORD n;
+     WSABUF wsabuf;
+ 
++    if (block_first_send_once()) return SOCKET_ERROR;
++
+     wsabuf.len = len;
+     wsabuf.buf = (char*) buf;
+ 

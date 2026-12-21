@@ -31,28 +31,30 @@ fn builtin_rules_match_wuwa_and_hoyoverse_with_conditional_steam_shim() {
 
     let hsr = evaluate_rules(&rules, "/games/HSR/StarRail.exe", &empty_env);
     assert_eq!(hsr.matched_rule_ids, vec!["honkai-star-rail"]);
-    assert_eq!(hsr.env.get("STUB_WINTRUST").map(String::as_str), Some("1"));
-    assert!(hsr.dll_overrides.contains(&"jsproxy=n,b".to_string()));
+    assert!(!hsr.env.contains_key("STUB_WINTRUST"));
+    assert!(hsr.dll_overrides.is_empty());
     assert_eq!(hsr.use_steam_shim, Some(true));
     assert!(should_use_steam_shim(&hsr, &empty_env, true));
 
-    // User override STUB_WINTRUST=0 still beats the HSR rule
+    // User opt-out STUB_WINTRUST=0 / BLOCK_FIRST_REQ=0 still passes through cleanly
     let rt_hsr = build_runtime_env_with_sync(runner, &layout, &empty_env, true, true, &hsr);
-    assert_eq!(rt_hsr.env.get("STUB_WINTRUST").map(String::as_str), Some("1"));
+    assert!(!rt_hsr.env.contains_key("STUB_WINTRUST"));
     let mut hsr_user_env = BTreeMap::new();
     hsr_user_env.insert("STUB_WINTRUST".to_string(), "0".to_string());
+    hsr_user_env.insert("BLOCK_FIRST_REQ".to_string(), "0".to_string());
     let rt_hsr_override =
         build_runtime_env_with_sync(runner, &layout, &hsr_user_env, true, true, &hsr);
     assert_eq!(
         rt_hsr_override.env.get("STUB_WINTRUST").map(String::as_str),
         Some("0")
     );
-
-    // Explicit user WINEDLLOVERRIDES still beats the HSR rule
-    let merged_overrides =
-        merge_dll_overrides_with_extras(Some("jsproxy=d"), &hsr.dll_overrides, true);
-    assert!(merged_overrides.contains("jsproxy=d"));
-    assert!(!merged_overrides.contains("jsproxy=n,b"));
+    assert_eq!(
+        rt_hsr_override
+            .env
+            .get("BLOCK_FIRST_REQ")
+            .map(String::as_str),
+        Some("0")
+    );
 
     // ZZZ enables WINE_DISABLE_VULKAN_OPWR=1 with user override 0
     let zzz = evaluate_rules(&rules, "/games/ZZZ/ZenlessZoneZero.exe", &empty_env);

@@ -138,11 +138,11 @@ pub fn builtin_rules() -> Vec<GameRule> {
                 steam_app_ids: Vec::new(),
             },
             steam_game_id: None,
-            // Dibaca oleh `jsproxy.dll` (loaded via `jsproxy=n,b`) untuk mem-patch
-            // `wintrust.dll` secara in-memory; tanpa ini StarRail.exe exit code 231.
-            env: BTreeMap::from([("STUB_WINTRUST".to_string(), "1".to_string())]),
+            // Patch `ws2_32.dll` (0003) dan `wintrust.dll` (0004) aktif otomatis
+            // untuk StarRail.exe di sisi Wine tanpa `jsproxy.dll` / `STUB_WINTRUST`.
+            env: BTreeMap::new(),
             unset_env: Vec::new(),
-            dll_overrides: vec!["jsproxy=n,b".to_string()],
+            dll_overrides: Vec::new(),
             use_steam_shim: Some(true),
             ensure_files: Vec::new(),
             prefix_symlinks: Vec::new(),
@@ -849,11 +849,15 @@ mod tests {
             .iter()
             .find(|r| r.id == "honkai-star-rail")
             .expect("honkai-star-rail rule missing");
-        assert_eq!(
-            hsr.env.get("STUB_WINTRUST").map(String::as_str),
-            Some("1"),
-            "HSR must set STUB_WINTRUST=1 for jsproxy.dll in-memory wintrust patching"
+        assert!(
+            !hsr.env.contains_key("STUB_WINTRUST"),
+            "HSR must not set STUB_WINTRUST now that wintrust.dll is patched natively in Wine"
         );
+        assert!(
+            !hsr.dll_overrides.iter().any(|o| o.starts_with("jsproxy=")),
+            "HSR must not force jsproxy DLL override now that Wine patches handle it natively"
+        );
+        assert_eq!(hsr.use_steam_shim, Some(true));
 
         let genshin = rules
             .iter()

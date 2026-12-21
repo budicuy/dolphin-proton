@@ -1,0 +1,144 @@
+diff --git a/dlls/wintrust/crypt.c b/dlls/wintrust/crypt.c
+index ad6f264..a08b6e7 100644
+--- a/dlls/wintrust/crypt.c
++++ b/dlls/wintrust/crypt.c
+@@ -24,6 +24,8 @@
+ 
+ #include <stdarg.h>
+ #include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
+ #include "windef.h"
+ #include "winbase.h"
+ #include "wintrust.h"
+@@ -460,6 +462,91 @@ BOOL WINAPI CryptCATAdminCalcHashFromFileHandle2(HCATADMIN catAdmin, HANDLE hFil
+ }
+ 
+ 
++static BOOL wintrust_stub_name_equals( const WCHAR *base, size_t base_len, const char *target )
++{
++    size_t i;
++    size_t target_len = strlen( target );
++
++    if (base_len != target_len)
++        return FALSE;
++
++    for (i = 0; i < target_len; i++)
++    {
++        WCHAR a = base[i];
++        WCHAR b = (unsigned char)target[i];
++        if (a >= 'A' && a <= 'Z') a += 'a' - 'A';
++        if (b >= 'A' && b <= 'Z') b += 'a' - 'A';
++        if (a != b)
++            return FALSE;
++    }
++    return TRUE;
++}
++
++static BOOL should_stub_wintrust_catalog(void)
++{
++    static LONG stub_state = 0; /* 0 = uninit, 1 = enabled, -1 = disabled */
++    LONG state = InterlockedCompareExchange( &stub_state, 0, 0 );
++
++    if (state == 0)
++    {
++        static const char * const skip_procs[] = {
++            "services.exe", "winedevice.exe", "explorer.exe", "rpcss.exe",
++            "plugplay.exe", "svchost.exe", "steam.exe", "wineboot.exe",
++            "conhost.exe", "tabtip.exe", "start.exe"
++        };
++        const char *env = getenv( "STUB_WINTRUST" );
++        const RTL_USER_PROCESS_PARAMETERS *params;
++        const WCHAR *base = NULL;
++        size_t base_len = 0;
++        LONG next = -1;
++
++        params = NtCurrentTeb()->Peb ? NtCurrentTeb()->Peb->ProcessParameters : NULL;
++        if (params && params->ImagePathName.Buffer && params->ImagePathName.Length)
++        {
++            const WCHAR *buf = params->ImagePathName.Buffer;
++            const WCHAR *end = buf + params->ImagePathName.Length / sizeof(WCHAR);
++            const WCHAR *p;
++
++            base = buf;
++            for (p = buf; p < end; p++)
++            {
++                if (*p == L'\\' || *p == L'/')
++                    base = p + 1;
++            }
++            base_len = (size_t)(end - base);
++        }
++
++        if (env && *env)
++        {
++            if (strcmp( env, "1" ) == 0)
++            {
++                unsigned int i;
++                next = 1;
++                if (base && base_len)
++                {
++                    for (i = 0; i < ARRAY_SIZE(skip_procs); i++)
++                    {
++                        if (wintrust_stub_name_equals( base, base_len, skip_procs[i] ))
++                        {
++                            next = -1;
++                            break;
++                        }
++                    }
++                }
++            }
++        }
++        else if (base && wintrust_stub_name_equals( base, base_len, "StarRail.exe" ))
++        {
++            next = 1;
++        }
++
++        InterlockedCompareExchange( &stub_state, next, 0 );
++        state = InterlockedCompareExchange( &stub_state, 0, 0 );
++    }
++
++    return state > 0;
++}
++
+ /***********************************************************************
+  *             CryptCATAdminEnumCatalogFromHash (WINTRUST.@)
+  */
+@@ -479,6 +566,12 @@ HCATINFO WINAPI CryptCATAdminEnumCatalogFromHash(HCATADMIN hCatAdmin, BYTE* pbHa
+ 
+     TRACE("%p %p %ld %lx %p\n", hCatAdmin, pbHash, cbHash, dwFlags, phPrevCatInfo);
+ 
++    if (should_stub_wintrust_catalog())
++    {
++        TRACE("HSR STUB_WINTRUST: stubbing CryptCATAdminEnumCatalogFromHash\n");
++        return (HCATINFO)(UINT_PTR)1;
++    }
++
+     if (!ca || ca->magic != CATADMIN_MAGIC || !pbHash || cbHash != 20 || dwFlags)
+     {
+         SetLastError(ERROR_INVALID_PARAMETER);
+@@ -604,6 +697,12 @@ BOOL WINAPI CryptCATAdminReleaseCatalogContext(HCATADMIN hCatAdmin,
+ 
+     TRACE("%p %p %lx\n", hCatAdmin, hCatInfo, dwFlags);
+ 
++    if (should_stub_wintrust_catalog())
++    {
++        TRACE("HSR STUB_WINTRUST: stubbing CryptCATAdminReleaseCatalogContext\n");
++        return TRUE;
++    }
++
+     if (!ca || ca->magic != CATADMIN_MAGIC || !ci || ci->magic != CATINFO_MAGIC)
+     {
+         SetLastError(ERROR_INVALID_PARAMETER);
+@@ -1026,6 +1125,12 @@ BOOL WINAPI CryptCATCatalogInfoFromContext(HCATINFO hcatinfo, CATALOG_INFO *info
+ 
+     TRACE("%p, %p, %lx\n", hcatinfo, info, flags);
+ 
++    if (should_stub_wintrust_catalog())
++    {
++        TRACE("HSR STUB_WINTRUST: stubbing CryptCATCatalogInfoFromContext\n");
++        return TRUE;
++    }
++
+     if (!hcatinfo || hcatinfo == INVALID_HANDLE_VALUE || ci->magic != CATINFO_MAGIC ||
+         flags || !info || info->cbStruct != sizeof(*info))
+     {

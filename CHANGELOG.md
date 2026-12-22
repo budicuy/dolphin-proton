@@ -4,6 +4,11 @@ All notable changes to Dolphin Proton are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **Clean, launcher-agnostic runner:** Removed built-in per-game rules so Dolphin Proton works purely as a general-purpose runner across isolated game prefixes and can be freely swapped with other Proton builds.
+
 ## [0.2.4] - 2026-12-23
 
 ### Fixed

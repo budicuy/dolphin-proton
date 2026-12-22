@@ -1,5 +1,4 @@
 use dolphin_proton::config::resolve_prefix_layout;
-use dolphin_proton::rules::RuleEvaluation;
 use dolphin_proton::runtime::{
     SyncMode, build_runtime_env_with_sync, resolve_sync_mode,
     sanitize_steam_runtime_ld_library_path,
@@ -60,14 +59,7 @@ fn build_runtime_env_with_sync_sets_esync_and_sanitizes_steam_scout_ld_library_p
         "/home/u/.steam/gameoverlayrenderer.so".to_string(),
     );
 
-    let rt = build_runtime_env_with_sync(
-        runner,
-        &layout,
-        &host_env,
-        false,
-        false,
-        &RuleEvaluation::default(),
-    );
+    let rt = build_runtime_env_with_sync(runner, &layout, &host_env, false, false);
     assert_eq!(rt.env.get("PROTON_USE_NTSYNC").map(String::as_str), Some("0"));
     assert_eq!(rt.env.get("WINEFSYNC").map(String::as_str), Some("0"));
     assert_eq!(rt.env.get("WINEESYNC").map(String::as_str), Some("1"));
@@ -83,14 +75,7 @@ fn build_runtime_env_with_sync_sets_esync_and_sanitizes_steam_scout_ld_library_p
     // 1b. PROTON_NO_ESYNC=1 with no ntsync & no fsync -> all 3 sync vars are "0"
     let mut plain_env = host_env.clone();
     plain_env.insert("PROTON_NO_ESYNC".to_string(), "1".to_string());
-    let rt_plain = build_runtime_env_with_sync(
-        runner,
-        &layout,
-        &plain_env,
-        false,
-        false,
-        &RuleEvaluation::default(),
-    );
+    let rt_plain = build_runtime_env_with_sync(runner, &layout, &plain_env, false, false);
     assert_eq!(
         rt_plain.env.get("PROTON_USE_NTSYNC").map(String::as_str),
         Some("0")
@@ -101,14 +86,7 @@ fn build_runtime_env_with_sync_sets_esync_and_sanitizes_steam_scout_ld_library_p
     // 1c. PROTON_NO_FSYNC=1 with ntsync=false, fsync=true -> WINEESYNC=1
     let mut no_fsync_env = host_env.clone();
     no_fsync_env.insert("PROTON_NO_FSYNC".to_string(), "1".to_string());
-    let rt_no_fsync = build_runtime_env_with_sync(
-        runner,
-        &layout,
-        &no_fsync_env,
-        false,
-        true,
-        &RuleEvaluation::default(),
-    );
+    let rt_no_fsync = build_runtime_env_with_sync(runner, &layout, &no_fsync_env, false, true);
     assert_eq!(
         rt_no_fsync.env.get("PROTON_USE_NTSYNC").map(String::as_str),
         Some("0")
@@ -127,14 +105,7 @@ fn build_runtime_env_with_sync_sets_esync_and_sanitizes_steam_scout_ld_library_p
         "SYSTEM_LD_LIBRARY_PATH".to_string(),
         "/opt/custom/lib:/usr/local/lib".to_string(),
     );
-    let rt2 = build_runtime_env_with_sync(
-        runner,
-        &layout,
-        &host_env,
-        false,
-        false,
-        &RuleEvaluation::default(),
-    );
+    let rt2 = build_runtime_env_with_sync(runner, &layout, &host_env, false, false);
     assert_eq!(
         rt2.env.get("LD_LIBRARY_PATH").map(String::as_str),
         Some("/opt/custom/lib:/usr/local/lib")
@@ -218,14 +189,12 @@ fn doctor_validates_x86_64_v3_cpu_isa_flags() {
 }
 
 #[test]
-fn cli_runinprefix_bootstraps_prefix_and_skips_game_rules_and_steam_shim() {
+fn cli_runinprefix_bootstraps_prefix_and_skips_steam_shim() {
     let tmp = tempfile::tempdir().unwrap();
     let runner = tmp.path().join("runner");
     let compat = tmp.path().join("SHARED");
     let log_file = tmp.path().join("calls.log");
-    let rules_dir = tmp.path().join("empty-rules");
     let game_dir = tmp.path().join("game");
-    std::fs::create_dir_all(&rules_dir).unwrap();
     std::fs::create_dir_all(&game_dir).unwrap();
 
     std::fs::create_dir_all(runner.join("files/bin")).unwrap();
@@ -266,7 +235,6 @@ fn cli_runinprefix_bootstraps_prefix_and_skips_game_rules_and_steam_shim() {
         .args(["runinprefix", "/tmp/HSR/StarRail.exe", "--helper"])
         .env("DOLPHIN_PROTON_ROOT", &runner)
         .env("STEAM_COMPAT_DATA_PATH", &compat)
-        .env("DOLPHIN_PROTON_RULES_DIR", &rules_dir)
         .env("TEST_CALL_LOG", &log_file)
         .status()
         .unwrap();
@@ -295,7 +263,6 @@ fn cli_runinprefix_bootstraps_prefix_and_skips_game_rules_and_steam_shim() {
         .args(["runinprefix", wuwa_exe.to_str().unwrap(), "--check"])
         .env("DOLPHIN_PROTON_ROOT", &runner)
         .env("STEAM_COMPAT_DATA_PATH", &compat)
-        .env("DOLPHIN_PROTON_RULES_DIR", &rules_dir)
         .env("TEST_CALL_LOG", &log_file)
         .status()
         .unwrap();
@@ -319,7 +286,6 @@ fn cli_runinprefix_bootstraps_prefix_and_skips_game_rules_and_steam_shim() {
     let doc = Command::new(bin)
         .arg("doctor")
         .env("DOLPHIN_PROTON_ROOT", &runner)
-        .env("DOLPHIN_PROTON_RULES_DIR", &rules_dir)
         .output()
         .unwrap();
     let out = String::from_utf8_lossy(&doc.stdout);

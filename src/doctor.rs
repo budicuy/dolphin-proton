@@ -1,9 +1,8 @@
 use crate::config::load_manifest;
-use crate::rules::load_rules;
 use crate::runtime::{
     SyncMode, is_fsync_available, is_ntsync_available, is_nvidia_gpu_present, resolve_sync_mode,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -304,32 +303,6 @@ pub fn run_doctor(runner_root: &Path) -> Vec<DoctorCheck> {
             name: "nvapi:nvapi64.dll",
             severity: CheckSeverity::Warn,
             detail: format!("opt-in nvapi64.dll not bundled at {}", nvapi_path.display()),
-        });
-    }
-
-    let host_env: BTreeMap<String, String> = std::env::vars().collect();
-
-    let loaded_rules = load_rules(&host_env);
-    if loaded_rules.warnings.is_empty() {
-        checks.push(DoctorCheck {
-            name: "rules:engine",
-            severity: CheckSeverity::Ok,
-            detail: format!(
-                "{} built-in + {} custom rules loaded",
-                loaded_rules.builtin_count, loaded_rules.custom_count
-            ),
-        });
-    } else {
-        checks.push(DoctorCheck {
-            name: "rules:engine",
-            severity: CheckSeverity::Warn,
-            detail: format!(
-                "{} built-in + {} custom rules loaded ({} warning(s): {})",
-                loaded_rules.builtin_count,
-                loaded_rules.custom_count,
-                loaded_rules.warnings.len(),
-                loaded_rules.warnings.join("; ")
-            ),
         });
     }
 

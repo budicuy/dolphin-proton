@@ -4,13 +4,9 @@ use dolphin_proton::prefix::{
     acquire_prefix_lock, ensure_game_drive_mapping, prefix_needs_wineboot,
     prune_foreign_runner_symlinks, sync_prefix_dlls, sync_prefix_fonts,
 };
-use dolphin_proton::rules::{
-    RuleEvaluation, apply_ensure_files, apply_prefix_symlinks, evaluate_rules, load_rules,
-    should_use_steam_shim,
-};
 use dolphin_proton::runtime::{
     RuntimeEnv, build_runtime_env_with_caps, is_fsync_available, is_ntsync_available,
-    is_nvidia_gpu_present, resolve_proton_log_path,
+    is_nvidia_gpu_present, resolve_proton_log_path, should_use_steam_shim,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -254,7 +250,6 @@ fn run_in_prefix(runner_root: &Path, args: &[String]) -> Result<i32, String> {
         is_ntsync_available(),
         is_fsync_available(),
         has_bundled_nvidia_nvapi(runner_root),
-        &RuleEvaluation::default(),
     );
 
     let _ = raise_nofile_limit(TARGET_NOFILE_SOFT);
@@ -309,19 +304,6 @@ fn attach_proton_log_file(
     Ok(())
 }
 
-fn resolve_active_user(host_env: &BTreeMap<String, String>) -> Option<&str> {
-    host_env
-        .get("USER")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            host_env
-                .get("LOGNAME")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-        })
-}
-
 fn run_launch(runner_root: &Path, wait_for_exit: bool, args: &[String]) -> Result<i32, String> {
     let exe = args
         .first()
@@ -334,12 +316,6 @@ fn run_launch(runner_root: &Path, wait_for_exit: bool, args: &[String]) -> Resul
     let layout = resolve_prefix_layout(compat_env.as_deref(), prefix_env.as_deref())?;
 
     let host_env: BTreeMap<String, String> = env::vars().collect();
-    let loaded_rules = load_rules(&host_env);
-    for warn in &loaded_rules.warnings {
-        eprintln!("dolphin-proton: warning: {warn}");
-    }
-    let rule_eval = evaluate_rules(&loaded_rules.rules, exe, &host_env);
-
     let rt = build_runtime_env_with_caps(
         runner_root,
         &layout,
@@ -347,21 +323,11 @@ fn run_launch(runner_root: &Path, wait_for_exit: bool, args: &[String]) -> Resul
         is_ntsync_available(),
         is_fsync_available(),
         has_bundled_nvidia_nvapi(runner_root),
-        &rule_eval,
     );
 
     let _ = raise_nofile_limit(TARGET_NOFILE_SOFT);
 
     ensure_prefix_ready(runner_root, &layout, &manifest.version, &rt)?;
-
-    if let Some(exe_dir) = Path::new(exe).parent() {
-        let _ = apply_ensure_files(exe_dir, &rule_eval.ensure_files);
-    }
-    let _ = apply_prefix_symlinks(
-        &layout.wineprefix,
-        &rule_eval.prefix_symlinks,
-        resolve_active_user(&host_env),
-    );
 
     let launch_exe = match ensure_game_drive_mapping(&layout.wineprefix, Path::new(exe)) {
         Ok(Some(dos_path)) => dos_path,
@@ -379,7 +345,7 @@ fn run_launch(runner_root: &Path, wait_for_exit: bool, args: &[String]) -> Resul
         .is_file();
 
     let mut cmd = Command::new(&rt.wine_bin);
-    if should_use_steam_shim(&rule_eval, launch_env, has_steam_shim) {
+    if should_use_steam_shim(launch_env, has_steam_shim) {
         cmd.arg("C:\\windows\\system32\\steam.exe");
     }
     cmd.arg(&launch_exe)
@@ -509,25 +475,5 @@ mod tests {
         assert_eq!(exit_code_from_i32(0), ExitCode::from(0));
         assert_eq!(exit_code_from_i32(258), ExitCode::from(2));
         assert_eq!(exit_code_from_i32(-1), ExitCode::from(255));
-    }
-
-    #[test]
-    fn resolve_active_user_prefers_user_then_logname_and_trims() {
-        let mut env = BTreeMap::new();
-        assert_eq!(resolve_active_user(&env), None);
-
-        env.insert("LOGNAME".to_string(), "  fallback_user  ".to_string());
-        assert_eq!(resolve_active_user(&env), Some("fallback_user"));
-
-        env.insert("USER".to_string(), "   ".to_string());
-        assert_eq!(resolve_active_user(&env), Some("fallback_user"));
-
-        env.insert("USER".to_string(), "  budicuy \t".to_string());
-        assert_eq!(resolve_active_user(&env), Some("budicuy"));
-
-        let mut blank_env = BTreeMap::new();
-        blank_env.insert("USER".to_string(), "".to_string());
-        blank_env.insert("LOGNAME".to_string(), "  \n ".to_string());
-        assert_eq!(resolve_active_user(&blank_env), None);
     }
 }

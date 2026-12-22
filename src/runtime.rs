@@ -1,17 +1,31 @@
 use crate::config::PrefixLayout;
-use crate::dll_overrides::merge_dll_overrides_with_extras;
-use crate::rules::RuleEvaluation;
+use crate::dll_overrides::merge_dll_overrides;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-const PROTECTED_UNSET_ENV: &[&str] = &[
-    "PATH",
-    "WINEPREFIX",
-    "WINEARCH",
-    "WINEDLLPATH",
-    "WINEDLLOVERRIDES",
-];
+/// Returns whether the generic `steam.exe` shim should be prepended.
+///
+/// Defaults to `false`. Returns `false` if `has_steam_shim_file` is `false` or
+/// `DOLPHIN_PROTON_NO_STEAM_SHIM=1` is set; returns `true` only when explicitly
+/// opted in via `DOLPHIN_PROTON_FORCE_STEAM_SHIM=1`.
+pub fn should_use_steam_shim(
+    host_env: &BTreeMap<String, String>,
+    has_steam_shim_file: bool,
+) -> bool {
+    if !has_steam_shim_file {
+        return false;
+    }
+    if host_env
+        .get("DOLPHIN_PROTON_NO_STEAM_SHIM")
+        .is_some_and(|v| v == "1")
+    {
+        return false;
+    }
+    host_env
+        .get("DOLPHIN_PROTON_FORCE_STEAM_SHIM")
+        .is_some_and(|v| v == "1")
+}
 
 fn is_positive_numeric_app_id(raw: &str) -> bool {
     let trimmed = raw.trim();
@@ -247,7 +261,6 @@ pub fn build_runtime_env_with_sync(
     host_env: &BTreeMap<String, String>,
     ntsync_available: bool,
     fsync_available: bool,
-    rule_eval: &RuleEvaluation,
 ) -> RuntimeEnv {
     build_runtime_env_with_caps(
         runner_root,
@@ -256,15 +269,13 @@ pub fn build_runtime_env_with_sync(
         ntsync_available,
         fsync_available,
         false,
-        rule_eval,
     )
 }
 
 /// Builds the Wine execution environment with explicit `ntsync`, `fsync`, and NVIDIA GPU
-/// availability, preserving host/game overrides while configuring 3-tier sync, Steam
+/// availability, preserving host/launcher overrides while configuring 3-tier sync, Steam
 /// `LD_LIBRARY_PATH` sanitization, Wayland, HDR, `PROTON_LOG`, `WINE_LARGE_ADDRESS_AWARE`,
-/// `PATH`, `WINEDLLOVERRIDES`, auto-NVIDIA NVAPI, and game rule overrides
-/// (`User > Rule > Defaults`).
+/// `PATH`, `WINEDLLOVERRIDES`, and auto-NVIDIA NVAPI.
 pub fn build_runtime_env_with_caps(
     runner_root: &Path,
     layout: &PrefixLayout,
@@ -272,7 +283,6 @@ pub fn build_runtime_env_with_caps(
     ntsync_available: bool,
     fsync_available: bool,
     nvidia_gpu_present: bool,
-    rule_eval: &RuleEvaluation,
 ) -> RuntimeEnv {
     let mut env = host_env.clone();
 
@@ -287,28 +297,6 @@ pub fn build_runtime_env_with_caps(
         }
         None => {
             env.remove("LD_LIBRARY_PATH");
-        }
-    }
-
-    for raw_key in &rule_eval.unset_env {
-        let key = raw_key.trim();
-        if key.is_empty() || PROTECTED_UNSET_ENV.contains(&key) {
-            continue;
-        }
-        env.remove(key);
-    }
-
-    for (key, val) in &rule_eval.env {
-        env.entry(key.clone()).or_insert_with(|| val.clone());
-    }
-
-    if let Some(rule_steam_id) = &rule_eval.steam_game_id {
-        let should_fill = match env.get("SteamGameId").map(|s| s.trim()) {
-            None | Some("") | Some("0") => true,
-            Some(_) => false,
-        };
-        if should_fill {
-            env.insert("SteamGameId".to_string(), rule_steam_id.clone());
         }
     }
 
@@ -385,9 +373,8 @@ vaapivp9dec:NONE,vaapiav1dec:NONE,vaapimpeg2dec:NONE";
             .or_insert_with(|| "1".to_string());
     }
 
-    let merged_overrides = merge_dll_overrides_with_extras(
+    let merged_overrides = merge_dll_overrides(
         env.get("WINEDLLOVERRIDES").map(String::as_str),
-        &rule_eval.dll_overrides,
         nvapi_enabled,
     );
     env.insert("WINEDLLOVERRIDES".to_string(), merged_overrides);
@@ -505,7 +492,6 @@ mod tests {
             &host_env,
             true,
             true,
-            &RuleEvaluation::default(),
         );
 
         assert_eq!(
@@ -547,7 +533,7 @@ mod tests {
         let mut host_env = BTreeMap::new();
         host_env.insert(
             "STEAM_COMPAT_SHADER_PATH".to_string(),
-            "/tmp/per-game/wuthering-waves".to_string(),
+            "/tmp/per-game/sample-game".to_string(),
         );
         host_env.insert(
             "DXVK_SHADER_CACHE_PATH".to_string(),
@@ -566,12 +552,11 @@ mod tests {
             &host_env,
             true,
             true,
-            &RuleEvaluation::default(),
         );
 
         assert_eq!(
             rt.env.get("STEAM_COMPAT_SHADER_PATH").map(String::as_str),
-            Some("/tmp/per-game/wuthering-waves")
+            Some("/tmp/per-game/sample-game")
         );
         assert_eq!(
             rt.env.get("DXVK_SHADER_CACHE_PATH").map(String::as_str),
@@ -579,17 +564,17 @@ mod tests {
         );
         assert_eq!(
             rt.env.get("DXVK_STATE_CACHE_PATH").map(String::as_str),
-            Some("/tmp/per-game/wuthering-waves/dxvk")
+            Some("/tmp/per-game/sample-game/dxvk")
         );
         assert_eq!(
             rt.env.get("VKD3D_SHADER_CACHE_PATH").map(String::as_str),
-            Some("/tmp/per-game/wuthering-waves/vkd3d")
+            Some("/tmp/per-game/sample-game/vkd3d")
         );
         assert_eq!(
             rt.env
                 .get("__GL_SHADER_DISK_CACHE_PATH")
                 .map(String::as_str),
-            Some("/tmp/per-game/wuthering-waves/nvidia")
+            Some("/tmp/per-game/sample-game/nvidia")
         );
         assert_eq!(
             rt.env
@@ -599,7 +584,7 @@ mod tests {
         );
         assert_eq!(
             rt.env.get("MESA_SHADER_CACHE_DIR").map(String::as_str),
-            Some("/tmp/per-game/wuthering-waves/mesa")
+            Some("/tmp/per-game/sample-game/mesa")
         );
         assert_eq!(
             rt.env.get("MESA_SHADER_CACHE_MAX_SIZE").map(String::as_str),
@@ -623,7 +608,6 @@ mod tests {
             true,
             true,
             true,
-            &RuleEvaluation::default(),
         );
         assert!(rt_nv.nvapi_enabled);
         assert_eq!(
@@ -639,7 +623,6 @@ mod tests {
             true,
             true,
             false,
-            &RuleEvaluation::default(),
         );
         assert!(!rt_non_nv.nvapi_enabled);
         assert_eq!(rt_non_nv.env.get("DXVK_ENABLE_NVAPI"), None);
@@ -654,7 +637,6 @@ mod tests {
             true,
             true,
             true,
-            &RuleEvaluation::default(),
         );
         assert!(!rt_opt_out.nvapi_enabled);
         assert_eq!(rt_opt_out.env.get("DXVK_ENABLE_NVAPI"), None);
@@ -669,7 +651,6 @@ mod tests {
             true,
             true,
             true,
-            &RuleEvaluation::default(),
         );
         assert!(rt_override.nvapi_enabled);
         assert_eq!(
@@ -692,7 +673,6 @@ mod tests {
             true,
             true,
             true,
-            &RuleEvaluation::default(),
         );
         let rank = rt_default
             .env
@@ -724,7 +704,6 @@ mod tests {
             true,
             true,
             false,
-            &RuleEvaluation::default(),
         );
         assert_eq!(
             rt_empty
@@ -747,8 +726,8 @@ mod tests {
             true,
             true,
             true,
-            &RuleEvaluation::default(),
         );
+
         assert_eq!(
             rt_override
                 .env
@@ -759,27 +738,11 @@ mod tests {
     }
 
     #[test]
-    fn unset_env_strips_host_vars_protects_runner_invariants_and_preserves_host_path_and_dll_overrides()
-     {
+    fn runtime_env_preserves_runner_invariants_and_host_path_and_dll_overrides() {
         let layout = test_layout(Some(PathBuf::from("/tmp/compat")));
         let mut host_env = BTreeMap::new();
-        host_env.insert("SteamOS".to_string(), "1".to_string());
-        host_env.insert("SteamDeck".to_string(), "1".to_string());
         host_env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
         host_env.insert("WINEDLLOVERRIDES".to_string(), "custom=n".to_string());
-
-        let rule_eval = RuleEvaluation {
-            unset_env: vec![
-                "SteamOS".to_string(),
-                "SteamDeck".to_string(),
-                "PATH".to_string(),
-                "WINEPREFIX".to_string(),
-                "WINEARCH".to_string(),
-                "WINEDLLPATH".to_string(),
-                "WINEDLLOVERRIDES".to_string(),
-            ],
-            ..RuleEvaluation::default()
-        };
 
         let rt = build_runtime_env_with_sync(
             Path::new("/tmp/runner"),
@@ -787,11 +750,7 @@ mod tests {
             &host_env,
             true,
             true,
-            &rule_eval,
         );
-
-        assert_eq!(rt.env.get("SteamOS"), None);
-        assert_eq!(rt.env.get("SteamDeck"), None);
 
         let path = rt.env.get("PATH").map(String::as_str).unwrap_or("");
         assert!(
@@ -825,34 +784,40 @@ mod tests {
     }
 
     #[test]
+    fn should_use_steam_shim_is_explicit_opt_in_only() {
+        let empty = BTreeMap::new();
+        assert!(!should_use_steam_shim(&empty, true));
+        assert!(!should_use_steam_shim(&empty, false));
+
+        let mut force = BTreeMap::new();
+        force.insert("DOLPHIN_PROTON_FORCE_STEAM_SHIM".to_string(), "1".to_string());
+        assert!(should_use_steam_shim(&force, true));
+        assert!(!should_use_steam_shim(&force, false));
+
+        force.insert("DOLPHIN_PROTON_NO_STEAM_SHIM".to_string(), "1".to_string());
+        assert!(!should_use_steam_shim(&force, true));
+    }
+
+    #[test]
     fn steam_app_id_syncs_from_effective_numeric_steam_game_id_without_split_brain() {
         let layout = test_layout(Some(PathBuf::from("/tmp/compat")));
-        let rule_with_id = RuleEvaluation {
-            steam_game_id: Some("3513350".to_string()),
-            ..RuleEvaluation::default()
-        };
 
-        // Kasus 1: host SteamAppId="0", rule steam_game_id="3513350"
+        // Kasus 1: host SteamGameId=" 3513350 " (spasi tepi), SteamAppId hilang -> SteamAppId="3513350"
         let mut host_case1 = BTreeMap::new();
-        host_case1.insert("SteamAppId".to_string(), "0".to_string());
+        host_case1.insert("SteamGameId".to_string(), " 3513350 ".to_string());
         let rt1 = build_runtime_env_with_sync(
             Path::new("/tmp/runner"),
             &layout,
             &host_case1,
             true,
             true,
-            &rule_with_id,
-        );
-        assert_eq!(
-            rt1.env.get("SteamGameId").map(String::as_str),
-            Some("3513350")
         );
         assert_eq!(
             rt1.env.get("SteamAppId").map(String::as_str),
             Some("3513350")
         );
 
-        // Kasus 2: host SteamGameId="999999", SteamAppId="", rule 3513350 -> keduanya "999999"
+        // Kasus 2: host SteamGameId="999999", SteamAppId="" -> SteamAppId="999999"
         let mut host_case2 = BTreeMap::new();
         host_case2.insert("SteamGameId".to_string(), "999999".to_string());
         host_case2.insert("SteamAppId".to_string(), "".to_string());
@@ -862,16 +827,12 @@ mod tests {
             &host_case2,
             true,
             true,
-            &rule_with_id,
-        );
-        assert_eq!(
-            rt2.env.get("SteamGameId").map(String::as_str),
-            Some("999999")
         );
         assert_eq!(rt2.env.get("SteamAppId").map(String::as_str), Some("999999"));
 
-        // Kasus 3: host SteamAppId="777777", rule 3513350 -> SteamAppId tetap "777777"
+        // Kasus 3: host SteamGameId="1245620", SteamAppId="777777" -> SteamAppId tetap "777777"
         let mut host_case3 = BTreeMap::new();
+        host_case3.insert("SteamGameId".to_string(), "1245620".to_string());
         host_case3.insert("SteamAppId".to_string(), "777777".to_string());
         let rt3 = build_runtime_env_with_sync(
             Path::new("/tmp/runner"),
@@ -879,59 +840,40 @@ mod tests {
             &host_case3,
             true,
             true,
-            &rule_with_id,
         );
         assert_eq!(rt3.env.get("SteamAppId").map(String::as_str), Some("777777"));
 
-        // Kasus 4: host SteamGameId=" 3513350 " (spasi tepi), SteamAppId hilang -> SteamAppId="3513350"
-        let mut host_case4 = BTreeMap::new();
-        host_case4.insert("SteamGameId".to_string(), " 3513350 ".to_string());
-        let rt4 = build_runtime_env_with_sync(
-            Path::new("/tmp/runner"),
-            &layout,
-            &host_case4,
-            true,
-            true,
-            &RuleEvaluation::default(),
-        );
-        assert_eq!(
-            rt4.env.get("SteamAppId").map(String::as_str),
-            Some("3513350")
-        );
-
-        // Kasus 5: host SteamGameId="umu-3513350" atau "0" -> SteamAppId tetap None
+        // Kasus 4: host SteamGameId="umu-3513350" atau "0" -> SteamAppId tetap None
         for non_numeric in ["umu-3513350", "0"] {
-            let mut host_case5 = BTreeMap::new();
-            host_case5.insert("SteamGameId".to_string(), non_numeric.to_string());
-            let rt5 = build_runtime_env_with_sync(
+            let mut host_case4 = BTreeMap::new();
+            host_case4.insert("SteamGameId".to_string(), non_numeric.to_string());
+            let rt4 = build_runtime_env_with_sync(
                 Path::new("/tmp/runner"),
                 &layout,
-                &host_case5,
+                &host_case4,
                 true,
                 true,
-                &RuleEvaluation::default(),
             );
             assert_eq!(
-                rt5.env.get("SteamAppId"),
+                rt4.env.get("SteamAppId"),
                 None,
                 "SteamAppId must remain None for SteamGameId={non_numeric:?}"
             );
         }
 
-        // Kasus 6: tanpa rule matched, host SteamGameId="1245620", SteamAppId="0" -> SteamAppId="1245620"
-        let mut host_case6 = BTreeMap::new();
-        host_case6.insert("SteamGameId".to_string(), "1245620".to_string());
-        host_case6.insert("SteamAppId".to_string(), "0".to_string());
-        let rt6 = build_runtime_env_with_sync(
+        // Kasus 5: host SteamGameId="1245620", SteamAppId="0" -> SteamAppId="1245620"
+        let mut host_case5 = BTreeMap::new();
+        host_case5.insert("SteamGameId".to_string(), "1245620".to_string());
+        host_case5.insert("SteamAppId".to_string(), "0".to_string());
+        let rt5 = build_runtime_env_with_sync(
             Path::new("/tmp/runner"),
             &layout,
-            &host_case6,
+            &host_case5,
             true,
             true,
-            &RuleEvaluation::default(),
         );
         assert_eq!(
-            rt6.env.get("SteamAppId").map(String::as_str),
+            rt5.env.get("SteamAppId").map(String::as_str),
             Some("1245620")
         );
     }

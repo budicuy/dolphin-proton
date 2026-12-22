@@ -20,12 +20,8 @@ fn normalize_dll_name(raw: &str) -> String {
 }
 
 /// Merges `WINEDLLOVERRIDES` non-destructively, layering `existing` (user/launcher)
-/// over `extra_overrides` (game rules), over `BASE_OVERRIDES`, and finally `nvapi64=n`.
-pub fn merge_dll_overrides_with_extras(
-    existing: Option<&str>,
-    extra_overrides: &[String],
-    enable_nvapi: bool,
-) -> String {
+/// over `BASE_OVERRIDES`, and finally `nvapi64=n` when `enable_nvapi` is true.
+pub fn merge_dll_overrides(existing: Option<&str>, enable_nvapi: bool) -> String {
     let mut entries: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
@@ -39,22 +35,6 @@ pub fn merge_dll_overrides_with_extras(
                 let key = normalize_dll_name(dll_part);
                 if !key.is_empty() {
                     seen.insert(key);
-                }
-            }
-            entries.push(trimmed.to_string());
-        }
-    }
-
-    for extra in extra_overrides {
-        for part in extra.split(';') {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some((dll_part, _mode)) = trimmed.split_once('=') {
-                let key = normalize_dll_name(dll_part);
-                if key.is_empty() || !seen.insert(key) {
-                    continue;
                 }
             }
             entries.push(trimmed.to_string());

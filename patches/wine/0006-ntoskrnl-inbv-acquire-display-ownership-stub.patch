@@ -1,0 +1,32 @@
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 0000000..1111111 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -3275,6 +3275,14 @@ PVOID WINAPI MmGetSystemRoutineAddress( PUNICODE_STRING name )
+ }
+ 
+ 
++/***********************************************************************
++ *           InbvAcquireDisplayOwnership   (NTOSKRNL.EXE.@)
++ */
++VOID WINAPI InbvAcquireDisplayOwnership(void)
++{
++    FIXME("stub\n");
++}
++
+ /***********************************************************************
+  *           MmLockPagableSectionByHandle  (NTOSKRNL.EXE.@)
+  */
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 0000000..1111111 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -314,7 +314,7 @@
+ @ stub HalDispatchTable
+ @ stub HalPrivateDispatchTable
+ @ stub HeadlessDispatch
+-@ stub InbvAcquireDisplayOwnership
++@ stdcall InbvAcquireDisplayOwnership()
+ @ stub InbvCheckDisplayOwnership
+ @ stub InbvDisplayString
+ @ stub InbvEnableBootDriver

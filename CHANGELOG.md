@@ -4,6 +4,12 @@ All notable changes to Dolphin Proton are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.4] - 2026-12-23
+
+### Fixed
+- **Wuthering Waves 4.0 startup crash (`kernel32.dll` Error 40):** Added Wine stubs for the Windows 7+ Thread Profiling APIs (`DisableThreadProfiling`, `EnableThreadProfiling`, `QueryThreadProfiling`, `ReadThreadProfilingData`) in `kernel32.dll`.
+- **Wuthering Waves anti-cheat driver abort (`ntoskrnl.exe`):** Added a stub for `InbvAcquireDisplayOwnership` in `ntoskrnl.exe` so `winedevice.exe` no longer aborts during startup with `ntsync` enabled.
+
 ## [0.2.3] - 2026-12-21
 
 ### Fixed

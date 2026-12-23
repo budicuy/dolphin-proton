@@ -42,10 +42,13 @@ class TestRulesBundle(unittest.TestCase):
         bad_cases = [
             {"game_id": "wrong_name"},
             {"game_id": "bad", "unset_env": ["WINEPREFIX"]},
+            {"game_id": "bad", "unset_env": [" WINEPREFIX "]},
             {"game_id": "bad", "ensure_files": [{"if_exists_rel": "../a", "create_rel": "b"}]},
             {"game_id": "bad", "ensure_files": [{"if_exists_rel": "a", "create_rel": "/etc/x"}]},
             {"game_id": "bad", "prefix_symlinks": [{"user_dir_rel": "AppData", "name_prefix": "X", "count": 257, "target_root": "dev_shm"}]},
             {"game_id": "bad", "prefix_symlinks": [{"user_dir_rel": "AppData", "name_prefix": "X", "target_root": "tmp"}]},
+            {"game_id": "bad", "prefix_symlinks": [{"user_dir_rel": "AppData", "name_prefix": "a b", "target_root": "dev_shm"}]},
+            {"game_id": "bad", "prefix_symlinks": [{"user_dir_rel": "AppData", "name_prefix": "a\nb", "target_root": "dev_shm"}]},
             {"game_id": "bad", "defaults": {"graphics_api": "vulkan"}},
             {"game_id": "bad", "launch_args": ["   "]},
             {"game_id": "bad", "unknown_field": 123},

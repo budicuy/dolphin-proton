@@ -12,6 +12,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: publish-rules-dist
+  cancel-in-progress: false
+
 jobs:
   publish:
     name: Build & Publish rules-dist/bundle.json

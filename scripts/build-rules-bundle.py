@@ -120,10 +120,10 @@ def _validate_rule_fields(obj: dict[str, Any], ctx: str) -> None:
         if not isinstance(unset, list):
             raise ValueError(f"{ctx}.unset_env must be an array")
         for i, key in enumerate(unset):
-            if not isinstance(key, str) or not key or "=" in key or "\x00" in key:
+            if not isinstance(key, str) or not key.strip() or "=" in key or "\x00" in key:
                 raise ValueError(f"{ctx}.unset_env[{i}] must be a valid env var name")
-            if key in PROTECTED_UNSET_ENV:
-                raise ValueError(f"{ctx}.unset_env[{i}] forbids protected env var {key!r}")
+            if key.strip() in PROTECTED_UNSET_ENV:
+                raise ValueError(f"{ctx}.unset_env[{i}] forbids protected env var {key.strip()!r}")
 
     if "dll_overrides" in obj:
         ov = obj["dll_overrides"]
@@ -166,6 +166,7 @@ def _validate_rule_fields(obj: dict[str, Any], ctx: str) -> None:
                 or ".." in name_prefix
                 or "\x00" in name_prefix
                 or name_prefix in (".", "..")
+                or not all(33 <= ord(c) <= 126 for c in name_prefix)
             ):
                 raise ValueError(f"{ectx}.name_prefix must be a safe single path segment")
             target_root = entry.get("target_root")

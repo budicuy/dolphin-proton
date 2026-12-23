@@ -1,0 +1,12 @@
+{
+  "game_id": "hsr",
+  "runner_overrides": {
+    "dolphin_proton": {
+      "env": {
+        "DOLPHIN_PROTON_FORCE_STEAM_SHIM": "1",
+        "BLOCK_FIRST_REQ": "1",
+        "STUB_WINTRUST": "1"
+      }
+    }
+  }
+}

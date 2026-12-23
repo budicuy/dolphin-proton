@@ -1,0 +1,32 @@
+{
+  "game_id": "wuwa",
+  "env": {
+    "SteamGameId": "3513350",
+    "SteamAppId": "3513350",
+    "STEAM_COMPAT_APP_ID": "3513350"
+  },
+  "unset_env": [
+    "SteamOS",
+    "SteamDeck"
+  ],
+  "dll_overrides": [
+    "KRSDKExternal.exe=d"
+  ],
+  "ensure_files": [
+    {
+      "if_exists_rel": "ThirdParty/KrPcSdk_Global/KRSDKRes/KRSDKWebViewOSR/KRWebClient.exe",
+      "create_rel": "ThirdParty/KrPcSdk_Global/KRSDKRes/KRSDKWebViewOSR/usebitmap.flag"
+    },
+    {
+      "if_exists_rel": "ThirdParty/KrPcSdk_CN/KRSDKRes/KRSDKWebViewOSR/KRWebClient.exe",
+      "create_rel": "ThirdParty/KrPcSdk_CN/KRSDKRes/KRSDKWebViewOSR/usebitmap.flag"
+    }
+  ],
+  "runner_overrides": {
+    "dolphin_proton": {
+      "env": {
+        "DOLPHIN_PROTON_NO_STEAM_SHIM": "1"
+      }
+    }
+  }
+}

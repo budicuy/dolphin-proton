@@ -1,0 +1,13 @@
+{
+  "game_id": "petit_planet",
+  "defaults": {
+    "wayland": true
+  },
+  "runner_overrides": {
+    "dolphin_proton": {
+      "env": {
+        "DOLPHIN_PROTON_FORCE_STEAM_SHIM": "1"
+      }
+    }
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "game_id": "endfield",
+  "prefix_symlinks": [
+    {
+      "user_dir_rel": "AppData/LocalLow",
+      "name_prefix": "HG_IL2CPP_MMAP",
+      "count": 64,
+      "target_root": "dev_shm"
+    }
+  ],
+  "runner_overrides": {
+    "dolphin_proton": {
+      "env": {
+        "DOLPHIN_PROTON_NO_STEAM_SHIM": "1"
+      }
+    }
+  }
+}

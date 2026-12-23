@@ -1,0 +1,10 @@
+{
+  "game_id": "hi3",
+  "runner_overrides": {
+    "dolphin_proton": {
+      "env": {
+        "DOLPHIN_PROTON_FORCE_STEAM_SHIM": "1"
+      }
+    }
+  }
+}

@@ -45,6 +45,11 @@ jobs:
             bash -n "$f"
           done
 
+      - name: Validate game rules bundle
+        run: |
+          python3 -m unittest tests/test_rules_bundle.py -v
+          python3 scripts/build-rules-bundle.py --rules-dir rules --out /tmp/rules-bundle.json
+
       - name: Run Rust unit and integration tests
         run: cargo test
 

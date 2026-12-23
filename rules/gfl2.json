@@ -1,0 +1,6 @@
+{
+  "game_id": "gfl2",
+  "defaults": {
+    "wayland": true
+  }
+}

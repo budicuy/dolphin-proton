@@ -1,0 +1,14 @@
+{
+  "game_id": "genshin",
+  "env": {
+    "WINE_DISABLE_VULKAN_OPWR": "1"
+  },
+  "runner_overrides": {
+    "dolphin_proton": {
+      "env": {
+        "WINE_ENABLE_TIMEOUT_FIX": "1",
+        "DOLPHIN_PROTON_FORCE_STEAM_SHIM": "1"
+      }
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "game_id": "nte",
+  "env": {
+    "LANG": "en_US.UTF-8",
+    "LC_ALL": "en_US.UTF-8",
+    "LANGUAGE": "en_US:en"
+  },
+  "unset_env": [
+    "SteamAppId",
+    "SteamGameId",
+    "STEAM_COMPAT_APP_ID"
+  ]
+}

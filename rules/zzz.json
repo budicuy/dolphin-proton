@@ -1,0 +1,13 @@
+{
+  "game_id": "zzz",
+  "env": {
+    "WINE_DISABLE_VULKAN_OPWR": "1"
+  },
+  "runner_overrides": {
+    "dolphin_proton": {
+      "env": {
+        "DOLPHIN_PROTON_FORCE_STEAM_SHIM": "1"
+      }
+    }
+  }
+}

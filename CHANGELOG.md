@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Remote game rules:** Added standalone per-game compatibility rules that automatically publish whenever updated, so game fixes can roll out without releasing a new Dolphin Proton build.
+
 ### Changed
 - **Clean, launcher-agnostic runner:** Removed built-in per-game rules so Dolphin Proton works purely as a general-purpose runner across isolated game prefixes and can be freely swapped with other Proton builds.
 

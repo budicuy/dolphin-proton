@@ -160,6 +160,16 @@ SHIM_SRC="$ARG_STAGE_DIR/shim/x86_64-windows/steam.exe"
 [[ -f "$SHIM_SRC" ]] || { echo "Missing staged steam.exe shim: $SHIM_SRC" >&2; exit 1; }
 cp -f "$SHIM_SRC" "$RUNNER_DIR/files/lib/wine/x86_64-windows/steam.exe"
 
+# Optional bundled minimal decode-only GStreamer fallback (with static libav)
+GST_STAGE_DIR="$ARG_STAGE_DIR/gstreamer"
+if [[ -d "$GST_STAGE_DIR/lib" ]]; then
+    mkdir -p "$RUNNER_DIR/files/lib/gstreamer"
+    cp -a "$GST_STAGE_DIR/lib" "$RUNNER_DIR/files/lib/gstreamer/"
+elif [[ "${DOLPHIN_PROTON_REQUIRE_GSTREAMER:-0}" == "1" ]]; then
+    echo "Missing staged minimal GStreamer fallback in $GST_STAGE_DIR/lib" >&2
+    exit 1
+fi
+
 # Drop developer-only static import archives (*.a) and 32-bit winedbg that are never used at runtime
 find "$RUNNER_DIR/files/lib/wine" -type f -name '*.a' -delete
 rm -f "$RUNNER_DIR/files/lib/wine/i386-windows/winedbg.exe"
@@ -177,6 +187,16 @@ if [[ "${DOLPHIN_PROTON_NO_STRIP:-0}" != "1" ]]; then
                     fi
                 done
             ' _
+        if [[ -d "$RUNNER_DIR/files/lib/gstreamer/lib" ]]; then
+            find "$RUNNER_DIR/files/lib/gstreamer/lib" -type f -name '*.so*' -print0 \
+                | xargs -0 -r -n 16 -P "$(nproc)" bash -c '
+                    for f in "$@"; do
+                        if [[ "$(od -An -tx1 -N4 "$f" 2>/dev/null | tr -d " \n")" == "7f454c46" ]]; then
+                            strip --strip-unneeded "$f" 2>/dev/null || true
+                        fi
+                    done
+                ' _
+        fi
     fi
 
     if command -v x86_64-w64-mingw32-strip >/dev/null 2>&1; then

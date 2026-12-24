@@ -12,7 +12,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h|--help)
-            echo "Usage: $0 [--component all|rust|wine|dxvk|vkd3d|nvapi|icu|shim]"
+            echo "Usage: $0 [--component all|rust|wine|dxvk|vkd3d|nvapi|icu|shim|gstreamer]"
             exit 0
             ;;
         *)
@@ -59,6 +59,9 @@ case "$COMPONENT" in
         bash "$SCRIPTS_DIR/build-nvapi.sh"
         bash "$SCRIPTS_DIR/build-icu.sh"
         bash "$SCRIPTS_DIR/build-shim.sh"
+        if [[ "${DOLPHIN_PROTON_BUNDLE_GSTREAMER:-1}" == "1" ]]; then
+            bash "$SCRIPTS_DIR/build-gstreamer.sh"
+        fi
         ;;
     rust)
         build_rust
@@ -91,6 +94,10 @@ case "$COMPONENT" in
         ensure_llvm_mingw
         check_tools x86_64-w64-mingw32-clang
         bash "$SCRIPTS_DIR/build-shim.sh"
+        ;;
+    gstreamer)
+        check_tools clang meson ninja pkg-config make
+        bash "$SCRIPTS_DIR/build-gstreamer.sh"
         ;;
     *)
         echo "Unknown component: $COMPONENT" >&2

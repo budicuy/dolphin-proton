@@ -8,7 +8,7 @@ Full verbatim license texts are included in the `licenses/` directory of both th
 
 | Component | Version / Ref | License | Upstream Repository | License File |
 | :--- | :--- | :--- | :--- | :--- |
-| Wine (`wine-cachyos`) | `2f5e30a7f25b` | LGPL-2.1-or-later | https://github.com/CachyOS/wine-cachyos | `licenses/LGPL-2.1.txt`, `licenses/WINE-LICENSE.txt` |
+| Wine (`wine-cachyos`) | `deb9b85fce70` | LGPL-2.1-or-later | https://github.com/CachyOS/wine-cachyos | `licenses/LGPL-2.1.txt`, `licenses/WINE-LICENSE.txt` |
 | Wine patches (`patches/wine/`) | Repository tree | LGPL-2.1-or-later | https://github.com/budicuy/dolphin-proton | `licenses/LGPL-2.1.txt` |
 | VKD3D-Proton | `v3.2` | LGPL-2.1-or-later | https://github.com/HansKristian-Work/vkd3d-proton | `licenses/LGPL-2.1.txt`, `licenses/VKD3D-PROTON-COPYING.txt` |
 | dxil-spirv (VKD3D-Proton subproject) | Bundled in `v3.2` | MIT | https://github.com/HansKristian-Work/dxil-spirv | `licenses/DXIL-SPIRV-MIT.txt` |
@@ -21,7 +21,9 @@ Full verbatim license texts are included in the `licenses/` directory of both th
 | Khronos Vulkan-Headers | Bundled in `v0.9.3` | Apache-2.0 OR MIT | https://github.com/KhronosGroup/Vulkan-Headers | `licenses/VULKAN-HEADERS-LICENSE.txt` |
 | vkroots | Bundled in `v0.9.3` | Apache-2.0 OR MIT | https://github.com/Joshua-Ashton/vkroots | `licenses/VKROOTS-LICENSE.txt` |
 | ICU (`icu4c` Win64 DLLs) | `release-68-2` | Unicode-DFS-2016 (ICU License) | https://github.com/unicode-org/icu | `licenses/ICU-68.2-LICENSE.txt` |
-| `llvm-mingw` / LLVM / mingw-w64 runtime | `20261202` | Apache-2.0 WITH LLVM-exception, ZPL-2.1 / MIT | https://github.com/mstorsjo/llvm-mingw | `licenses/LLVM-APACHE-2.0-EXCEPTION.txt` |
+| `llvm-mingw` / LLVM / mingw-w64 runtime | `20261215` | Apache-2.0 WITH LLVM-exception, ZPL-2.1 / MIT | https://github.com/mstorsjo/llvm-mingw | `licenses/LLVM-APACHE-2.0-EXCEPTION.txt` |
+| GStreamer (optional minimal decode-only fallback) | `1.28.10` | LGPL-2.1-or-later | https://gitlab.freedesktop.org/gstreamer/gstreamer | `licenses/LGPL-2.1.txt` |
+| FFmpeg (static minimal decode-only in `libgstlibav.so`, LGPL build) | `n8.1.4` | LGPL-2.1-or-later | https://github.com/FFmpeg/FFmpeg | `licenses/LGPL-2.1.txt` |
 
 ## Rust Runtime Dependencies (Compiled into `proton`)
 
@@ -30,7 +32,7 @@ The following crates from `Cargo.lock` are compiled into the `proton` executable
 | Crate | Version | License | Upstream Repository |
 | :--- | :--- | :--- | :--- |
 | `itoa` | `1.0.19` | MIT OR Apache-2.0 | https://github.com/dtolnay/itoa |
-| `libc` | `0.2.191` | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
+| `libc` | `0.2.192` | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
 | `memchr` | `2.8.4` | Unlicense OR MIT | https://github.com/BurntSushi/memchr |
 | `proc-macro2` | `1.0.107` | MIT OR Apache-2.0 | https://github.com/dtolnay/proc-macro2 |
 | `quote` | `1.0.47` | MIT OR Apache-2.0 | https://github.com/dtolnay/quote |
@@ -50,19 +52,21 @@ Dolphin Proton links dynamically at runtime against system libraries installed o
 
 ## LGPL-2.1 Source Code Availability
 
-Wine (`wine-cachyos`) and VKD3D-Proton are licensed under the GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later).
+Wine (`wine-cachyos`), VKD3D-Proton, and the optional bundled minimal GStreamer + FFmpeg fallback (`libgstlibav.so`, built without `--enable-gpl`) are licensed under the GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later).
 
 Complete corresponding source code for every release, including exact upstream commit pins (`versions.env`), Wine modification patches (`patches/wine/`), and build scripts (`scripts/`), is publicly available at:
 
 - Repository: https://github.com/budicuy/dolphin-proton
 - Wine upstream: https://github.com/CachyOS/wine-cachyos
 - VKD3D-Proton upstream: https://github.com/HansKristian-Work/vkd3d-proton
+- GStreamer upstream: https://gitlab.freedesktop.org/gstreamer/gstreamer
+- FFmpeg upstream: https://github.com/FFmpeg/FFmpeg
 
-Anyone who receives a binary distribution of Dolphin Proton may rebuild or replace the LGPL-2.1 Wine and VKD3D-Proton libraries from source using the build scripts included in the repository.
+Anyone who receives a binary distribution of Dolphin Proton may rebuild or replace the LGPL-2.1 Wine, VKD3D-Proton, GStreamer, and FFmpeg libraries from source using the build scripts included in the repository.
 
 ## Credits
 
-Dolphin Proton is made possible by the Wine Project, Valve Corporation (Proton and VKD3D-Proton), the CachyOS team (`wine-cachyos`), Philip Rebohle and the DXVK contributors, Jens Peters / Krzysztof Bogacki and the `dxvk-nvapi` contributors, the Unicode Consortium (ICU), Martin Storsjö (`llvm-mingw`), and the Rust ecosystem contributors.
+Dolphin Proton is made possible by the Wine Project, Valve Corporation (Proton and VKD3D-Proton), the CachyOS team (`wine-cachyos`), Philip Rebohle and the DXVK contributors, Jens Peters / Krzysztof Bogacki and the `dxvk-nvapi` contributors, the GStreamer Project, the FFmpeg Project, the Unicode Consortium (ICU), Martin Storsjö (`llvm-mingw`), and the Rust ecosystem contributors.
 
 ### Attribution and License Corrections
 

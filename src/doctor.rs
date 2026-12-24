@@ -346,5 +346,23 @@ pub fn run_doctor(runner_root: &Path) -> Vec<DoctorCheck> {
         }
     }
 
+    if crate::runtime::is_bundled_gstreamer_available(runner_root) {
+        checks.push(DoctorCheck {
+            name: "gst:bundled_fallback",
+            severity: CheckSeverity::Ok,
+            detail: format!(
+                "bundled minimal decode-only GStreamer fallback available at {}",
+                crate::runtime::bundled_gstreamer_dir(runner_root).display()
+            ),
+        });
+    } else {
+        checks.push(DoctorCheck {
+            name: "gst:bundled_fallback",
+            severity: CheckSeverity::Warn,
+            detail: "bundled minimal GStreamer fallback not present (host GStreamer required)"
+                .to_string(),
+        });
+    }
+
     checks
 }

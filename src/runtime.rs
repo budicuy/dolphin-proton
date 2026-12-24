@@ -470,6 +470,143 @@ vaapivp9dec:NONE,vaapiav1dec:NONE,vaapimpeg2dec:NONE";
     }
 }
 
+/// Returns the root path of the optional bundled minimal decode-only GStreamer fallback.
+pub fn bundled_gstreamer_dir(runner_root: &Path) -> PathBuf {
+    runner_root.join("files/lib/gstreamer")
+}
+
+/// Returns true when the runner bundle contains the minimal decode-only GStreamer fallback.
+pub fn is_bundled_gstreamer_available(runner_root: &Path) -> bool {
+    let gst_root = bundled_gstreamer_dir(runner_root);
+    gst_root.join("lib/libgstreamer-1.0.so.0").is_file()
+        && gst_root.join("lib/gstreamer-1.0").is_dir()
+}
+
+/// Fast-path directories scanned for host GStreamer 1.0 plugin `.so` files before
+/// falling back to spawning `gst-inspect-1.0`.
+const HOST_GST_PLUGIN_DIRS: &[&str] = &[
+    "/usr/lib/gstreamer-1.0",
+    "/usr/lib64/gstreamer-1.0",
+    "/usr/lib/x86_64-linux-gnu/gstreamer-1.0",
+];
+
+fn host_gst_plugins_exist_on_disk(plugin_files: &[&str]) -> bool {
+    HOST_GST_PLUGIN_DIRS.iter().any(|dir| {
+        let base = Path::new(dir);
+        base.is_dir() && plugin_files.iter().all(|file| base.join(file).is_file())
+    })
+}
+
+/// Returns true when the host provides `libgstreamer-1.0.so.0` and the core decode
+/// plugins (`uridecodebin`, `isomp4`, `libav`) required by `winegstreamer`.
+///
+/// Uses a zero-subprocess filesystem fast path across standard distro plugin directories
+/// and only falls back to `gst-inspect-1.0` when plugins live in a non-standard path.
+pub fn host_gstreamer_decode_ready() -> bool {
+    if crate::doctor::find_host_lib("libgstreamer-1.0.so.0").is_none() {
+        return false;
+    }
+    if host_gst_plugins_exist_on_disk(&[
+        "libgstplayback.so",
+        "libgstisomp4.so",
+        "libgstlibav.so",
+    ]) {
+        return true;
+    }
+    ["uridecodebin", "isomp4", "libav"].iter().all(|plugin| {
+        std::process::Command::new("gst-inspect-1.0")
+            .arg(plugin)
+            .output()
+            .is_ok_and(|out| out.status.success())
+    })
+}
+
+/// Decides whether to activate the bundled minimal GStreamer fallback.
+///
+/// Priority:
+/// 1. No bundled GStreamer directory present -> `false`
+/// 2. Explicit opt-out (`DOLPHIN_PROTON_NO_BUNDLED_GSTREAMER=1`) -> `false`
+/// 3. Explicit opt-in (`DOLPHIN_PROTON_FORCE_BUNDLED_GSTREAMER=1`) -> `true`
+/// 4. Auto fallback: activate only when host GStreamer/decode plugins are missing.
+pub fn should_use_bundled_gstreamer(
+    host_env: &BTreeMap<String, String>,
+    host_gst_ready: bool,
+    bundled_gst_available: bool,
+) -> bool {
+    if !bundled_gst_available {
+        return false;
+    }
+    if is_env_enabled(host_env, "DOLPHIN_PROTON_NO_BUNDLED_GSTREAMER") {
+        return false;
+    }
+    if is_env_enabled(host_env, "DOLPHIN_PROTON_FORCE_BUNDLED_GSTREAMER") {
+        return true;
+    }
+    !host_gst_ready
+}
+
+/// Configures environment variables to use the bundled minimal decode-only GStreamer
+/// when host GStreamer (or required decode plugins) is unavailable. Returns `true` if
+/// the fallback was activated.
+pub fn apply_gstreamer_fallback_env(
+    env: &mut BTreeMap<String, String>,
+    runner_root: &Path,
+    layout: &PrefixLayout,
+    host_gst_ready: bool,
+) -> bool {
+    let bundled_available = is_bundled_gstreamer_available(runner_root);
+    if !should_use_bundled_gstreamer(env, host_gst_ready, bundled_available) {
+        return false;
+    }
+
+    let gst_lib_dir = bundled_gstreamer_dir(runner_root).join("lib");
+    let gst_plugin_dir = gst_lib_dir.join("gstreamer-1.0");
+
+    // Only prepend bundled libgstreamer shared libs when the host lacks libgstreamer-1.0.so.0;
+    // when the host already has GStreamer core (possibly newer, e.g. 1.28 vs 1.24), loading
+    // the bundled plugins against the host core avoids symbol mismatches (e.g. gst_id_str_as_str).
+    if crate::doctor::find_host_lib("libgstreamer-1.0.so.0").is_none() {
+        let new_ld = match env.get("LD_LIBRARY_PATH") {
+            Some(existing) if !existing.is_empty() => {
+                format!("{}:{existing}", gst_lib_dir.display())
+            }
+            _ => gst_lib_dir.display().to_string(),
+        };
+        env.insert("LD_LIBRARY_PATH".to_string(), new_ld);
+    }
+    env.insert(
+        "GST_PLUGIN_SYSTEM_PATH_1_0".to_string(),
+        gst_plugin_dir.display().to_string(),
+    );
+    env.insert(
+        "GST_PLUGIN_PATH_1_0".to_string(),
+        gst_plugin_dir.display().to_string(),
+    );
+    env.entry("GST_REGISTRY_FORK".to_string())
+        .or_insert_with(|| "no".to_string());
+
+    if !env.contains_key("GST_REGISTRY_1_0") {
+        let registry_path = layout
+            .compat_data_dir
+            .as_ref()
+            .map(|dir| dir.join("gstreamer-registry.bin"))
+            .or_else(|| {
+                env.get("HOME")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|home| {
+                        PathBuf::from(home)
+                            .join(".cache/dolphin-proton/gstreamer-registry.bin")
+                    })
+            });
+        if let Some(path) = registry_path {
+            env.insert("GST_REGISTRY_1_0".to_string(), path.display().to_string());
+        }
+    }
+
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -875,6 +1012,87 @@ mod tests {
         assert_eq!(
             rt5.env.get("SteamAppId").map(String::as_str),
             Some("1245620")
+        );
+    }
+
+    #[test]
+    fn gstreamer_fallback_decision_matrix() {
+        let empty = BTreeMap::new();
+        assert!(!should_use_bundled_gstreamer(&empty, true, true));
+        assert!(should_use_bundled_gstreamer(&empty, false, true));
+        assert!(!should_use_bundled_gstreamer(&empty, false, false));
+
+        let mut force = BTreeMap::new();
+        force.insert(
+            "DOLPHIN_PROTON_FORCE_BUNDLED_GSTREAMER".to_string(),
+            "1".to_string(),
+        );
+        assert!(should_use_bundled_gstreamer(&force, true, true));
+        assert!(!should_use_bundled_gstreamer(&force, true, false));
+
+        let mut opt_out = BTreeMap::new();
+        opt_out.insert(
+            "DOLPHIN_PROTON_NO_BUNDLED_GSTREAMER".to_string(),
+            "1".to_string(),
+        );
+        assert!(!should_use_bundled_gstreamer(&opt_out, false, true));
+    }
+
+    #[test]
+    fn apply_gstreamer_fallback_sets_paths_only_when_needed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let runner_root = tmp.path();
+        let gst_lib = runner_root.join("files/lib/gstreamer/lib");
+        let gst_plugins = gst_lib.join("gstreamer-1.0");
+        std::fs::create_dir_all(&gst_plugins).expect("create gst plugins dir");
+        std::fs::write(gst_lib.join("libgstreamer-1.0.so.0"), b"stub").expect("write stub so");
+
+        let layout = test_layout(Some(PathBuf::from("/tmp/compat")));
+
+        let mut host_ok_env = BTreeMap::new();
+        assert!(!apply_gstreamer_fallback_env(
+            &mut host_ok_env,
+            runner_root,
+            &layout,
+            true
+        ));
+        assert_eq!(host_ok_env.get("GST_PLUGIN_SYSTEM_PATH_1_0"), None);
+        assert_eq!(host_ok_env.get("LD_LIBRARY_PATH"), None);
+
+        let mut fallback_env = BTreeMap::new();
+        fallback_env.insert("LD_LIBRARY_PATH".to_string(), "/usr/local/lib".to_string());
+        assert!(apply_gstreamer_fallback_env(
+            &mut fallback_env,
+            runner_root,
+            &layout,
+            false
+        ));
+        let expected_ld = if crate::doctor::find_host_lib("libgstreamer-1.0.so.0").is_some() {
+            "/usr/local/lib".to_string()
+        } else {
+            format!("{}:/usr/local/lib", gst_lib.display())
+        };
+        assert_eq!(
+            fallback_env.get("LD_LIBRARY_PATH").map(String::as_str),
+            Some(expected_ld.as_str())
+        );
+        assert_eq!(
+            fallback_env
+                .get("GST_PLUGIN_SYSTEM_PATH_1_0")
+                .map(String::as_str),
+            Some(gst_plugins.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            fallback_env.get("GST_PLUGIN_PATH_1_0").map(String::as_str),
+            Some(gst_plugins.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            fallback_env.get("GST_REGISTRY_FORK").map(String::as_str),
+            Some("no")
+        );
+        assert_eq!(
+            fallback_env.get("GST_REGISTRY_1_0").map(String::as_str),
+            Some("/tmp/compat/gstreamer-registry.bin")
         );
     }
 }

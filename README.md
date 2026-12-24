@@ -8,9 +8,10 @@ Pure native `x86-64-v3` Proton runner built in Rust for Linux (`glibc >= 2.35`),
 - **DirectX 12 & Graphics:** `d3d12.dll` / `d3d12core.dll` via VKD3D-Proton `v3.2`, DX11/DXGI via DXVK `v3.2.1`, and `dxvk-nvapi` `v0.9.3` **auto-enabled on NVIDIA GPUs** (disabled by default on AMD/Intel; override with `PROTON_DISABLE_NVAPI=1` or `PROTON_ENABLE_NVAPI=1`).
 - **3-Tier Kernel Sync:** Automatic runtime detection in priority order: `ntsync` (`/dev/ntsync`) → `fsync` (`futex_waitv`) → `esync` (`WINEESYNC=1`), with plain `wineserver` sync as final fallback.
 - **Game-Agnostic Runtime:** No launcher-specific game rules live inside `dolphin-proton`; launchers control per-game environment variables, DLL overrides, and opt-in `steam.exe` shim (`DOLPHIN_PROTON_FORCE_STEAM_SHIM=1`).
+- **Automatic GStreamer Fallback (Minimal Decode-Only):** Prefers host GStreamer when `libgstreamer-1.0.so.0` and core decode plugins (`uridecodebin`, `isomp4`, `libav`) are installed. When any of those are missing on the host, automatically falls back to a bundled minimal decode-only GStreamer (`1.28.10`) linked against static minimal LGPL FFmpeg (`n8.1.4`) with zero `DT_NEEDED` dependency on host `libav*`.
 - **Diagnostics, HDR & Graceful Shutdown:** Supports `PROTON_LOG=1` (+ `PROTON_LOG_DIR`), `PROTON_ENABLE_HDR=1` (`DXVK_HDR=1` + `ENABLE_HDR_WSI=1`), `WINE_LARGE_ADDRESS_AWARE=1` by default, atomic prefix version stamps, and `SIGINT`/`SIGTERM` forwarding with `wineserver -k` cleanup so stopped games never leave zombie processes behind.
 - **Steam Scout & Prefix Compatibility:** Automatically sanitizes injected `steam-runtime` / `ubuntu12_*` `LD_LIBRARY_PATH` entries (preserving `LD_PRELOAD` for overlays/MangoHud), supports `proton runinprefix` for redistributables and prefix helpers (`protontricks`, Winecfg/Winetricks), and guards prefix DLL sync with `flock` (using Btrfs `FICLONE` reflink when available).
-- **Upstream Pins:** Single source of truth in [`versions.env`](versions.env) (`v0.1.0`, `Dolphin-Proton-x86_64_v3-v0.1.0-20261130.tar.zst`). See [`CHANGELOG.md`](CHANGELOG.md) for release history.
+- **Upstream Pins:** Single source of truth in [`versions.env`](versions.env) (`v0.2.4`, `Dolphin-Proton-x86_64_v3-v0.2.4-20261223.tar.zst`). See [`CHANGELOG.md`](CHANGELOG.md) for release history.
 
 ## System Requirements
 
@@ -80,7 +81,7 @@ After building and packaging (`./scripts/build.sh && ./scripts/package-runner.sh
   ```
 
 - **Lutris:**
-  Extract the packaged runner directory (`dist/dolphin-proton-0.1.0`) into `~/.local/share/lutris/runners/wine/`.
+  Extract the packaged runner directory (`dist/dolphin-proton-0.2.4`) into `~/.local/share/lutris/runners/wine/`.
 
 ## Environment Variables
 
@@ -101,6 +102,8 @@ After building and packaging (`./scripts/build.sh && ./scripts/package-runner.sh
 | `WINE_DISABLE_VULKAN_OPWR=1` | Opt in to disabling Vulkan OPWR if a game hits login/WebView input stalls (unset by default in the runner) |
 | `DOLPHIN_PROTON_FORCE_STEAM_SHIM=1` | Opt in to launching through the bundled `steam.exe` shim (disabled by default) |
 | `DOLPHIN_PROTON_NO_STEAM_SHIM=1` | Explicitly disable the `steam.exe` shim even if `DOLPHIN_PROTON_FORCE_STEAM_SHIM=1` is set |
+| `DOLPHIN_PROTON_FORCE_BUNDLED_GSTREAMER=1` | Force use of the bundled minimal decode-only GStreamer fallback even when host GStreamer is complete |
+| `DOLPHIN_PROTON_NO_BUNDLED_GSTREAMER=1` | Disable automatic fallback to bundled minimal GStreamer |
 | `DOLPHIN_PROTON_KEEP_STEAM_RUNTIME_LD=1` | Opt out of `steam-runtime` `LD_LIBRARY_PATH` sanitization |
 
 ## Build & Diagnostics
@@ -122,8 +125,12 @@ cargo test
 ~/.local/share/dolphin-launcher/runners/Dolphin-Proton/current/proton doctor
 ```
 
+## Disclaimer
+
+Dolphin Proton is an unofficial community project and is not affiliated with Valve Corporation, the Wine Project, CachyOS, or any game publisher. Running games through custom compatibility layers is at your own risk — please review each game's Terms of Service regarding anti-cheat and third-party tools.
+
 ## License & Credits
 
 Original Dolphin Proton source code (Rust wrapper, build scripts, and `helpers/steam_shim.c`) is licensed under the **MIT License** ([`LICENSE`](LICENSE)). Patch files under `patches/wine/` are licensed under **LGPL-2.1-or-later** to match Wine.
 
-Bundled upstream components (Wine / `wine-cachyos`, VKD3D-Proton, DXVK, DXVK-NVAPI, ICU 68.2, `llvm-mingw` runtime, and Rust dependencies) remain under their respective open-source licenses. Full credits, verbatim license texts (`licenses/`), and LGPL-2.1 source code availability notices are documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and included in every release tarball. If you notice any missing attribution or license inaccuracy, please open an issue at https://github.com/budicuy/dolphin-proton/issues so it can be corrected promptly.
+Bundled upstream components (Wine / `wine-cachyos`, VKD3D-Proton, DXVK, DXVK-NVAPI, GStreamer, static LGPL FFmpeg, ICU 68.2, `llvm-mingw` runtime, and Rust dependencies) remain under their respective open-source licenses. Full credits, verbatim license texts (`licenses/`), and LGPL-2.1 source code availability notices are documented in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and included in every release tarball. If you notice any missing attribution or license inaccuracy, please open an issue at https://github.com/budicuy/dolphin-proton/issues so it can be corrected promptly.

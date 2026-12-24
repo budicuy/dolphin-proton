@@ -5,3 +5,5 @@
 *.pkg.tar.zst
 *.tar.zst
 Cargo.lock
+__pycache__/
+*.pyc

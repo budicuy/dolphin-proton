@@ -5,8 +5,9 @@ use dolphin_proton::prefix::{
     prune_foreign_runner_symlinks, sync_prefix_dlls, sync_prefix_fonts,
 };
 use dolphin_proton::runtime::{
-    RuntimeEnv, build_runtime_env_with_caps, is_fsync_available, is_ntsync_available,
-    is_nvidia_gpu_present, resolve_proton_log_path, should_use_steam_shim,
+    RuntimeEnv, apply_gstreamer_fallback_env, build_runtime_env_with_caps,
+    host_gstreamer_decode_ready, is_fsync_available, is_ntsync_available, is_nvidia_gpu_present,
+    resolve_proton_log_path, should_use_steam_shim,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -243,13 +244,19 @@ fn run_in_prefix(runner_root: &Path, args: &[String]) -> Result<i32, String> {
     let layout = resolve_prefix_layout(compat_env.as_deref(), prefix_env.as_deref())?;
 
     let host_env: BTreeMap<String, String> = env::vars().collect();
-    let rt = build_runtime_env_with_caps(
+    let mut rt = build_runtime_env_with_caps(
         runner_root,
         &layout,
         &host_env,
         is_ntsync_available(),
         is_fsync_available(),
         has_bundled_nvidia_nvapi(runner_root),
+    );
+    apply_gstreamer_fallback_env(
+        &mut rt.env,
+        runner_root,
+        &layout,
+        host_gstreamer_decode_ready(),
     );
 
     let _ = raise_nofile_limit(TARGET_NOFILE_SOFT);
@@ -316,13 +323,19 @@ fn run_launch(runner_root: &Path, wait_for_exit: bool, args: &[String]) -> Resul
     let layout = resolve_prefix_layout(compat_env.as_deref(), prefix_env.as_deref())?;
 
     let host_env: BTreeMap<String, String> = env::vars().collect();
-    let rt = build_runtime_env_with_caps(
+    let mut rt = build_runtime_env_with_caps(
         runner_root,
         &layout,
         &host_env,
         is_ntsync_available(),
         is_fsync_available(),
         has_bundled_nvidia_nvapi(runner_root),
+    );
+    apply_gstreamer_fallback_env(
+        &mut rt.env,
+        runner_root,
+        &layout,
+        host_gstreamer_decode_ready(),
     );
 
     let _ = raise_nofile_limit(TARGET_NOFILE_SOFT);

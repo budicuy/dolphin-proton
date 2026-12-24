@@ -2,7 +2,7 @@ diff --git a/dlls/ws2_32/socket.c b/dlls/ws2_32/socket.c
 index ef4c514..cfaed40 100644
 --- a/dlls/ws2_32/socket.c
 +++ b/dlls/ws2_32/socket.c
-@@ -1331,6 +1331,110 @@ int WINAPI closesocket( SOCKET s )
+@@ -1331,6 +1331,106 @@ int WINAPI closesocket( SOCKET s )
  }
  
  
@@ -64,10 +64,6 @@ index ef4c514..cfaed40 100644
 +                    }
 +                }
 +            }
-+        }
-+        else if (base && block_first_req_name_equals( base, base_len, L"StarRail.exe" ))
-+        {
-+            next = 1;
 +        }
 +
 +        InterlockedCompareExchange( &block_first_req_state, next, 0 );

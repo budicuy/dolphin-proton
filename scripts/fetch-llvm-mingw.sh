@@ -3,7 +3,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TOOLCHAIN_ROOT="${LLVM_MINGW_DIR:-$REPO_ROOT/build/toolchains/llvm-mingw}"
-LLVM_MINGW_TAG="${LLVM_MINGW_TAG:-20261202}"
+LLVM_MINGW_TAG="${LLVM_MINGW_TAG:-20261215}"
 LLVM_MINGW_FLAVOR="${LLVM_MINGW_FLAVOR:-ucrt-ubuntu-22.04-x86_64}"
 LLVM_MINGW_URL="https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_TAG}/llvm-mingw-${LLVM_MINGW_TAG}-${LLVM_MINGW_FLAVOR}.tar.xz"
 

@@ -31,6 +31,7 @@ jobs:
       wine_ref: ${{ steps.resolve.outputs.wine_ref }}
       wine_stage_asset: ${{ steps.resolve.outputs.wine_stage_asset }}
       win_dlls_stage_asset: ${{ steps.resolve.outputs.win_dlls_stage_asset }}
+      gstreamer_stage_asset: ${{ steps.resolve.outputs.gstreamer_stage_asset }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -84,6 +85,15 @@ jobs:
           )"
           WIN_DLLS_STAGE_ASSET="win-dlls-stage-clang-${WIN_DLLS_INPUT_HASH}.tar.zst"
 
+          GSTREAMER_INPUT_HASH="$(
+            {
+              printf 'GSTREAMER_REPO=%s\nGSTREAMER_REF=%s\nFFMPEG_REPO=%s\nFFMPEG_REF=%s\n' \
+                "$GSTREAMER_REPO" "$GSTREAMER_REF" "$FFMPEG_REPO" "$FFMPEG_REF"
+              sha256sum scripts/build-gstreamer.sh scripts/common.sh
+            } | sha256sum | cut -c1-12
+          )"
+          GSTREAMER_STAGE_ASSET="gstreamer-stage-minimal-u2204-${GSTREAMER_INPUT_HASH}.tar.zst"
+
           {
             echo "release_tag=$RELEASE_TAG"
             echo "proton_version=$DOLPHIN_PROTON_VERSION"
@@ -91,6 +101,7 @@ jobs:
             echo "wine_ref=$WINE_REF"
             echo "wine_stage_asset=$WINE_STAGE_ASSET"
             echo "win_dlls_stage_asset=$WIN_DLLS_STAGE_ASSET"
+            echo "gstreamer_stage_asset=$GSTREAMER_STAGE_ASSET"
           } >> "$GITHUB_OUTPUT"
 
   build-wine:
@@ -399,9 +410,116 @@ jobs:
           path: target/release/dolphin-proton
           retention-days: 1
 
+  build-gstreamer:
+    name: Build Minimal Decode-Only GStreamer + Static FFmpeg (Ubuntu 22.04 / glibc 2.35)
+    needs: meta
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore prebuilt GStreamer stage from build-cache release
+        id: gstreamer-stage-cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_NAME: ${{ needs.meta.outputs.gstreamer_stage_asset }}
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          if gh release download build-cache \
+            -R "${GITHUB_REPOSITORY}" \
+            -p "${ASSET_NAME}" \
+            -D build \
+            --clobber 2>/dev/null && [[ -s "build/${ASSET_NAME}" ]]; then
+            mv -f "build/${ASSET_NAME}" build/stage-gstreamer.tar.zst
+            echo "Restored prebuilt GStreamer stage from build-cache: ${ASSET_NAME}"
+            echo "cache-hit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No prebuilt GStreamer stage found in build-cache for ${ASSET_NAME}; building from source."
+            echo "cache-hit=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Ubuntu 22.04 GStreamer + FFmpeg build dependencies
+        if: steps.gstreamer-stage-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            gnupg \
+            ccache \
+            clang \
+            lld \
+            make \
+            meson \
+            ninja-build \
+            nasm \
+            pkg-config \
+            flex \
+            bison \
+            python3 \
+            zlib1g-dev \
+            libglib2.0-dev \
+            liborc-0.4-dev \
+            libogg-dev \
+            libvorbis-dev \
+            zstd
+
+      - name: Build minimal decode-only GStreamer
+        if: steps.gstreamer-stage-cache.outputs.cache-hit != 'true'
+        run: ./scripts/build.sh --component gstreamer
+
+      - name: Verify bundled minimal GStreamer ELF deps & decoders
+        if: steps.gstreamer-stage-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          GST_LIB="$PWD/build/stage/gstreamer/lib"
+          GST_PLUGINS="$GST_LIB/gstreamer-1.0"
+          if find "$GST_LIB" -type f -name '*.so*' -exec readelf -d {} + | grep -E '\(NEEDED\).*(libav|libunwind)'; then
+            echo "ERROR: forbidden libav*/libunwind* DT_NEEDED in bundled GStreamer" >&2
+            exit 1
+          fi
+          TMPREG="$(mktemp)"
+          trap 'rm -f "$TMPREG"' EXIT
+          sudo apt-get install -y --no-install-recommends gstreamer1.0-tools
+          env LD_LIBRARY_PATH="$GST_LIB" \
+            GST_PLUGIN_SYSTEM_PATH_1_0="$GST_PLUGINS" \
+            GST_PLUGIN_PATH_1_0="$GST_PLUGINS" \
+            GST_REGISTRY_FORK=no \
+            GST_REGISTRY_1_0="$TMPREG" \
+            bash -c '
+              set -euo pipefail
+              for p in uridecodebin decodebin qtdemux matroskademux avidemux wavparse avdec_h264 avdec_h265 avdec_aac avdec_vp8 avdec_vp9 avdec_mp3; do
+                gst-inspect-1.0 "$p" >/dev/null
+                echo "[OK] $p"
+              done
+            '
+
+      - name: Archive GStreamer stage
+        if: steps.gstreamer-stage-cache.outputs.cache-hit != 'true'
+        run: tar --zstd -cf build/stage-gstreamer.tar.zst -C build/stage gstreamer
+
+      - name: Save GStreamer stage to build-cache release
+        if: steps.gstreamer-stage-cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_NAME: ${{ needs.meta.outputs.gstreamer_stage_asset }}
+        run: |
+          set -euo pipefail
+          cp -f build/stage-gstreamer.tar.zst "build/${ASSET_NAME}"
+          gh release upload build-cache "build/${ASSET_NAME}" -R "${GITHUB_REPOSITORY}" --clobber || true
+
+      - name: Upload GStreamer stage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage-gstreamer
+          path: build/stage-gstreamer.tar.zst
+          retention-days: 1
+
   package-and-release:
     name: Package, Audit glibc & Publish Release
-    needs: [meta, build-wine, build-windows-dlls, build-rust]
+    needs: [meta, build-wine, build-windows-dlls, build-rust, build-gstreamer]
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
@@ -424,9 +542,12 @@ jobs:
           chmod +x target/release/dolphin-proton
           tar --zstd -xf build/stage/stage-wine/stage-wine.tar.zst -C build/stage
           tar --zstd -xf build/stage/stage-windows-dlls/stage-windows-dlls.tar.zst -C build/stage
-          rm -rf build/stage/rust-bin build/stage/stage-wine build/stage/stage-windows-dlls
+          tar --zstd -xf build/stage/stage-gstreamer/stage-gstreamer.tar.zst -C build/stage
+          rm -rf build/stage/rust-bin build/stage/stage-wine build/stage/stage-windows-dlls build/stage/stage-gstreamer
 
       - name: Package runner
+        env:
+          DOLPHIN_PROTON_REQUIRE_GSTREAMER: '1'
         run: ./scripts/package-runner.sh
 
       - name: Run packaging smoke tests
@@ -449,7 +570,7 @@ jobs:
                 exit 1
               fi
             fi
-          done < <(find "$RUNNER_DIR/proton" "$RUNNER_DIR/files/bin" "$RUNNER_DIR/files/lib/wine/x86_64-unix" -type f -print0)
+          done < <(find "$RUNNER_DIR/proton" "$RUNNER_DIR/files/bin" "$RUNNER_DIR/files/lib/wine/x86_64-unix" "$RUNNER_DIR/files/lib/gstreamer/lib" -type f -print0)
           echo "ELF audit passed: zero libav*/libunwind* DT_NEEDED and all symbols <= GLIBC_2.35."
 
       - name: Generate release manifest and checksum

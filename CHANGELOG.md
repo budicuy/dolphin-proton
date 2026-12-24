@@ -8,9 +8,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 - **Remote game rules:** Added standalone per-game compatibility rules that automatically publish whenever updated, so game fixes can roll out without releasing a new Dolphin Proton build.
+- **Built-in video playback fallback:** Bundled a lightweight, decode-only media fallback so in-game cutscenes keep playing smoothly even on systems without system GStreamer codecs installed. System codecs are still preferred whenever available, and the fallback activates automatically only when needed.
 
 ### Changed
 - **Clean, launcher-agnostic runner:** Removed built-in per-game rules so Dolphin Proton works purely as a general-purpose runner across isolated game prefixes and can be freely swapped with other Proton builds.
+- **Updated core components:** Updated Wine and bundled media playback libraries to newer stable releases, and refreshed third-party license notices.
+- **Opt-in compatibility workarounds:** Compatibility workarounds for *Honkai: Star Rail* are now controlled strictly via game rules rather than tied to a hardcoded game executable name.
 
 ## [0.2.4] - 2026-12-23
 

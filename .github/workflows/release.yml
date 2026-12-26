@@ -77,7 +77,7 @@ jobs:
                 "$DXVK_REPO" "$DXVK_REF" "$VKD3D_PROTON_REPO" "$VKD3D_PROTON_REF" \
                 "$DXVK_NVAPI_REPO" "$DXVK_NVAPI_REF" "$ICU_RELEASE" "$ICU_WIN64_URL" "$ICU_WIN64_SHA256"
               sha256sum scripts/build-dxvk.sh scripts/build-vkd3d.sh scripts/build-nvapi.sh \
-                scripts/build-icu.sh scripts/build-shim.sh scripts/common.sh scripts/fetch-llvm-mingw.sh
+                scripts/build-icu.sh scripts/trim-icudt.py scripts/build-shim.sh scripts/common.sh scripts/fetch-llvm-mingw.sh
               if [[ -d helpers ]]; then
                 find helpers -type f | LC_ALL=C sort | xargs -r sha256sum
               fi
@@ -315,6 +315,7 @@ jobs:
             glslang-tools \
             ccache \
             curl \
+            python3 \
             unzip \
             xz-utils \
             zstd
@@ -531,7 +532,7 @@ jobs:
       - name: Install packaging dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends zstd binutils python3
+          sudo apt-get install -y --no-install-recommends zstd binutils binutils-mingw-w64-x86-64 python3
 
       - name: Download staged build artifacts
         uses: actions/download-artifact@v4
@@ -551,6 +552,7 @@ jobs:
       - name: Package runner
         env:
           DOLPHIN_PROTON_REQUIRE_GSTREAMER: '1'
+          DOLPHIN_PROTON_REQUIRE_STRIP: '1'
         run: ./scripts/package-runner.sh
 
       - name: Run packaging smoke tests

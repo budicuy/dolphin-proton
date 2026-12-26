@@ -170,9 +170,9 @@ elif [[ "${DOLPHIN_PROTON_REQUIRE_GSTREAMER:-0}" == "1" ]]; then
     exit 1
 fi
 
-# Drop developer-only static import archives (*.a) and 32-bit winedbg that are never used at runtime
+# Drop developer-only static import archives (*.a) and winedbg executables never used at runtime
 find "$RUNNER_DIR/files/lib/wine" -type f -name '*.a' -delete
-rm -f "$RUNNER_DIR/files/lib/wine/i386-windows/winedbg.exe"
+rm -f "$RUNNER_DIR/files/lib/wine/i386-windows/winedbg.exe" "$RUNNER_DIR/files/lib/wine/x86_64-windows/winedbg.exe"
 
 # Strip DWARF debug sections from real ELF and PE binaries (opt-out: DOLPHIN_PROTON_NO_STRIP=1)
 if [[ "${DOLPHIN_PROTON_NO_STRIP:-0}" != "1" ]]; then
@@ -199,7 +199,14 @@ if [[ "${DOLPHIN_PROTON_NO_STRIP:-0}" != "1" ]]; then
         fi
     fi
 
+    PE_STRIP=""
     if command -v x86_64-w64-mingw32-strip >/dev/null 2>&1; then
+        PE_STRIP="x86_64-w64-mingw32-strip"
+    elif command -v llvm-strip >/dev/null 2>&1; then
+        PE_STRIP="llvm-strip"
+    fi
+
+    if [[ -n "$PE_STRIP" ]]; then
         find \
             "$RUNNER_DIR/files/lib/wine/x86_64-windows" \
             "$RUNNER_DIR/files/lib/wine/i386-windows" \
@@ -208,12 +215,19 @@ if [[ "${DOLPHIN_PROTON_NO_STRIP:-0}" != "1" ]]; then
             "$RUNNER_DIR/files/lib/nvapi" \
             -type f -print0 \
             | xargs -0 -r -n 32 -P "$(nproc)" bash -c '
+                strip_bin="$1"
+                shift
                 for f in "$@"; do
                     if [[ "$(od -An -tx1 -N2 "$f" 2>/dev/null | tr -d " \n")" == "4d5a" ]]; then
-                        x86_64-w64-mingw32-strip --strip-unneeded "$f" 2>/dev/null || true
+                        "$strip_bin" --strip-unneeded "$f" 2>/dev/null || true
                     fi
                 done
-            ' _
+            ' _ "$PE_STRIP"
+    elif [[ "${DOLPHIN_PROTON_REQUIRE_STRIP:-0}" == "1" ]]; then
+        echo "ERROR: neither x86_64-w64-mingw32-strip nor llvm-strip found (DOLPHIN_PROTON_REQUIRE_STRIP=1)" >&2
+        exit 1
+    else
+        echo "[package] WARNING: neither x86_64-w64-mingw32-strip nor llvm-strip found; skipping PE stripping" >&2
     fi
 fi
 

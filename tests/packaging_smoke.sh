@@ -25,6 +25,7 @@ mkdir -p \
     "$STAGE_DIR/wine/usr/bin" \
     "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix" \
     "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows" \
+    "$STAGE_DIR/wine/usr/lib/wine/i386-windows" \
     "$STAGE_DIR/wine/usr/share/wine" \
     "$STAGE_DIR/dxvk/x86_64-windows" \
     "$STAGE_DIR/vkd3d/x86_64-windows" \
@@ -44,6 +45,8 @@ chmod +x \
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/ntdll.so"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/kernel32.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/libkernel32.a"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/winedbg.exe"
+touch "$STAGE_DIR/wine/usr/lib/wine/i386-windows/winedbg.exe"
 touch "$STAGE_DIR/wine/usr/share/wine/wine.inf"
 
 # Dummy DX11/DX12/NVAPI DLLs + forbidden d3d9.dll/ddraw.dll to verify strict filtering
@@ -111,8 +114,8 @@ for path in \
     [[ -f "$RUNNER_DIR/$path" ]] || { echo "Missing $path"; exit 1; }
 done
 
-if find "$RUNNER_DIR" \( -name 'd3d9.dll' -o -name 'ddraw.dll' -o -name '*.a' \) | grep -q .; then
-    echo "ERROR: forbidden d3d9.dll, ddraw.dll, or static .a archive was copied into runner!"
+if find "$RUNNER_DIR" \( -name 'd3d9.dll' -o -name 'ddraw.dll' -o -name '*.a' -o -name 'winedbg.exe' -o -name 'light.msstyles' -o -name '*.dll16' \) | grep -q .; then
+    echo "ERROR: forbidden d3d9.dll, ddraw.dll, *.a, winedbg.exe, light.msstyles, or *.dll16 was copied into runner!"
     exit 1
 fi
 

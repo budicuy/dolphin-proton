@@ -22,6 +22,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             zstd \
             binutils \
+            binutils-mingw-w64-x86-64 \
             python3 \
             libvulkan1 \
             libgnutls30 \
@@ -45,9 +46,9 @@ jobs:
             bash -n "$f"
           done
 
-      - name: Validate game rules bundle
+      - name: Validate game rules bundle & ICU trimmer
         run: |
-          python3 -m unittest tests/test_rules_bundle.py -v
+          python3 -m unittest tests/test_rules_bundle.py tests/test_trim_icudt.py -v
           python3 scripts/build-rules-bundle.py --rules-dir rules --out /tmp/rules-bundle.json
 
       - name: Run Rust unit and integration tests

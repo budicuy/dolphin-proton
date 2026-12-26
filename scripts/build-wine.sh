@@ -4,7 +4,7 @@ set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 PATCH_HASH="$(hash_patches "$REPO_ROOT/patches/wine")"
-STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-os-trimmed-v1:${PATCH_HASH}"
+STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-os-trimmed-v2:${PATCH_HASH}"
 
 if stamp_matches "wine" "$STAMP_KEY" && [[ -x "$STAGE_DIR/wine/usr/bin/wine" ]]; then
     echo "[wine] stamp matches ($STAMP_KEY), skipping build"
@@ -67,7 +67,8 @@ fi
 # Disable non-DX11/12 legacy, IE/MSHTML, desktop GUI, printing/telephony/ODBC, and theme modules.
 # Explicitly kept due to transitive hard imports or runtime needs:
 #   d3d9 (evr), d3d10_1/d3d10core (d2d1), d3dcompiler_*, wined3d, opengl32,
-#   wininet/urlmon/winhttp, winspool_drv/compstui, odbccp32/msi, and core prefix tools.
+#   wininet/urlmon/winhttp, winspool_drv/compstui, odbccp32/msi,
+#   rasapi32 (ACE ACE-Base64.dll), odbc32 (mfc140u.dll delay-import), and core prefix tools.
 WINE_DISABLED_MODULES=(
     # DX1-10 & legacy DirectX
     enable_d3d8=no enable_d3d8thk=no
@@ -102,9 +103,9 @@ WINE_DISABLED_MODULES=(
     # Print/Scan/Fax/Telephony/Smartcard/Speech/ODBC/MAPI
     enable_spoolss=no enable_localspl=no enable_printui=no enable_xpsprint=no
     enable_xpssvcs=no enable_sane_ds=no enable_twain_32=no enable_sti=no
-    enable_tapi32=no enable_rasapi32=no enable_rasdlg=no enable_snmpapi=no
+    enable_tapi32=no enable_rasdlg=no enable_snmpapi=no
     enable_inetmib1=no enable_winscard=no enable_ctapi32=no enable_sapi=no
-    enable_odbc32=no enable_msdasql=no enable_msado15=no enable_mapi32=no
+    enable_msdasql=no enable_msado15=no enable_mapi32=no
     enable_winemapi=no enable_irprops_cpl=no
     # Theme
     enable_light_msstyles=no

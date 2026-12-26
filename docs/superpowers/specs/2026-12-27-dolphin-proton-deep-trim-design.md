@@ -42,6 +42,7 @@ Selain itu, job `package-and-release` di `.github/workflows/release.yml` tidak m
   - `d3dcompiler_*`, `wined3d`, `opengl32` (shader compiler & fallback WebView/CEF).
   - `wininet`, `urlmon`, `winhttp`, `schannel`, `crypt32`, `wintrust` (login/WebView/AC/patch HSR).
   - `winspool.drv`, `compstui`, `odbccp32`, `msi` (hard dependency internal).
+  - `rasapi32` (hard import `AntiCheatExpert/ACE-Base64.dll` di WuWa, NTE, PGR, Silver Palace, dan Stella Sora) serta `odbc32` (delay import `mfc140u.dll` di WuWa dan PGR).
   - Utilitas inti prefix: `winecfg.exe`, `regedit.exe`, `cmd.exe`, `reg.exe`, `msiexec.exe`, `rundll32.exe`, `explorer.exe`, `wineboot.exe`, `services.exe`, `svchost.exe`, `rpcss.exe`, `winedevice.exe`, `plugplay.exe`, `conhost.exe`, `start.exe`.
 - **GStreamer + static FFmpeg tidak diubah** (sudah minimal decode-only, 15.60 MiB raw / 4.72 MiB zstd).
 - **Performa render tetap `-O2` + ThinLTO:** Wine Unix (`x86_64-unix`), DXVK, VKD3D-Proton, dan NVAPI tidak diubah ke `-Os`.
@@ -64,7 +65,7 @@ Selain itu, job `package-and-release` di `.github/workflows/release.yml` tidak m
   - DX1–10 legacy (`d3d8`, `d3d8thk`, `d3dx9_24..43`, `d3dx10_33..43`, `d3drm`, `d3dim`, `d3dim700`, `d3dxof`, `ddraw`, `ddrawex`, `amstream`, `dxdiagn`, `dplay*`, `dpn*`, `dpvoice`, `dpwsockx`, `dmusic`, `dm*`, `dswave`).
   - IE / MSHTML / ActiveX / Help (`mshtml`, `mshtml_tlb`, `npmshtml`, `ieframe`, `iexplore`, `jscript`, `vbscript`, `hhctrl_ocx`, `hh`, `winhlp32`, `shdocvw`, `shdoclc`, `itss`, `itircl`, `inetcomm`, `actxprxy`).
   - Desktop GUI apps & debugger (`winedbg`, `wordpad`, `winemine`, `clock`, `progman`, `oleview`, `winefile`, `notepad`, `write`, `wmplayer`, `winemenubuilder`, `mshta`, `view`, `eject`, `uninstaller`, `dxdiag`, `msinfo32`, `dism`, `powershell`, `wscript`, `cscript`, `spoolsv`, `termsv`, `wevtutil`, `wmic`, `wusa`, `presentationfontcache`, `regasm`, `regsvcs`, `sdbinst`, `secedit`, `mofcomp`, `lodctr`, `pnputil`, `icacls`, `fsutil`).
-  - Print/Scan/Fax/Telephony/Smartcard/Speech/ODBC/MAPI (`spoolss`, `localspl`, `printui`, `xpsprint`, `xpssvcs`, `sane_ds`, `twain_32`, `sti`, `tapi32`, `rasapi32`, `rasdlg`, `snmpapi`, `inetmib1`, `winscard`, `ctapi32`, `sapi`, `odbc32`, `msdasql`, `msado15`, `mapi32`, `winemapi`, `irprops_cpl`).
+  - Print/Scan/Fax/Telephony/Smartcard/Speech/ODBC/MAPI (`spoolss`, `localspl`, `printui`, `xpsprint`, `xpssvcs`, `sane_ds`, `twain_32`, `sti`, `tapi32`, `rasdlg`, `snmpapi`, `inetmib1`, `winscard`, `ctapi32`, `sapi`, `msdasql`, `msado15`, `mapi32`, `winemapi`, `irprops_cpl`; `rasapi32` dan `odbc32` dipertahankan).
   - Tema (`light_msstyles`, hemat 14.47 MiB raw).
 - Bump `STAMP_KEY` agar rebuild Wine otomatis terpicu.
 

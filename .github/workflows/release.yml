@@ -452,19 +452,22 @@ jobs:
             clang \
             lld \
             make \
-            meson \
             ninja-build \
             nasm \
             pkg-config \
             flex \
             bison \
             python3 \
+            python3-pip \
             zlib1g-dev \
             libglib2.0-dev \
             liborc-0.4-dev \
             libogg-dev \
             libvorbis-dev \
             zstd
+          # GStreamer 1.28 requires Meson >= 1.4, newer than Ubuntu 22.04 apt (0.61.2).
+          sudo python3 -m pip install --no-cache-dir --upgrade "meson>=1.4,<2"
+          meson --version
 
       - name: Build minimal decode-only GStreamer
         if: steps.gstreamer-stage-cache.outputs.cache-hit != 'true'

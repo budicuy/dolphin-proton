@@ -51,7 +51,7 @@ build_rust() {
 case "$COMPONENT" in
     all)
         ensure_llvm_mingw
-        check_tools cargo clang ld.lld x86_64-w64-mingw32-clang meson ninja glslangValidator bison flex curl unzip
+        check_tools cargo clang ld.lld lld-link x86_64-w64-mingw32-clang meson ninja glslangValidator bison flex curl unzip python3
         build_rust
         bash "$SCRIPTS_DIR/build-wine.sh"
         bash "$SCRIPTS_DIR/build-dxvk.sh"
@@ -87,7 +87,8 @@ case "$COMPONENT" in
         bash "$SCRIPTS_DIR/build-nvapi.sh"
         ;;
     icu)
-        check_tools curl unzip
+        ensure_llvm_mingw
+        check_tools curl unzip python3 x86_64-w64-mingw32-clang lld-link
         bash "$SCRIPTS_DIR/build-icu.sh"
         ;;
     shim)

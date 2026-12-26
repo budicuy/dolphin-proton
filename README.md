@@ -11,7 +11,7 @@ Pure native `x86-64-v3` Proton runner built in Rust for Linux (`glibc >= 2.35`),
 - **Automatic GStreamer Fallback (Minimal Decode-Only):** Prefers host GStreamer when `libgstreamer-1.0.so.0` and core decode plugins (`uridecodebin`, `isomp4`, `libav`) are installed. When any of those are missing on the host, automatically falls back to a bundled minimal decode-only GStreamer (`1.28.10`) linked against static minimal LGPL FFmpeg (`n8.1.4`) with zero `DT_NEEDED` dependency on host `libav*`.
 - **Diagnostics, HDR & Graceful Shutdown:** Supports `PROTON_LOG=1` (+ `PROTON_LOG_DIR`), `PROTON_ENABLE_HDR=1` (`DXVK_HDR=1` + `ENABLE_HDR_WSI=1`), `WINE_LARGE_ADDRESS_AWARE=1` by default, atomic prefix version stamps, and `SIGINT`/`SIGTERM` forwarding with `wineserver -k` cleanup so stopped games never leave zombie processes behind.
 - **Steam Scout & Prefix Compatibility:** Automatically sanitizes injected `steam-runtime` / `ubuntu12_*` `LD_LIBRARY_PATH` entries (preserving `LD_PRELOAD` for overlays/MangoHud), supports `proton runinprefix` for redistributables and prefix helpers (`protontricks`, Winecfg/Winetricks), and guards prefix DLL sync with `flock` (using Btrfs `FICLONE` reflink when available).
-- **Upstream Pins:** Single source of truth in [`versions.env`](versions.env) (`v0.2.4`, `Dolphin-Proton-x86_64_v3-v0.2.4-20261223.tar.zst`). See [`CHANGELOG.md`](CHANGELOG.md) for release history.
+- **Upstream Pins:** Single source of truth in [`versions.env`](versions.env) (`v0.3.0`, `Dolphin-Proton-x86_64_v3-v0.3.0-20261226.tar.zst`). See [`CHANGELOG.md`](CHANGELOG.md) for release history.
 
 ## System Requirements
 
@@ -81,7 +81,7 @@ After building and packaging (`./scripts/build.sh && ./scripts/package-runner.sh
   ```
 
 - **Lutris:**
-  Extract the packaged runner directory (`dist/dolphin-proton-0.2.4`) into `~/.local/share/lutris/runners/wine/`.
+  Extract the packaged runner directory (`dist/dolphin-proton-0.3.0`) into `~/.local/share/lutris/runners/wine/`.
 
 ## Environment Variables
 

@@ -67,6 +67,12 @@ Selain itu, job `package-and-release` di `.github/workflows/release.yml` tidak m
   - Desktop GUI apps & debugger (`winedbg`, `wordpad`, `winemine`, `clock`, `progman`, `oleview`, `winefile`, `notepad`, `write`, `wmplayer`, `winemenubuilder`, `mshta`, `view`, `eject`, `uninstaller`, `dxdiag`, `msinfo32`, `dism`, `powershell`, `wscript`, `cscript`, `spoolsv`, `termsv`, `wevtutil`, `wmic`, `wusa`, `presentationfontcache`, `regasm`, `regsvcs`, `sdbinst`, `secedit`, `mofcomp`, `lodctr`, `pnputil`, `icacls`, `fsutil`).
   - Print/Scan/Fax/Telephony/Smartcard/Speech/ODBC/MAPI (`spoolss`, `localspl`, `printui`, `xpsprint`, `xpssvcs`, `sane_ds`, `twain_32`, `sti`, `tapi32`, `rasdlg`, `snmpapi`, `inetmib1`, `winscard`, `ctapi32`, `sapi`, `msdasql`, `msado15`, `mapi32`, `winemapi`, `irprops_cpl`; `rasapi32` dan `odbc32` dipertahankan).
   - Tema (`light_msstyles`, hemat 14.47 MiB raw).
+  - **Gelombang 2 (133 modul tambahan hasil scan PE 14 game + runtime launcher, 0 hard import di semua game & internal Wine):**
+    - Legacy MSVC VC6–VC2013 & ATL (`crtdll`, `msvcrtd`, `msvcirt`, `msvcrt20/40`, `msvcp60/70/71/80/100/110/120*`, `msvcr70/71/80/100/110/120*`, `vcomp*`, `atl*`; menjaga `msvcp90`/`msvcr90`/`140*`/`msvcrt`/`ucrtbase`).
+    - Legacy XACT & XAudio2 lama (`xactengine2_0..3_7`, `xaudio2_0..2_6`, `x3daudio1_0..1_6`, `xapofx1_1..1_4`; menjaga `xaudio2_7/8/9`, `x3daudio1_7`, `xapofx1_5`).
+    - Legacy `d3dcompiler_33..42/46`, `d3dx11_42/43`, `d3d10` (menjaga `d3dcompiler_43`/`47`, `d3d10_1`, `d3d10core`).
+    - Legacy DirectShow & Codec/MCI (`quartz`, `qedit`, `qasf`, `qdvd`, `qcap`, `mp3dmod`, `devenum`, `l3codeca.acm`, `imaadp32.acm`, `msg711.acm`, `msgsm32.acm`, `msadp32.acm`, `wmphoto`, `mci*`, `msvidc32`, `msrle32`, `iccvid`, `midimap`; menjaga `msdmo` untuk `winegstreamer`).
+    - Legacy Print PS, Old XML, Old Input, CLI & CPL (`wineps.drv`, `msxml`/`2`/`4`, `dinput`, `xinput1_1`/`1_2`, CLI Windows non-inti & `appwiz`/`desk`/`inetcpl`/`joy.cpl`; menjaga `winspool.drv`, `msxml3`/`6`, `dinput8`, `xinput1_3`/`1_4`/`9_1_0`).
 - Bump `STAMP_KEY` agar rebuild Wine otomatis terpicu.
 
 ### 3. Fix PE Stripping, Pruning `winedbg.exe`, & CI (`scripts/package-runner.sh`, `.github/workflows/release.yml`, `.github/workflows/ci.yml`)

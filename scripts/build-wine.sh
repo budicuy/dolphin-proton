@@ -4,7 +4,7 @@ set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 PATCH_HASH="$(hash_patches "$REPO_ROOT/patches/wine")"
-STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-os-trimmed-v2:${PATCH_HASH}"
+STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-os-trimmed-v3:${PATCH_HASH}"
 
 if stamp_matches "wine" "$STAMP_KEY" && [[ -x "$STAGE_DIR/wine/usr/bin/wine" ]]; then
     echo "[wine] stamp matches ($STAMP_KEY), skipping build"
@@ -66,8 +66,10 @@ fi
 
 # Disable non-DX11/12 legacy, IE/MSHTML, desktop GUI, printing/telephony/ODBC, and theme modules.
 # Explicitly kept due to transitive hard imports or runtime needs:
-#   d3d9 (evr), d3d10_1/d3d10core (d2d1), d3dcompiler_*, wined3d, opengl32,
-#   wininet/urlmon/winhttp, winspool_drv/compstui, odbccp32/msi,
+#   d3d9 (evr), d3d10_1/d3d10core (d2d1), d3dcompiler_43/47, wined3d, opengl32,
+#   wininet/urlmon/winhttp, winspool_drv/compstui, odbccp32/msi, msdmo (winegstreamer),
+#   msvcp90/msvcr90 (installed game import), xaudio2_7/8/9, x3daudio1_7, xapofx1_5,
+#   msxml3/6, dinput8, xinput1_3/1_4/9_1_0,
 #   rasapi32 (ACE ACE-Base64.dll), odbc32 (mfc140u.dll delay-import), and core prefix tools.
 WINE_DISABLED_MODULES=(
     # DX1-10 & legacy DirectX
@@ -109,6 +111,43 @@ WINE_DISABLED_MODULES=(
     enable_winemapi=no enable_irprops_cpl=no
     # Theme
     enable_light_msstyles=no
+    # Legacy MSVC VC6-VC2013 & ATL (keeping msvcp90/msvcr90/140*/msvcrt/ucrtbase)
+    enable_crtdll=no enable_msvcrtd=no enable_msvcirt=no enable_msvcrt20=no enable_msvcrt40=no
+    enable_msvcp60=no enable_msvcp70=no enable_msvcp71=no enable_msvcp80=no
+    enable_msvcp100=no enable_msvcp110=no enable_msvcp120=no enable_msvcp120_app=no
+    enable_msvcr70=no enable_msvcr71=no enable_msvcr80=no
+    enable_msvcr100=no enable_msvcr110=no enable_msvcr120=no enable_msvcr120_app=no
+    enable_vcomp=no enable_vcomp90=no enable_vcomp100=no enable_vcomp110=no enable_vcomp120=no
+    enable_atl=no enable_atl80=no enable_atl90=no enable_atl100=no enable_atl110=no
+    # Legacy XACT & old XAudio2 (keeping xaudio2_7/8/9, x3daudio1_7, xapofx1_5)
+    enable_xactengine2_0=no enable_xactengine2_4=no enable_xactengine2_7=no enable_xactengine2_9=no
+    enable_xactengine3_0=no enable_xactengine3_1=no enable_xactengine3_2=no enable_xactengine3_3=no
+    enable_xactengine3_4=no enable_xactengine3_5=no enable_xactengine3_6=no enable_xactengine3_7=no
+    enable_xaudio2_0=no enable_xaudio2_1=no enable_xaudio2_2=no enable_xaudio2_3=no
+    enable_xaudio2_4=no enable_xaudio2_5=no enable_xaudio2_6=no
+    enable_x3daudio1_0=no enable_x3daudio1_1=no enable_x3daudio1_2=no enable_x3daudio1_3=no
+    enable_x3daudio1_4=no enable_x3daudio1_5=no enable_x3daudio1_6=no
+    enable_xapofx1_1=no enable_xapofx1_2=no enable_xapofx1_3=no enable_xapofx1_4=no
+    # Legacy d3dcompiler/d3dx11/d3d10 (keeping d3dcompiler_43/47, d3d10_1, d3d10core)
+    enable_d3dcompiler_33=no enable_d3dcompiler_34=no enable_d3dcompiler_35=no enable_d3dcompiler_36=no
+    enable_d3dcompiler_37=no enable_d3dcompiler_38=no enable_d3dcompiler_39=no enable_d3dcompiler_40=no
+    enable_d3dcompiler_41=no enable_d3dcompiler_42=no enable_d3dcompiler_46=no
+    enable_d3dx11_42=no enable_d3dx11_43=no enable_d3d10=no
+    # Legacy DirectShow & Codec/MCI (keeping msdmo for winegstreamer)
+    enable_quartz=no enable_qedit=no enable_qasf=no enable_qdvd=no enable_qcap=no
+    enable_mp3dmod=no enable_devenum=no enable_l3codeca_acm=no enable_imaadp32_acm=no
+    enable_msg711_acm=no enable_msgsm32_acm=no enable_msadp32_acm=no enable_wmphoto=no
+    enable_mciavi32=no enable_mcicda=no enable_mciqtz32=no enable_mciseq=no enable_mciwave=no
+    enable_msvidc32=no enable_msrle32=no enable_iccvid=no enable_midimap=no
+    # Legacy Print PS, Old XML, Old Input, CLI & CPL (keeping winspool.drv, msxml3/6, dinput8, xinput1_3/1_4/9_1_0)
+    enable_wineps_drv=no enable_msxml=no enable_msxml2=no enable_msxml4=no
+    enable_dinput=no enable_xinput1_1=no enable_xinput1_2=no
+    enable_netsh=no enable_ping=no enable_ipconfig=no enable_xcopy=no enable_robocopy=no
+    enable_findstr=no enable_fc=no enable_hostname=no enable_subst=no enable_systeminfo=no
+    enable_where=no enable_whoami=no enable_shutdown=no enable_schtasks=no enable_sc=no
+    enable_net=no enable_cabarc=no enable_expand=no enable_extrac32=no enable_cacls=no
+    enable_find=no enable_klist=no enable_makecab=no enable_netstat=no enable_sort=no
+    enable_timeout=no enable_appwiz_cpl=no enable_desk_cpl=no enable_inetcpl_cpl=no enable_joy_cpl=no
 )
 
 cd "$WINE_OBJ"

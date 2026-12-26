@@ -68,7 +68,7 @@ Selain itu, job `package-and-release` di `.github/workflows/release.yml` tidak m
   - Print/Scan/Fax/Telephony/Smartcard/Speech/ODBC/MAPI (`spoolss`, `localspl`, `printui`, `xpsprint`, `xpssvcs`, `sane_ds`, `twain_32`, `sti`, `tapi32`, `rasdlg`, `snmpapi`, `inetmib1`, `winscard`, `ctapi32`, `sapi`, `msdasql`, `msado15`, `mapi32`, `winemapi`, `irprops_cpl`; `rasapi32` dan `odbc32` dipertahankan).
   - Tema (`light_msstyles`, hemat 14.47 MiB raw).
   - **Gelombang 2 (133 modul tambahan hasil scan PE 14 game + runtime launcher, 0 hard import di semua game & internal Wine):**
-    - Legacy MSVC VC6–VC2013 & ATL (`crtdll`, `msvcrtd`, `msvcirt`, `msvcrt20/40`, `msvcp60/70/71/80/100/110/120*`, `msvcr70/71/80/100/110/120*`, `vcomp*`, `atl*`; menjaga `msvcp90`/`msvcr90`/`140*`/`msvcrt`/`ucrtbase`).
+    - Legacy MSVC VC6–VC2013 & ATL (`crtdll`, `msvcrtd`, `msvcirt`, `msvcrt20/40`, `msvcp60/70/71/80/100/110/120*`, `msvcr70/71/80/100/110/120*`, `vcomp*`, `atl`/`atl80`/`atl90`/`atl110`; menjaga `atl100` untuk `setupapi` `IRegistrar` saat `wineboot`, serta `msvcp90`/`msvcr90`/`140*`/`msvcrt`/`ucrtbase`).
     - Legacy XACT & XAudio2 lama (`xactengine2_0..3_7`, `xaudio2_0..2_6`, `x3daudio1_0..1_6`, `xapofx1_1..1_4`; menjaga `xaudio2_7/8/9`, `x3daudio1_7`, `xapofx1_5`).
     - Legacy `d3dcompiler_33..42/46`, `d3dx11_42/43`, `d3d10` (menjaga `d3dcompiler_43`/`47`, `d3d10_1`, `d3d10core`).
     - Legacy DirectShow & Codec/MCI (`quartz`, `qedit`, `qasf`, `qdvd`, `qcap`, `mp3dmod`, `devenum`, `l3codeca.acm`, `imaadp32.acm`, `msg711.acm`, `msgsm32.acm`, `msadp32.acm`, `wmphoto`, `mci*`, `msvidc32`, `msrle32`, `iccvid`, `midimap`; menjaga `msdmo` untuk `winegstreamer`).

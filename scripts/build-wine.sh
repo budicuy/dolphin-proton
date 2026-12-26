@@ -4,7 +4,7 @@ set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 PATCH_HASH="$(hash_patches "$REPO_ROOT/patches/wine")"
-STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-os-trimmed-v3:${PATCH_HASH}"
+STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-os-trimmed-v4:${PATCH_HASH}"
 
 if stamp_matches "wine" "$STAMP_KEY" && [[ -x "$STAGE_DIR/wine/usr/bin/wine" ]]; then
     echo "[wine] stamp matches ($STAMP_KEY), skipping build"
@@ -70,7 +70,8 @@ fi
 #   wininet/urlmon/winhttp, winspool_drv/compstui, odbccp32/msi, msdmo (winegstreamer),
 #   msvcp90/msvcr90 (installed game import), xaudio2_7/8/9, x3daudio1_7, xapofx1_5,
 #   msxml3/6, dinput8, xinput1_3/1_4/9_1_0,
-#   rasapi32 (ACE ACE-Base64.dll), odbc32 (mfc140u.dll delay-import), and core prefix tools.
+#   rasapi32 (ACE ACE-Base64.dll), odbc32 (mfc140u.dll delay-import),
+#   atl100 (setupapi/fakedll.c IRegistrar during wineboot), and core prefix tools.
 WINE_DISABLED_MODULES=(
     # DX1-10 & legacy DirectX
     enable_d3d8=no enable_d3d8thk=no
@@ -118,7 +119,7 @@ WINE_DISABLED_MODULES=(
     enable_msvcr70=no enable_msvcr71=no enable_msvcr80=no
     enable_msvcr100=no enable_msvcr110=no enable_msvcr120=no enable_msvcr120_app=no
     enable_vcomp=no enable_vcomp90=no enable_vcomp100=no enable_vcomp110=no enable_vcomp120=no
-    enable_atl=no enable_atl80=no enable_atl90=no enable_atl100=no enable_atl110=no
+    enable_atl=no enable_atl80=no enable_atl90=no enable_atl110=no
     # Legacy XACT & old XAudio2 (keeping xaudio2_7/8/9, x3daudio1_7, xapofx1_5)
     enable_xactengine2_0=no enable_xactengine2_4=no enable_xactengine2_7=no enable_xactengine2_9=no
     enable_xactengine3_0=no enable_xactengine3_1=no enable_xactengine3_2=no enable_xactengine3_3=no

@@ -5,7 +5,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 FULL_ICONS="${DOLPHIN_PROTON_FULL_ICONS:-0}"
 PATCH_HASH="$(hash_patches "$REPO_ROOT/patches/wine")"
-STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-ultra-slim-icons${FULL_ICONS}-v7:${PATCH_HASH}"
+STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-ultra-slim-icons${FULL_ICONS}-v8:${PATCH_HASH}"
 
 if stamp_matches "wine" "$STAMP_KEY" && [[ -x "$STAGE_DIR/wine/usr/bin/wine" ]]; then
     echo "[wine] stamp matches ($STAMP_KEY), skipping build"
@@ -166,6 +166,15 @@ WINE_DISABLED_MODULES=(
     enable_adsldp=no enable_ieproxy=no enable_wmp=no
     enable_d3dcompiler_43=no enable_opcservices=no enable_mstask=no
     enable_d3d11=no enable_d3d12=no
+    # Ring-1 zero-game-hit legacy/enterprise modules (keeping opengl32 enabled for wined3d build link)
+    enable_glu32=no enable_avifil32=no enable_wuapi=no enable_wshom_ocx=no
+    enable_dx8vb=no enable_uianimation=no enable_qmgr=no enable_hlink=no
+    enable_wiaservc=no enable_explorerframe=no enable_msimtf=no enable_comsvcs=no
+    enable_netcfgx=no enable_directmanipulation=no enable_browseui=no enable_uiribbon=no
+    enable_inseng=no enable_dsuiext=no enable_dsquery=no enable_dispex=no
+    enable_diasymreader=no enable_xolehlp=no enable_msftedit=no enable_mmcndmgr=no
+    enable_objsel=no enable_infosoft=no enable_mtxdm=no enable_windows_media_speech=no
+    enable_taskschd=no enable_unicows=no enable_appxdeploymentclient=no
 )
 
 cd "$WINE_OBJ"

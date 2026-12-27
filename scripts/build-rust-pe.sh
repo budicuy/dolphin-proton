@@ -21,7 +21,10 @@ if stamp_matches rust-pe "$STAMP_KEY" \
     && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/msxml6.dll" ]] \
     && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/oledb32.dll" ]] \
     && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/msdaps.dll" ]] \
-    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/msisip.dll" ]]; then
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/msisip.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/opengl32.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/mfh264enc.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/l3codecx.ax" ]]; then
     echo "[rust-pe] up to date"
     exit 0
 fi

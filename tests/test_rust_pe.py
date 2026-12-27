@@ -126,7 +126,7 @@ class RustPeTests(unittest.TestCase):
             "DllRegisterServer",
             "DllUnregisterServer",
         }
-        for dll_name in ("msxml3.dll", "msxml6.dll", "oledb32.dll", "msdaps.dll"):
+        for dll_name in ("msxml3.dll", "msxml6.dll", "oledb32.dll", "msdaps.dll", "mfh264enc.dll"):
             path = self.out_dir / dll_name
             self.assertTrue(path.is_file(), f"missing {dll_name}")
             self.assertLess(path.stat().st_size, 12 * 1024)
@@ -138,6 +138,40 @@ class RustPeTests(unittest.TestCase):
             self.assertEqual(_parse_imports(self.readobj, path), {})
             exports = _parse_exports(self.readobj, path)
             self.assertEqual({name for _, name, _ in exports}, expected_exports)
+
+        l3_path = self.out_dir / "l3codecx.ax"
+        self.assertTrue(l3_path.is_file())
+        self.assertLess(l3_path.stat().st_size, 12 * 1024)
+        machine, opt_magic, pe_off, sig = _parse_pe_header(l3_path)
+        self.assertEqual(machine, 0x8664)
+        self.assertEqual(opt_magic, 0x020B)
+        self.assertGreaterEqual(pe_off, 0x60)
+        self.assertEqual(sig, WINE_BUILTIN_SIG)
+        self.assertEqual(_parse_imports(self.readobj, l3_path), {})
+        self.assertEqual(
+            {name for _, name, _ in _parse_exports(self.readobj, l3_path)},
+            {"DllGetClassObject", "DllRegisterServer", "DllUnregisterServer"},
+        )
+
+    def test_opengl32_dll_exports_all_361_ordinals_and_zero_imports(self) -> None:
+        path = self.out_dir / "opengl32.dll"
+        self.assertTrue(path.is_file())
+        self.assertLess(path.stat().st_size, 40 * 1024)
+        machine, opt_magic, pe_off, sig = _parse_pe_header(path)
+        self.assertEqual(machine, 0x8664)
+        self.assertEqual(opt_magic, 0x020B)
+        self.assertGreaterEqual(pe_off, 0x60)
+        self.assertEqual(sig, WINE_BUILTIN_SIG)
+        self.assertEqual(_parse_imports(self.readobj, path), {})
+        exports = _parse_exports(self.readobj, path)
+        self.assertEqual(len(exports), 361)
+        by_ord = {ord_num: (name, rva) for ord_num, name, rva in exports}
+        self.assertEqual(set(by_ord.keys()), set(range(1, 362)))
+        for ord_num in range(1, 362):
+            self.assertNotEqual(by_ord[ord_num][1], "0x0")
+        names = {name for _, name, _ in exports}
+        for req in ("glGetError", "wglCreateContext", "wglGetProcAddress"):
+            self.assertIn(req, names)
 
     def test_msisip_dll_exports_ordinals_and_zero_imports(self) -> None:
         path = self.out_dir / "msisip.dll"
@@ -221,6 +255,9 @@ class RustPeTests(unittest.TestCase):
                 ("oledb32.dll", 4),
                 ("msdaps.dll", 4),
                 ("msisip.dll", 8),
+                ("mfh264enc.dll", 4),
+                ("l3codecx.ax", 3),
+                ("opengl32.dll", 361),
                 ("wined3d.dll", 371),
             ):
                 copy_path = Path(tmp) / name

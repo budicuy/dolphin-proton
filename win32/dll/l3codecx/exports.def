@@ -1,0 +1,5 @@
+LIBRARY l3codecx.ax
+EXPORTS
+    DllGetClassObject
+    DllRegisterServer
+    DllUnregisterServer

@@ -168,12 +168,16 @@ cp -f "$SHIM_SRC" "$RUNNER_DIR/files/lib/wine/x86_64-windows/steam.exe"
 # Rust `#![no_std]` PE64 DLL overrides (opt-out: DOLPHIN_PROTON_NO_RUST_PE=1)
 if [[ "${DOLPHIN_PROTON_NO_RUST_PE:-0}" != "1" ]]; then
     RUST_PE_DIR="$ARG_STAGE_DIR/rust-pe/x86_64-windows"
-    for dll in wined3d.dll msxml3.dll msxml6.dll oledb32.dll msdaps.dll msisip.dll; do
+    for dll in \
+        wined3d.dll msxml3.dll msxml6.dll oledb32.dll msdaps.dll msisip.dll \
+        opengl32.dll mfh264enc.dll l3codecx.ax; do
         src="$RUST_PE_DIR/$dll"
         [[ -f "$src" ]] || { echo "Missing staged Rust PE DLL: $src" >&2; exit 1; }
         cp -f "$src" "$RUNNER_DIR/files/lib/wine/x86_64-windows/$dll"
     done
-    # Remove zero-importer / DXVK-VKD3D-overridden Wine x64 modules
+    # Drop unused OpenGL Unix backend (replaced by zero-import opengl32.dll stub)
+    rm -f "$RUNNER_DIR/files/lib/wine/x86_64-unix/opengl32.so"
+    # Remove zero-importer / DXVK-VKD3D-overridden Wine x64 modules (Wave-1, Wave-2, Ring-1)
     for pruned in \
         winsqlite3.dll \
         msi.dll msiexec.exe winemsibuilder.exe \
@@ -182,7 +186,15 @@ if [[ "${DOLPHIN_PROTON_NO_RUST_PE:-0}" != "1" ]]; then
         gameux.dll scrobj.dll activeds.dll \
         adsldp.dll ieproxy.dll wmp.dll \
         d3dcompiler_43.dll opcservices.dll mstask.dll \
-        d3d11.dll d3d12.dll; do
+        d3d11.dll d3d12.dll \
+        glu32.dll avifil32.dll wuapi.dll wshom.ocx \
+        dx8vb.dll uianimation.dll qmgr.dll hlink.dll \
+        wiaservc.dll explorerframe.dll msimtf.dll comsvcs.dll \
+        netcfgx.dll directmanipulation.dll browseui.dll uiribbon.dll \
+        inseng.dll dsuiext.dll dsquery.dll dispex.dll \
+        diasymreader.dll xolehlp.dll msftedit.dll mmcndmgr.dll \
+        objsel.dll infosoft.dll mtxdm.dll windows.media.speech.dll \
+        taskschd.dll unicows.dll appxdeploymentclient.dll; do
         rm -f "$RUNNER_DIR/files/lib/wine/x86_64-windows/$pruned"
     done
 else

@@ -110,6 +110,37 @@ TARGETS: dict[str, PeTarget] = {
         wine_builtin=True,
         default_stage_subdir="rust-pe/x86_64-windows",
     ),
+    "opengl32": PeTarget(
+        name="opengl32",
+        kind="dll",
+        source="win32/dll/opengl32/lib.rs",
+        output_name="opengl32.dll",
+        entry="_DllMainCRTStartup",
+        export_def="win32/dll/opengl32/exports.def",
+        include_syms=("opengl32_stub_zero",),
+        wine_builtin=True,
+        default_stage_subdir="rust-pe/x86_64-windows",
+    ),
+    "mfh264enc": PeTarget(
+        name="mfh264enc",
+        kind="dll",
+        source="win32/dll/com_stub/lib.rs",
+        output_name="mfh264enc.dll",
+        entry="_DllMainCRTStartup",
+        export_def="win32/dll/mfh264enc/exports.def",
+        wine_builtin=True,
+        default_stage_subdir="rust-pe/x86_64-windows",
+    ),
+    "l3codecx": PeTarget(
+        name="l3codecx",
+        kind="dll",
+        source="win32/dll/com_stub/lib.rs",
+        output_name="l3codecx.ax",
+        entry="_DllMainCRTStartup",
+        export_def="win32/dll/l3codecx/exports.def",
+        wine_builtin=True,
+        default_stage_subdir="rust-pe/x86_64-windows",
+    ),
 }
 
 

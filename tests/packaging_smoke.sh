@@ -44,6 +44,7 @@ chmod +x \
     "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/wine64" \
     "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/wine64-preloader"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/ntdll.so"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/opengl32.so"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/kernel32.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/wined3d.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/msxml3.dll"
@@ -51,6 +52,13 @@ touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/msxml6.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/oledb32.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/msdaps.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/msisip.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/opengl32.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/mfh264enc.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/l3codecx.ax"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/glu32.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/avifil32.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/dx8vb.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/wuapi.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/winsqlite3.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/msi.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/riched20.dll"
@@ -111,6 +119,9 @@ printf 'rust-msxml6' > "$STAGE_DIR/rust-pe/x86_64-windows/msxml6.dll"
 printf 'rust-oledb32' > "$STAGE_DIR/rust-pe/x86_64-windows/oledb32.dll"
 printf 'rust-msdaps' > "$STAGE_DIR/rust-pe/x86_64-windows/msdaps.dll"
 printf 'rust-msisip' > "$STAGE_DIR/rust-pe/x86_64-windows/msisip.dll"
+printf 'rust-opengl32' > "$STAGE_DIR/rust-pe/x86_64-windows/opengl32.dll"
+printf 'rust-mfh264enc' > "$STAGE_DIR/rust-pe/x86_64-windows/mfh264enc.dll"
+printf 'rust-l3codecx' > "$STAGE_DIR/rust-pe/x86_64-windows/l3codecx.ax"
 
 bash "$REPO_ROOT/scripts/package-runner.sh" \
     --stage-dir "$STAGE_DIR" \
@@ -176,7 +187,11 @@ fi
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/oledb32.dll")" == "rust-oledb32" ]] || { echo "ERROR: oledb32.dll was not overridden by rust-pe"; exit 1; }
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/msdaps.dll")" == "rust-msdaps" ]] || { echo "ERROR: msdaps.dll was not overridden by rust-pe"; exit 1; }
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/msisip.dll")" == "rust-msisip" ]] || { echo "ERROR: msisip.dll was not overridden by rust-pe"; exit 1; }
-for pruned in msi.dll riched20.dll d3d11.dll d3d12.dll mscoree.dll winsqlite3.dll; do
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/opengl32.dll")" == "rust-opengl32" ]] || { echo "ERROR: opengl32.dll was not overridden by rust-pe"; exit 1; }
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/mfh264enc.dll")" == "rust-mfh264enc" ]] || { echo "ERROR: mfh264enc.dll was not overridden by rust-pe"; exit 1; }
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/l3codecx.ax")" == "rust-l3codecx" ]] || { echo "ERROR: l3codecx.ax was not overridden by rust-pe"; exit 1; }
+[[ ! -e "$RUNNER_DIR/files/lib/wine/x86_64-unix/opengl32.so" ]] || { echo "ERROR: x86_64-unix/opengl32.so should be pruned"; exit 1; }
+for pruned in msi.dll riched20.dll d3d11.dll d3d12.dll mscoree.dll winsqlite3.dll glu32.dll avifil32.dll dx8vb.dll wuapi.dll; do
     if [[ -e "$RUNNER_DIR/files/lib/wine/x86_64-windows/$pruned" ]]; then
         echo "ERROR: pruned Wine module still present: files/lib/wine/x86_64-windows/$pruned"
         exit 1

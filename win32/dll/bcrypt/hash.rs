@@ -53,6 +53,30 @@ impl HashAlg {
 }
 
 #[inline]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { core::ptr::write_volatile(b as *mut u8, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline]
+fn zeroize_u32s(buf: &mut [u32]) {
+    for w in buf.iter_mut() {
+        unsafe { core::ptr::write_volatile(w as *mut u32, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline]
+fn zeroize_u64s(buf: &mut [u64]) {
+    for w in buf.iter_mut() {
+        unsafe { core::ptr::write_volatile(w as *mut u64, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+#[inline]
 fn copy_bytes(dst: &mut [u8], src: &[u8]) {
     let n = if dst.len() < src.len() {
         dst.len()
@@ -973,6 +997,48 @@ impl RawState {
             Self::Sha512(s) => s.finalize(out, 8),
         }
     }
+
+    fn zeroize(&mut self) {
+        match self {
+            Self::Md2(s) => {
+                zeroize_bytes(&mut s.state);
+                zeroize_bytes(&mut s.checksum);
+                zeroize_bytes(&mut s.buf);
+                s.buf_len = 0;
+            }
+            Self::Md4(s) => {
+                zeroize_u32s(&mut s.h);
+                zeroize_bytes(&mut s.buf);
+                s.total = 0;
+                s.buf_len = 0;
+            }
+            Self::Md5(s) => {
+                zeroize_u32s(&mut s.h);
+                zeroize_bytes(&mut s.buf);
+                s.total = 0;
+                s.buf_len = 0;
+            }
+            Self::Sha1(s) => {
+                zeroize_u32s(&mut s.h);
+                zeroize_bytes(&mut s.buf);
+                s.total = 0;
+                s.buf_len = 0;
+            }
+            Self::Sha256(s) => {
+                zeroize_u32s(&mut s.h);
+                zeroize_bytes(&mut s.buf);
+                s.total = 0;
+                s.buf_len = 0;
+            }
+            Self::Sha384(s) | Self::Sha512(s) => {
+                zeroize_u64s(&mut s.h);
+                zeroize_bytes(&mut s.buf);
+                s.total_lo = 0;
+                s.total_hi = 0;
+                s.buf_len = 0;
+            }
+        }
+    }
 }
 
 /// Reusable streaming hash / HMAC state with zero heap allocation.
@@ -1002,6 +1068,7 @@ impl HashContext {
                 let mut tmp = RawState::new(alg);
                 tmp.update(secret);
                 tmp.finalize(&mut ctx.hmac_key);
+                tmp.zeroize();
             } else {
                 copy_bytes(&mut ctx.hmac_key, secret);
             }
@@ -1042,6 +1109,13 @@ impl HashContext {
         if let Some(ipad) = pad.get(..block_len) {
             self.inner.update(ipad);
         }
+        zeroize_bytes(&mut pad);
+    }
+
+    pub fn zeroize(&mut self) {
+        zeroize_bytes(&mut self.hmac_key);
+        self.inner.zeroize();
+        self.outer.zeroize();
     }
 
     pub fn update(&mut self, data: &[u8]) {
@@ -1062,6 +1136,7 @@ impl HashContext {
         if let Some(d) = inner_digest.get(..dlen) {
             self.outer.update(d);
         }
+        zeroize_bytes(&mut inner_digest);
         self.outer.finalize(out);
         if self.is_reusable {
             self.reset();
@@ -1074,6 +1149,7 @@ pub fn hash_single(alg: HashAlg, is_hmac: bool, secret: &[u8], input: &[u8], out
     let mut ctx = HashContext::new(alg, is_hmac, false, secret);
     ctx.update(input);
     ctx.finalize(output);
+    ctx.zeroize();
 }
 
 /// RFC 2898 / RFC 6070 PBKDF2-HMAC using the given hash algorithm (zero heap allocation).
@@ -1124,5 +1200,8 @@ pub fn pbkdf2(alg: HashAlg, pwd: &[u8], salt: &[u8], iterations: u64, dk: &mut [
         offset += take;
         block_idx = block_idx.wrapping_add(1);
     }
+    ctx.zeroize();
+    zeroize_bytes(&mut u_buf);
+    zeroize_bytes(&mut t_buf);
     true
 }

@@ -197,9 +197,12 @@ class TestRustUnixBuildAndAbi(unittest.TestCase):
             with self.subTest(target=name):
                 self.assertTrue(so_path.is_file())
                 self.assertTrue(is_elf64_dyn(so_path), f"{so_path} is not ELF64 ET_DYN")
+                # Baseline Wine C bcrypt.so is 58 KiB; Rust bcrypt.so bundles pure-Rust
+                # AES-NI/SW/GCM/CCM/3DES-CBC plus GnuTLS/GMP/gcrypt in <58 KiB.
+                size_limit = 58 * 1024 if name == "bcrypt" else 32 * 1024
                 self.assertLess(
                     so_path.stat().st_size,
-                    32 * 1024,
+                    size_limit,
                     f"{name}.so unexpectedly large: {so_path.stat().st_size} bytes",
                 )
                 needed = read_elf_needed(so_path)
@@ -2212,6 +2215,446 @@ pub extern "C" fn probe_nt_fns_present() -> usize {{
                 os.environ.pop("GNUTLS_SYSTEM_PRIORITY_FILE", None)
             else:
                 os.environ["GNUTLS_SYSTEM_PRIORITY_FILE"] = old_prio
+
+    def test_bcrypt_live_unixlib_and_optional_libs(self) -> None:
+        self.assertIn("bcrypt", self.built, "target 'bcrypt' not registered in build-rust-unix.py")
+        so_path = self.built["bcrypt"]
+        self.assertTrue(is_elf64_dyn(so_path), f"{so_path} is not ELF64 ET_DYN")
+        self.assertEqual(read_elf_needed(so_path), {"libc.so.6"})
+        max_ver = read_max_glibc_version(so_path)
+        self.assertTrue(
+            max_ver is None or max_ver <= (2, 35),
+            f"bcrypt.so requires GLIBC_{max_ver}, exceeding (2, 35)",
+        )
+        syms = read_dynsym_sizes(so_path)
+        self.assertEqual(syms.get("__wine_unix_call_funcs"), 18 * 8)
+        self.assertEqual(syms.get("__wine_unix_call_wow64_funcs"), 18 * 8)
+
+        class _CriticalSection64(ctypes.Structure):
+            _fields_ = [
+                ("debug_info", ctypes.c_void_p),
+                ("lock_count", ctypes.c_int32),
+                ("recursion_count", ctypes.c_int32),
+                ("owning_thread", ctypes.c_void_p),
+                ("lock_semaphore", ctypes.c_void_p),
+                ("spin_count", ctypes.c_size_t),
+            ]
+
+        class _DssSeed(ctypes.Structure):
+            _fields_ = [("counter", ctypes.c_uint32), ("seed", ctypes.c_ubyte * 20)]
+
+        class _KeySymmetric(ctypes.Structure):
+            _fields_ = [
+                ("mode", ctypes.c_uint32),
+                ("block_size", ctypes.c_uint32),
+                ("vector", ctypes.c_void_p),
+                ("vector_len", ctypes.c_uint32),
+                ("secret", ctypes.c_void_p),
+                ("secret_len", ctypes.c_uint32),
+                ("cs", _CriticalSection64),
+            ]
+
+        class _KeyAsymmetric(ctypes.Structure):
+            _fields_ = [
+                ("bitlen", ctypes.c_uint32),
+                ("curve_id", ctypes.c_uint32),
+                ("flags", ctypes.c_uint32),
+                ("dss_seed", _DssSeed),
+            ]
+
+        class _KeyUnion(ctypes.Union):
+            _fields_ = [("s", _KeySymmetric), ("a", _KeyAsymmetric)]
+
+        class _Key(ctypes.Structure):
+            _fields_ = [
+                ("magic", ctypes.c_uint32),
+                ("alg_id", ctypes.c_uint32),
+                ("private", ctypes.c_uint64 * 3),
+                ("u", _KeyUnion),
+            ]
+
+        class _SetAuthParams(ctypes.Structure):
+            _fields_ = [
+                ("key", ctypes.POINTER(_Key)),
+                ("auth_data", ctypes.c_void_p),
+                ("len", ctypes.c_uint32),
+            ]
+
+        class _CryptParams(ctypes.Structure):
+            _fields_ = [
+                ("key", ctypes.POINTER(_Key)),
+                ("input", ctypes.c_void_p),
+                ("input_len", ctypes.c_uint32),
+                ("output", ctypes.c_void_p),
+                ("output_len", ctypes.c_uint32),
+            ]
+
+        class _GetTagParams(ctypes.Structure):
+            _fields_ = [
+                ("key", ctypes.POINTER(_Key)),
+                ("tag", ctypes.c_void_p),
+                ("len", ctypes.c_uint32),
+            ]
+
+        class _AsymSignParams(ctypes.Structure):
+            _fields_ = [
+                ("key", ctypes.POINTER(_Key)),
+                ("padding", ctypes.c_void_p),
+                ("input", ctypes.c_void_p),
+                ("input_len", ctypes.c_uint32),
+                ("output", ctypes.c_void_p),
+                ("output_len", ctypes.c_uint32),
+                ("ret_len", ctypes.POINTER(ctypes.c_uint32)),
+                ("flags", ctypes.c_uint32),
+            ]
+
+        class _AsymVerifyParams(ctypes.Structure):
+            _fields_ = [
+                ("key", ctypes.POINTER(_Key)),
+                ("padding", ctypes.c_void_p),
+                ("hash", ctypes.c_void_p),
+                ("hash_len", ctypes.c_uint32),
+                ("signature", ctypes.c_void_p),
+                ("signature_len", ctypes.c_uint32),
+                ("flags", ctypes.c_uint32),
+            ]
+
+        class _Pkcs1Pad(ctypes.Structure):
+            _fields_ = [("pszAlgId", ctypes.c_void_p)]
+
+        self.assertEqual(ctypes.sizeof(_Key), 112)
+        self.assertEqual(ctypes.sizeof(_CryptParams), 40)
+
+        lib = ctypes.CDLL(str(so_path))
+        funcs = load_entry_table(lib, "__wine_unix_call_funcs", 18)
+        wow = load_entry_table(lib, "__wine_unix_call_wow64_funcs", 18)
+        self.assertEqual(funcs[0](None), 0)
+        try:
+            # 1. AES-128-GCM NIST SP 800-38D Test Case 4 (key/iv/pt/aad/ct/tag)
+            key_b = bytes.fromhex("feffe9928665731c6d6a8f9467308308")
+            iv_b = bytes.fromhex("cafebabefacedbaddecaf888")
+            aad_b = bytes.fromhex("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+            pt_b = bytes.fromhex(
+                "d9313225f88406e5a55909c5aff5269a"
+                "86a7a9531534f7da2e4c303d8a318a72"
+                "1c3c0c95956809532fcf0e2449a6b525"
+                "b16aedf5aa0de657ba637b39"
+            )
+            exp_ct = bytes.fromhex(
+                "42831ec2217774244b7221b784d0d49c"
+                "e3aa212f2c02a4e035c17e2329aca12e"
+                "21d514b25466931c7d8f6a5aac84aa05"
+                "1ba30b396a0aac973d58e091"
+            )
+            exp_tag = bytes.fromhex("5bc94fbc3221a5db94fae95ae7121a47")
+
+            kbuf = ctypes.create_string_buffer(key_b, len(key_b))
+            vbuf = ctypes.create_string_buffer(iv_b, len(iv_b))
+            abuf = ctypes.create_string_buffer(aad_b, len(aad_b))
+            ibuf = ctypes.create_string_buffer(pt_b, len(pt_b))
+            obuf = ctypes.create_string_buffer(len(pt_b))
+            tbuf = ctypes.create_string_buffer(16)
+
+            gcm_key = _Key(magic=0x4B455930, alg_id=1)  # ALG_ID_AES
+            gcm_key.u.s.mode = 4  # CHAIN_MODE_GCM
+            gcm_key.u.s.block_size = 16
+            gcm_key.u.s.vector = ctypes.cast(vbuf, ctypes.c_void_p)
+            gcm_key.u.s.vector_len = len(iv_b)
+            gcm_key.u.s.secret = ctypes.cast(kbuf, ctypes.c_void_p)
+            gcm_key.u.s.secret_len = len(key_b)
+
+            self.assertEqual(
+                funcs[3](ctypes.byref(_SetAuthParams(ctypes.pointer(gcm_key), ctypes.cast(abuf, ctypes.c_void_p), len(aad_b)))),
+                0,
+            )
+            self.assertEqual(
+                funcs[4](ctypes.byref(_CryptParams(ctypes.pointer(gcm_key), ctypes.cast(ibuf, ctypes.c_void_p), len(pt_b), ctypes.cast(obuf, ctypes.c_void_p), len(pt_b)))),
+                0,
+            )
+            self.assertEqual(
+                funcs[6](ctypes.byref(_GetTagParams(ctypes.pointer(gcm_key), ctypes.cast(tbuf, ctypes.c_void_p), 16))),
+                0,
+            )
+            self.assertEqual(obuf.raw, exp_ct)
+            self.assertEqual(tbuf.raw, exp_tag)
+
+            # Decrypt in-place after vector_reset
+            self.assertEqual(funcs[2](ctypes.byref(gcm_key)), 0)
+            self.assertEqual(
+                funcs[3](ctypes.byref(_SetAuthParams(ctypes.pointer(gcm_key), ctypes.cast(abuf, ctypes.c_void_p), len(aad_b)))),
+                0,
+            )
+            self.assertEqual(
+                funcs[5](ctypes.byref(_CryptParams(ctypes.pointer(gcm_key), ctypes.cast(obuf, ctypes.c_void_p), len(exp_ct), ctypes.cast(obuf, ctypes.c_void_p), len(exp_ct)))),
+                0,
+            )
+            self.assertEqual(
+                funcs[6](ctypes.byref(_GetTagParams(ctypes.pointer(gcm_key), ctypes.cast(tbuf, ctypes.c_void_p), 16))),
+                0,
+            )
+            self.assertEqual(obuf.raw, pt_b)
+            self.assertEqual(tbuf.raw, exp_tag)
+            self.assertEqual(funcs[7](ctypes.byref(gcm_key)), 0)
+
+            # 2. AES-128-CBC round-trip (NIST SP 800-38A F.2.1)
+            cbc_k = bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c")
+            cbc_iv = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
+            cbc_pt = bytes.fromhex(
+                "6bc1bee22e409f96e93d7e117393172a"
+                "ae2d8a571e03ac9c9eb76fac45af8e51"
+            )
+            cbc_exp = bytes.fromhex(
+                "7649abac8119b246cee98e9b12e9197d"
+                "5086cb9b507219ee95db113a917678b2"
+            )
+            ck_buf = ctypes.create_string_buffer(cbc_k, len(cbc_k))
+            civ_buf = ctypes.create_string_buffer(cbc_iv, len(cbc_iv))
+            cp_buf = ctypes.create_string_buffer(cbc_pt, len(cbc_pt))
+            co_buf = ctypes.create_string_buffer(len(cbc_pt))
+            cbc_key = _Key(magic=0x4B455930, alg_id=1)
+            cbc_key.u.s.mode = 0  # CHAIN_MODE_CBC
+            cbc_key.u.s.block_size = 16
+            cbc_key.u.s.vector = ctypes.cast(civ_buf, ctypes.c_void_p)
+            cbc_key.u.s.vector_len = 16
+            cbc_key.u.s.secret = ctypes.cast(ck_buf, ctypes.c_void_p)
+            cbc_key.u.s.secret_len = 16
+
+            self.assertEqual(
+                funcs[4](ctypes.byref(_CryptParams(ctypes.pointer(cbc_key), ctypes.cast(cp_buf, ctypes.c_void_p), 32, ctypes.cast(co_buf, ctypes.c_void_p), 32))),
+                0,
+            )
+            self.assertEqual(co_buf.raw, cbc_exp)
+            self.assertEqual(funcs[2](ctypes.byref(cbc_key)), 0)
+            self.assertEqual(
+                funcs[5](ctypes.byref(_CryptParams(ctypes.pointer(cbc_key), ctypes.cast(co_buf, ctypes.c_void_p), 32, ctypes.cast(co_buf, ctypes.c_void_p), 32))),
+                0,
+            )
+            self.assertEqual(co_buf.raw, cbc_pt)
+            self.assertEqual(funcs[7](ctypes.byref(cbc_key)), 0)
+
+            # 3. 3DES-CBC round-trip (ALG_ID_3DES = 0)
+            des3_k = bytes.fromhex("0123456789abcdef23456789abcdef01456789abcdef0123")
+            des3_iv = bytes.fromhex("1234567890abcdef")
+            des3_pt = b"Now is the time for all "
+            dk_buf = ctypes.create_string_buffer(des3_k, 24)
+            div_buf = ctypes.create_string_buffer(des3_iv, 8)
+            dp_buf = ctypes.create_string_buffer(des3_pt, 24)
+            dc_buf = ctypes.create_string_buffer(24)
+            dd_buf = ctypes.create_string_buffer(24)
+            des3_key = _Key(magic=0x4B455930, alg_id=0)
+            des3_key.u.s.mode = 0  # CHAIN_MODE_CBC
+            des3_key.u.s.block_size = 8
+            des3_key.u.s.vector = ctypes.cast(div_buf, ctypes.c_void_p)
+            des3_key.u.s.vector_len = 8
+            des3_key.u.s.secret = ctypes.cast(dk_buf, ctypes.c_void_p)
+            des3_key.u.s.secret_len = 24
+
+            self.assertEqual(
+                funcs[4](ctypes.byref(_CryptParams(ctypes.pointer(des3_key), ctypes.cast(dp_buf, ctypes.c_void_p), 24, ctypes.cast(dc_buf, ctypes.c_void_p), 24))),
+                0,
+            )
+            self.assertNotEqual(dc_buf.raw, des3_pt)
+            self.assertEqual(funcs[2](ctypes.byref(des3_key)), 0)
+            self.assertEqual(
+                funcs[5](ctypes.byref(_CryptParams(ctypes.pointer(des3_key), ctypes.cast(dc_buf, ctypes.c_void_p), 24, ctypes.cast(dd_buf, ctypes.c_void_p), 24))),
+                0,
+            )
+            self.assertEqual(dd_buf.raw, des3_pt)
+            self.assertEqual(funcs[7](ctypes.byref(des3_key)), 0)
+
+            # 4. Lazy GnuTLS RSA sign/verify round-trip
+            rsa_key = _Key(magic=0x4B455930, alg_id=10)  # ALG_ID_RSA
+            rsa_key.u.a.bitlen = 2048
+            gen_st = funcs[8](ctypes.byref(rsa_key))
+            if gen_st == 0:
+                try:
+                    alg_w = "SHA256\0".encode("utf-16le")
+                    alg_buf = ctypes.create_string_buffer(alg_w, len(alg_w))
+                    pad = _Pkcs1Pad(ctypes.cast(alg_buf, ctypes.c_void_p))
+                    digest = ctypes.create_string_buffer(b"\x11" * 32, 32)
+                    sig = ctypes.create_string_buffer(256)
+                    ret_len = ctypes.c_uint32(0)
+                    self.assertEqual(
+                        funcs[12](ctypes.byref(_AsymSignParams(
+                            ctypes.pointer(rsa_key), ctypes.cast(ctypes.byref(pad), ctypes.c_void_p),
+                            ctypes.cast(digest, ctypes.c_void_p), 32,
+                            ctypes.cast(sig, ctypes.c_void_p), 256,
+                            ctypes.pointer(ret_len), 2,  # BCRYPT_PAD_PKCS1
+                        ))),
+                        0,
+                    )
+                    self.assertEqual(ret_len.value, 256)
+                    self.assertEqual(
+                        funcs[13](ctypes.byref(_AsymVerifyParams(
+                            ctypes.pointer(rsa_key), ctypes.cast(ctypes.byref(pad), ctypes.c_void_p),
+                            ctypes.cast(digest, ctypes.c_void_p), 32,
+                            ctypes.cast(sig, ctypes.c_void_p), 256,
+                            2,
+                        ))),
+                        0,
+                    )
+                finally:
+                    self.assertEqual(funcs[14](ctypes.byref(rsa_key)), 0)
+            else:
+                self.assertEqual(gen_st, 0xC000_0135)
+
+            # 5. WoW64 null safety + MAP_32BIT AES-128-CBC round-trip
+            self.assertEqual(wow[2](None), 0xC000_000D)
+            self.assertEqual(wow[4](None), 0xC000_000D)
+            self.assertEqual(wow[5](None), 0xC000_000D)
+            libc = ctypes.CDLL("libc.so.6")
+            libc.mmap.restype = ctypes.c_void_p
+            libc.mmap.argtypes = [
+                ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, ctypes.c_long,
+            ]
+            libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            arena = libc.mmap(None, 4096, 3, 0x62, -1, 0)
+            if arena and arena != ctypes.c_void_p(-1).value and arena + 4096 <= 0x1_0000_0000:
+                try:
+                    class _KS32(ctypes.Structure):
+                        _fields_ = [
+                            ("mode", ctypes.c_uint32),
+                            ("block_size", ctypes.c_uint32),
+                            ("vector", ctypes.c_uint32),
+                            ("vector_len", ctypes.c_uint32),
+                            ("secret", ctypes.c_uint32),
+                            ("secret_len", ctypes.c_uint32),
+                            ("cs", ctypes.c_uint32 * 6),
+                        ]
+
+                    class _Key32(ctypes.Structure):
+                        _fields_ = [
+                            ("magic", ctypes.c_uint32),
+                            ("alg_id", ctypes.c_uint32),
+                            ("private", ctypes.c_uint64 * 3),
+                            ("s", _KS32),
+                        ]
+
+                    class _SymCrypt32(ctypes.Structure):
+                        _fields_ = [
+                            ("key", ctypes.c_uint32),
+                            ("input", ctypes.c_uint32),
+                            ("input_len", ctypes.c_uint32),
+                            ("output", ctypes.c_uint32),
+                            ("output_len", ctypes.c_uint32),
+                        ]
+
+                    w_key_a = arena
+                    w_sec_a = arena + 128
+                    w_iv_a = arena + 160
+                    w_pt_a = arena + 192
+                    w_ct_a = arena + 256
+                    ctypes.memmove(w_sec_a, cbc_k, 16)
+                    ctypes.memmove(w_iv_a, cbc_iv, 16)
+                    ctypes.memmove(w_pt_a, cbc_pt, 32)
+                    wk = _Key32.from_address(w_key_a)
+                    wk.magic = 0x4B455930
+                    wk.alg_id = 1
+                    wk.s.mode = 0
+                    wk.s.block_size = 16
+                    wk.s.vector = w_iv_a
+                    wk.s.vector_len = 16
+                    wk.s.secret = w_sec_a
+                    wk.s.secret_len = 16
+                    self.assertEqual(wow[4](ctypes.byref(_SymCrypt32(w_key_a, w_pt_a, 32, w_ct_a, 32))), 0)
+                    self.assertEqual(ctypes.string_at(w_ct_a, 32), cbc_exp)
+                    self.assertEqual(wow[2](ctypes.c_void_p(w_key_a)), 0)
+                    self.assertEqual(wow[5](ctypes.byref(_SymCrypt32(w_key_a, w_ct_a, 32, w_ct_a, 32))), 0)
+                    self.assertEqual(ctypes.string_at(w_ct_a, 32), cbc_pt)
+                    self.assertEqual(wow[7](ctypes.c_void_p(w_key_a)), 0)
+                finally:
+                    libc.munmap(arena, 4096)
+
+            # 6. Optional libgmp / libgcrypt loader returning None -> STATUS_NOT_SUPPORTED (0xC000_00BB)
+            with tempfile.TemporaryDirectory() as tmp:
+                shim_c = Path(tmp) / "block_opt_libs.c"
+                shim_so = Path(tmp) / "block_opt_libs.so"
+                shim_c.write_text(
+                    r"""#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <string.h>
+void *dlopen(const char *filename, int flags) {
+    static void *(*real_dlopen)(const char *, int) = 0;
+    if (!real_dlopen) real_dlopen = dlsym(RTLD_NEXT, "dlopen");
+    if (filename && (strstr(filename, "libgmp.so") || strstr(filename, "libgcrypt.so")))
+        return 0;
+    return real_dlopen(filename, flags);
+}
+""",
+                    encoding="utf-8",
+                )
+                subprocess.run(
+                    ["clang", "-shared", "-fPIC", str(shim_c), "-ldl", "-o", str(shim_so)],
+                    check=True,
+                )
+                child_code = f"""
+import ctypes, sys
+lib = ctypes.CDLL({str(so_path)!r})
+ENTRY = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
+arr = (ctypes.c_void_p * 18).in_dll(lib, "__wine_unix_call_funcs")
+funcs = [ENTRY(arr[i]) for i in range(18)]
+assert funcs[0](None) == 0
+
+class CS(ctypes.Structure):
+    _fields_ = [("a", ctypes.c_void_p), ("b", ctypes.c_int32), ("c", ctypes.c_int32), ("d", ctypes.c_void_p), ("e", ctypes.c_void_p), ("f", ctypes.c_size_t)]
+class Seed(ctypes.Structure):
+    _fields_ = [("c", ctypes.c_uint32), ("s", ctypes.c_ubyte * 20)]
+class KA(ctypes.Structure):
+    _fields_ = [("bitlen", ctypes.c_uint32), ("curve_id", ctypes.c_uint32), ("flags", ctypes.c_uint32), ("seed", Seed)]
+class KS(ctypes.Structure):
+    _fields_ = [("m", ctypes.c_uint32), ("bs", ctypes.c_uint32), ("v", ctypes.c_void_p), ("vl", ctypes.c_uint32), ("s", ctypes.c_void_p), ("sl", ctypes.c_uint32), ("cs", CS)]
+class KU(ctypes.Union):
+    _fields_ = [("s", KS), ("a", KA)]
+class Key(ctypes.Structure):
+    _fields_ = [("magic", ctypes.c_uint32), ("alg_id", ctypes.c_uint32), ("private", ctypes.c_uint64 * 3), ("u", KU)]
+class EncP(ctypes.Structure):
+    _fields_ = [("key", ctypes.POINTER(Key)), ("inp", ctypes.c_void_p), ("inl", ctypes.c_uint32), ("pad", ctypes.c_void_p), ("out", ctypes.c_void_p), ("outl", ctypes.c_uint32), ("ret", ctypes.POINTER(ctypes.c_uint32)), ("flags", ctypes.c_uint32)]
+class DerP(ctypes.Structure):
+    _fields_ = [("priv", ctypes.POINTER(Key)), ("pub", ctypes.POINTER(Key)), ("out", ctypes.c_void_p), ("outl", ctypes.c_uint32), ("ret", ctypes.POINTER(ctypes.c_uint32))]
+
+# DH generate without libgmp -> STATUS_NOT_SUPPORTED (0xC000_00BB)
+dh = Key(magic=0x4B455930, alg_id=11)
+dh.u.a.bitlen = 1024
+st_dh = funcs[8](ctypes.byref(dh))
+assert st_dh == 0xC000_00BB, f"expected STATUS_NOT_SUPPORTED for DH without libgmp, got {{hex(st_dh)}}"
+
+# RSA BCRYPT_PAD_NONE encrypt without libgcrypt -> STATUS_NOT_SUPPORTED (0xC000_00BB)
+rsa = Key(magic=0x4B455930, alg_id=10)
+rsa.u.a.bitlen = 1024
+if funcs[8](ctypes.byref(rsa)) == 0:
+    try:
+        inp = ctypes.create_string_buffer(128)
+        out = ctypes.create_string_buffer(128)
+        rl = ctypes.c_uint32(0)
+        st_rsa = funcs[10](ctypes.byref(EncP(ctypes.pointer(rsa), ctypes.cast(inp, ctypes.c_void_p), 128, None, ctypes.cast(out, ctypes.c_void_p), 128, ctypes.pointer(rl), 1)))
+        assert st_rsa == 0xC000_00BB, f"expected STATUS_NOT_SUPPORTED for PAD_NONE without libgcrypt, got {{hex(st_rsa)}}"
+    finally:
+        funcs[14](ctypes.byref(rsa))
+
+# ECDH P256 derive without libgcrypt -> STATUS_NOT_SUPPORTED (0xC000_00BB)
+ec1 = Key(magic=0x4B455930, alg_id=13)
+ec1.u.a.bitlen = 256
+ec2 = Key(magic=0x4B455930, alg_id=13)
+ec2.u.a.bitlen = 256
+if funcs[8](ctypes.byref(ec1)) == 0 and funcs[8](ctypes.byref(ec2)) == 0:
+    try:
+        sec = ctypes.create_string_buffer(32)
+        rl = ctypes.c_uint32(0)
+        st_ec = funcs[17](ctypes.byref(DerP(ctypes.pointer(ec1), ctypes.pointer(ec2), ctypes.cast(sec, ctypes.c_void_p), 32, ctypes.pointer(rl))))
+        assert st_ec == 0xC000_00BB, f"expected STATUS_NOT_SUPPORTED for ECDH derive without libgcrypt, got {{hex(st_ec)}}"
+    finally:
+        funcs[14](ctypes.byref(ec1))
+        funcs[14](ctypes.byref(ec2))
+
+assert funcs[1](None) == 0
+"""
+                env = os.environ.copy()
+                env["LD_PRELOAD"] = str(shim_so)
+                subprocess.run([sys.executable, "-c", child_code], env=env, check=True)
+        finally:
+            self.assertEqual(funcs[1](None), 0)
+            self.assertEqual(funcs[1](None), 0)
 
 
 if __name__ == "__main__":

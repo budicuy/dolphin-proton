@@ -485,6 +485,7 @@ unsafe fn secure_zero(ptr: *mut u8, len: usize) {
         unsafe { ptr::write_volatile(ptr.add(i), 0) };
         i += 1;
     }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 #[inline]
@@ -678,7 +679,8 @@ fn pseudo_handle_index(handle: *mut c_void) -> Option<usize> {
         return None;
     }
     let idx = raw >> 4;
-    if idx < PSEUDO_ALGORITHMS.len() {
+    let alg = PSEUDO_ALGORITHMS.get(idx)?;
+    if alg.hdr.magic == MAGIC_ALG {
         Some(idx)
     } else {
         None
@@ -3015,6 +3017,8 @@ pub unsafe extern "system" fn BCryptDeriveKeyCapi(
             if let Some(s) = buf.get_mut(hlen..hlen * 2) {
                 (*hash_obj).ctx.finalize(s);
             }
+            secure_zero(pad1.as_mut_ptr(), pad1.len());
+            secure_zero(pad2.as_mut_ptr(), pad2.len());
         }
     }
     unsafe { ptr::copy_nonoverlapping(buf.as_ptr(), key, keylen as usize) };
@@ -4780,5 +4784,113 @@ mod tests {
             let _ = BCryptCloseAlgorithmProvider(aes_alg, 0);
         }
         unix_abi::set_mock_handler(None);
+    }
+
+    #[test]
+    fn pseudo_algorithms_magic_check_rejects_bogus_and_empty_handles() {
+        let mut rng_buf = [0u8; 8];
+        let mut prop_out = [0u8; 16];
+        let mut prop_len = 0u32;
+        let mut hash_handle: *mut c_void = ptr::null_mut();
+        let mut digest = [0u8; 32];
+        let mut dk = [0u8; 16];
+
+        // Empty slots (hdr.magic == 0): idx 16 (AES_CMAC), 17 (AES_GMAC), 23 (3DES_112_CBC), 31 (DES_CBC), 37 (RC2_CBC)
+        // Out-of-range index: 50 (0x321), huge (0x1000_0001)
+        // Malformed low nibble: 0x003, 0x045
+        for raw in [
+            0x101usize, 0x111, 0x171, 0x1F1, 0x251, 0x321, 0x1000_0001, 0x003, 0x045,
+        ] {
+            let h = raw as *mut c_void;
+            assert_eq!(
+                unsafe { BCryptGenRandom(h, rng_buf.as_mut_ptr(), 8, 0) },
+                STATUS_INVALID_HANDLE,
+                "BCryptGenRandom accepted bogus pseudo-handle {raw:#x}"
+            );
+            assert_eq!(
+                unsafe {
+                    BCryptSetProperty(
+                        h,
+                        w!("ChainingMode"),
+                        w!("ChainingModeCBC") as *mut u8,
+                        32,
+                        0,
+                    )
+                },
+                STATUS_INVALID_HANDLE,
+                "BCryptSetProperty accepted bogus pseudo-handle {raw:#x}"
+            );
+            assert_eq!(
+                unsafe {
+                    BCryptGetProperty(
+                        h,
+                        w!("AlgorithmName"),
+                        prop_out.as_mut_ptr(),
+                        prop_out.len() as u32,
+                        &mut prop_len,
+                        0,
+                    )
+                },
+                STATUS_INVALID_HANDLE,
+                "BCryptGetProperty accepted bogus pseudo-handle {raw:#x}"
+            );
+            assert_eq!(
+                unsafe {
+                    BCryptCreateHash(h, &mut hash_handle, ptr::null_mut(), 0, ptr::null_mut(), 0, 0)
+                },
+                STATUS_INVALID_HANDLE,
+                "BCryptCreateHash accepted bogus pseudo-handle {raw:#x}"
+            );
+            assert_eq!(
+                unsafe {
+                    BCryptHash(
+                        h,
+                        ptr::null_mut(),
+                        0,
+                        rng_buf.as_mut_ptr(),
+                        8,
+                        digest.as_mut_ptr(),
+                        32,
+                    )
+                },
+                STATUS_INVALID_HANDLE,
+                "BCryptHash accepted bogus pseudo-handle {raw:#x}"
+            );
+            assert_eq!(
+                unsafe {
+                    BCryptDeriveKeyPBKDF2(
+                        h,
+                        rng_buf.as_mut_ptr(),
+                        8,
+                        rng_buf.as_mut_ptr(),
+                        8,
+                        1,
+                        dk.as_mut_ptr(),
+                        16,
+                        0,
+                    )
+                },
+                STATUS_INVALID_HANDLE,
+                "BCryptDeriveKeyPBKDF2 accepted bogus pseudo-handle {raw:#x}"
+            );
+        }
+
+        // Valid non-RNG pseudo-handle (SHA256 = 0x41) keeps proper status codes.
+        assert_eq!(
+            unsafe { BCryptGenRandom(BCRYPT_SHA256_ALG_HANDLE, rng_buf.as_mut_ptr(), 8, 0) },
+            STATUS_NOT_IMPLEMENTED
+        );
+        assert_eq!(
+            unsafe {
+                BCryptSetProperty(
+                    BCRYPT_SHA256_ALG_HANDLE,
+                    w!("ChainingMode"),
+                    w!("ChainingModeCBC") as *mut u8,
+                    32,
+                    0,
+                )
+            },
+            STATUS_ACCESS_DENIED
+        );
     }
 }

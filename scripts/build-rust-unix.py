@@ -102,6 +102,13 @@ TARGETS: dict[str, UnixTarget] = {
         expected_funcs=22,
         expected_wow64_funcs=22,
     ),
+    "bcrypt": UnixTarget(
+        name="bcrypt",
+        source="unix/bcrypt/lib.rs",
+        output_name="bcrypt.so",
+        expected_funcs=18,
+        expected_wow64_funcs=18,
+    ),
 }
 
 

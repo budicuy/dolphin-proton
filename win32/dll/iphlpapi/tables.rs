@@ -13,7 +13,8 @@ use crate::{
     ERROR_OUTOFMEMORY, ERROR_PATH_NOT_FOUND, GetLastError, GetProcessHeap, HEAP_ZERO_MEMORY, HeapAlloc, HeapFree,
     ICMP4_DST_UNREACH, ICMP4_ECHO_REPLY, ICMP4_ECHO_REQUEST, ICMP4_MASK_REPLY, ICMP4_MASK_REQUEST,
     ICMP4_PARAM_PROB, ICMP4_REDIRECT, ICMP4_SOURCE_QUENCH, ICMP4_TIME_EXCEEDED,
-    ICMP4_TIMESTAMP_REPLY, ICMP4_TIMESTAMP_REQUEST, IP_ADDRESS_PREFIX, IPPROTO_UDP,
+    ICMP4_TIMESTAMP_REPLY, ICMP4_TIMESTAMP_REQUEST, IF_MAX_STRING_SIZE, IP_ADDRESS_PREFIX,
+    IPPROTO_UDP,
     IfOperStatusUp, K32GetModuleFileNameExW, MAX_PATH, MIB_ANYCASTIPADDRESS_TABLE,
     MIB_ICMP_EX, MIB_IF_OPER_STATUS_NON_OPERATIONAL, MIB_IF_OPER_STATUS_OPERATIONAL,
     MIB_IF_ROW2, MIB_IF_TABLE2, MIB_IFROW, MIB_IFTABLE, MIB_IPADDR_PRIMARY, MIB_IPADDRROW,
@@ -22,7 +23,7 @@ use crate::{
     MIB_IPNET_TABLE2, MIB_IPNET_TYPE_DYNAMIC, MIB_IPNET_TYPE_INVALID, MIB_IPNET_TYPE_OTHER,
     MIB_IPNET_TYPE_STATIC, MIB_IPNETROW, MIB_IPNETTABLE, MIB_IPROUTE_TYPE_DIRECT,
     MIB_IPROUTE_TYPE_INDIRECT, MIB_IPROUTE_TYPE_INVALID, MIB_IPSTATS, MIB_TCP6ROW,
-    MIB_TCP6ROW_OWNER_MODULE, MIB_TCP6ROW_OWNER_PID, MIB_TCP6ROW2, MIB_TCPROW,
+    MIB_TCP6ROW_OWNER_MODULE, MIB_TCP6ROW_OWNER_PID, MIB_TCP6ROW2,
     MIB_TCPROW_OWNER_MODULE, MIB_TCPROW_OWNER_PID, MIB_TCPROW2, MIB_TCPSTATS, MIB_UDP6ROW,
     MIB_UDP6ROW_OWNER_MODULE, MIB_UDP6ROW_OWNER_PID, MIB_UDPROW, MIB_UDPROW_OWNER_MODULE,
     MIB_UDPROW_OWNER_PID, MIB_UDPSTATS, MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
@@ -46,7 +47,7 @@ use crate::{
         ConvertGuidToStringW, ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToIndex,
         ConvertLengthToIpv4Mask, FreeMibTable,
     },
-    closesocket, cmp_u16, cmp_u32, connect, getsockname, heap_alloc, heap_free,
+    closesocket, connect, getsockname, heap_alloc, heap_free,
     if_counted_string_copy, ip_module_id, mem_cmp_bytes, nsi_ip_cmpt_dynamic, nsi_ip_cmpt_rw,
     nsi_ip_forward_rw, nsi_ip_forward_static, nsi_ip_icmpstats_dynamic, nsi_ip_interface_dynamic,
     nsi_ip_interface_key, nsi_ip_interface_rw, nsi_ip_ipstats_dynamic, nsi_ip_ipstats_static,
@@ -60,8 +61,8 @@ use crate::{
 };
 use crate::{
     ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_SUCCESS,
-    MIB_TCP6ROW_OWNER_MODULE as Tcp6ModRow, MIB_TCPROW_OWNER_MODULE as TcpModRow,
-    MibInitialNotification, NET_LUID,
+    MIB_TCP6ROW_OWNER_MODULE as Tcp6ModRow, MIB_TCPROW, MIB_TCPROW_OWNER_MODULE as TcpModRow,
+    MibInitialNotification, NET_LUID, cmp_u16, cmp_u32,
 };
 
 // ---------------------------------------------------------------------------
@@ -116,11 +117,12 @@ unsafe fn if_row_fill(
         (*row).dwOutDiscards = dyn_p.out_discards as u32;
         (*row).dwOutErrors = dyn_p.out_errors as u32;
         (*row).dwOutQLen = 0;
+        let descr_bytes = (stat.descr.Length as usize).min(IF_MAX_STRING_SIZE * 2 + 2);
         let dlen = WideCharToMultiByte(
             CP_ACP,
             0,
             stat.descr.String.as_ptr(),
-            (stat.descr.Length as i32) / 2,
+            (descr_bytes / 2) as i32,
             (*row).bDescr.as_mut_ptr(),
             ((*row).bDescr.len() - 1) as i32,
             ptr::null(),
@@ -739,7 +741,8 @@ pub unsafe extern "system" fn AllocateAndGetIpAddrTableFromStack(
                 break;
             }
             unsafe {
-                let _ = HeapFree(heap, flags, mem as *mut c_void);
+                let _ = HeapFree(heap, 0, mem as *mut c_void);
+                *table = ptr::null_mut();
             }
             if err != ERROR_INSUFFICIENT_BUFFER {
                 break;
@@ -934,7 +937,8 @@ pub unsafe extern "system" fn AllocateAndGetIpForwardTableFromStack(
                 break;
             }
             unsafe {
-                let _ = HeapFree(heap, flags, mem as *mut c_void);
+                let _ = HeapFree(heap, 0, mem as *mut c_void);
+                *table = ptr::null_mut();
             }
             if err != ERROR_INSUFFICIENT_BUFFER {
                 break;
@@ -1058,57 +1062,60 @@ pub unsafe extern "system" fn GetIpForwardTable2(
                 };
                 if err != ERROR_SUCCESS {
                     counts[i] = 0;
+                    break;
                 }
             }
             i += 1;
         }
 
-        let total = (counts[0] as usize).checked_add(counts[1] as usize);
-        let sz_opt = total.and_then(|t| {
-            table_byte_size(
-                offset_of!(MIB_IPFORWARD_TABLE2, Table),
-                size_of::<MIB_IPFORWARD_ROW2>(),
-                t,
-            )
-        });
-        if let Some(sz) = sz_opt {
-            let mem = unsafe { heap_alloc(0, sz) } as *mut MIB_IPFORWARD_TABLE2;
-            if mem.is_null() {
-                err = ERROR_NOT_ENOUGH_MEMORY;
-            } else {
-                unsafe {
-                    *table = mem;
-                    (*mem).NumEntries = counts[0] + counts[1];
-                    let out = (*mem).Table.as_mut_ptr();
-                    let mut j = 0usize;
-                    while j < counts[0] as usize {
-                        forward_row2_fill(
-                            out.add(j),
-                            AF_INET,
-                            keys[0].add(j * ksizes[0]),
-                            &*(rws[0] as *const nsi_ip_forward_rw).add(j),
-                            dyns[0].add(j * dsizes[0]),
-                            &*(stats[0] as *const nsi_ip_forward_static).add(j),
-                        );
-                        j += 1;
-                    }
-                    let base = counts[0] as usize;
-                    let mut j = 0usize;
-                    while j < counts[1] as usize {
-                        forward_row2_fill(
-                            out.add(base + j),
-                            AF_INET6,
-                            keys[1].add(j * ksizes[1]),
-                            &*(rws[1] as *const nsi_ip_forward_rw).add(j),
-                            dyns[1].add(j * dsizes[1]),
-                            &*(stats[1] as *const nsi_ip_forward_static).add(j),
-                        );
-                        j += 1;
+        if err == ERROR_SUCCESS {
+            let total = (counts[0] as usize).checked_add(counts[1] as usize);
+            let sz_opt = total.and_then(|t| {
+                table_byte_size(
+                    offset_of!(MIB_IPFORWARD_TABLE2, Table),
+                    size_of::<MIB_IPFORWARD_ROW2>(),
+                    t,
+                )
+            });
+            if let Some(sz) = sz_opt {
+                let mem = unsafe { heap_alloc(0, sz) } as *mut MIB_IPFORWARD_TABLE2;
+                if mem.is_null() {
+                    err = ERROR_NOT_ENOUGH_MEMORY;
+                } else {
+                    unsafe {
+                        *table = mem;
+                        (*mem).NumEntries = counts[0] + counts[1];
+                        let out = (*mem).Table.as_mut_ptr();
+                        let mut j = 0usize;
+                        while j < counts[0] as usize {
+                            forward_row2_fill(
+                                out.add(j),
+                                AF_INET,
+                                keys[0].add(j * ksizes[0]),
+                                &*(rws[0] as *const nsi_ip_forward_rw).add(j),
+                                dyns[0].add(j * dsizes[0]),
+                                &*(stats[0] as *const nsi_ip_forward_static).add(j),
+                            );
+                            j += 1;
+                        }
+                        let base = counts[0] as usize;
+                        let mut j = 0usize;
+                        while j < counts[1] as usize {
+                            forward_row2_fill(
+                                out.add(base + j),
+                                AF_INET6,
+                                keys[1].add(j * ksizes[1]),
+                                &*(rws[1] as *const nsi_ip_forward_rw).add(j),
+                                dyns[1].add(j * dsizes[1]),
+                                &*(stats[1] as *const nsi_ip_forward_static).add(j),
+                            );
+                            j += 1;
+                        }
                     }
                 }
+            } else {
+                err = ERROR_NOT_ENOUGH_MEMORY;
             }
-        } else {
-            err = ERROR_NOT_ENOUGH_MEMORY;
         }
         let mut i = 0usize;
         while i < 2 {
@@ -1124,6 +1131,12 @@ pub unsafe extern "system" fn GetIpForwardTable2(
         }
         err
     }
+}
+
+/// Returns the CIDR prefix length of a network-byte-order IPv4 subnet mask.
+#[inline]
+pub fn ipv4_mask_prefix_len(mask: u32) -> u32 {
+    u32::from_be(mask).leading_ones()
 }
 
 #[unsafe(no_mangle)]
@@ -1156,12 +1169,7 @@ pub unsafe extern "system" fn GetBestRoute(
                     if row.dwForwardType != MIB_IPROUTE_TYPE_INVALID
                         && (dst_addr & row.dwForwardMask) == (row.dwForwardDest & row.dwForwardMask)
                     {
-                        let mut shifts = 0u32;
-                        let mut m = row.dwForwardMask;
-                        while (m & 1) != 0 {
-                            shifts += 1;
-                            m >>= 1;
-                        }
+                        let shifts = ipv4_mask_prefix_len(row.dwForwardMask);
                         if shifts > matched_bits {
                             matched_bits = shifts;
                             matched_idx = i;
@@ -1403,48 +1411,53 @@ pub unsafe extern "system" fn GetBestRoute2(
             uni_row = ptr::null_mut();
             if src.is_null() && !(v6 && unsafe { (*dst).Ipv6.sin6_addr.is_linklocal() }) {
                 let mut wsa = unsafe { core::mem::zeroed::<WSADATA>() };
-                let _ = unsafe { WSAStartup(0x0202, &mut wsa) };
-                let s = unsafe { socket(af as i32, SOCK_DGRAM, IPPROTO_UDP) };
-                if s != usize::MAX {
-                    let mut dst_addr = unsafe { *dst };
-                    if unsafe { is_addr_unspecified(&dst_addr, v6) } {
-                        if v6 {
-                            dst_addr.Ipv6.sin6_addr.u = [0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-                        } else {
-                            dst_addr.Ipv4.sin_addr.s_addr = 0x0101_0101;
-                        }
-                    }
-                    if unsafe {
-                        connect(
-                            s,
-                            &dst_addr as *const _ as *const u8,
-                            size_of::<SOCKADDR_INET>() as i32,
-                        )
-                    } != -1
-                    {
-                        let mut src_addr = SOCKADDR_INET::default();
-                        let mut len = size_of::<SOCKADDR_INET>() as i32;
-                        if unsafe {
-                            getsockname(s, &mut src_addr as *mut _ as *mut u8, &mut len)
-                        } == 0
-                        {
-                            let found = unsafe {
-                                find_first_matching_unicast(uni, v6, &src_addr, &dst_addr, index)
-                            };
-                            if !found.is_null()
-                                && (index == 0 || unsafe { (*found).InterfaceIndex } == index)
-                            {
-                                uni_row = found;
-                                index = unsafe { (*found).InterfaceIndex };
+                let wsa_ok = unsafe { WSAStartup(0x0202, &mut wsa) } == 0;
+                if wsa_ok {
+                    let s = unsafe { socket(af as i32, SOCK_DGRAM, IPPROTO_UDP) };
+                    if s != usize::MAX {
+                        let mut dst_addr = unsafe { *dst };
+                        if unsafe { is_addr_unspecified(&dst_addr, v6) } {
+                            if v6 {
+                                dst_addr.Ipv6.sin6_addr.u =
+                                    [0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                            } else {
+                                dst_addr.Ipv4.sin_addr.s_addr = 0x0101_0101;
                             }
+                        }
+                        if unsafe {
+                            connect(
+                                s,
+                                &dst_addr as *const _ as *const u8,
+                                size_of::<SOCKADDR_INET>() as i32,
+                            )
+                        } != -1
+                        {
+                            let mut src_addr = SOCKADDR_INET::default();
+                            let mut len = size_of::<SOCKADDR_INET>() as i32;
+                            if unsafe {
+                                getsockname(s, &mut src_addr as *mut _ as *mut u8, &mut len)
+                            } == 0
+                            {
+                                let found = unsafe {
+                                    find_first_matching_unicast(
+                                        uni, v6, &src_addr, &dst_addr, index,
+                                    )
+                                };
+                                if !found.is_null()
+                                    && (index == 0 || unsafe { (*found).InterfaceIndex } == index)
+                                {
+                                    uni_row = found;
+                                    index = unsafe { (*found).InterfaceIndex };
+                                }
+                            }
+                        }
+                        unsafe {
+                            let _ = closesocket(s);
                         }
                     }
                     unsafe {
-                        let _ = closesocket(s);
+                        let _ = WSACleanup();
                     }
-                }
-                unsafe {
-                    let _ = WSACleanup();
                 }
             }
 
@@ -1700,7 +1713,8 @@ pub unsafe extern "system" fn AllocateAndGetIpNetTableFromStack(
                 break;
             }
             unsafe {
-                let _ = HeapFree(heap, flags, mem as *mut c_void);
+                let _ = HeapFree(heap, 0, mem as *mut c_void);
+                *table = ptr::null_mut();
             }
             if err != ERROR_INSUFFICIENT_BUFFER {
                 break;
@@ -1810,54 +1824,57 @@ pub unsafe extern "system" fn GetIpNetTable2(
                 };
                 if err != ERROR_SUCCESS {
                     counts[i] = 0;
+                    break;
                 }
             }
             i += 1;
         }
 
-        let sz_opt = (counts[0] as usize).checked_add(counts[1] as usize).and_then(|t| {
-            table_byte_size(
-                offset_of!(MIB_IPNET_TABLE2, Table),
-                size_of::<MIB_IPNET_ROW2>(),
-                t,
-            )
-        });
-        if let Some(sz) = sz_opt {
-            let mem = unsafe { heap_alloc(0, sz) } as *mut MIB_IPNET_TABLE2;
-            if mem.is_null() {
-                err = ERROR_NOT_ENOUGH_MEMORY;
-            } else {
-                unsafe {
-                    *table = mem;
-                    (*mem).NumEntries = counts[0] + counts[1];
-                    let out = (*mem).Table.as_mut_ptr();
-                    let mut j = 0usize;
-                    while j < counts[0] as usize {
-                        ipnet_row2_fill(
-                            out.add(j),
-                            AF_INET,
-                            keys[0].add(j * ksizes[0]),
-                            &*(rws[0] as *const nsi_ip_neighbour_rw).add(j),
-                            &*(dyns[0] as *const nsi_ip_neighbour_dynamic).add(j),
-                        );
-                        j += 1;
-                    }
-                    let base = counts[0] as usize;
-                    let mut j = 0usize;
-                    while j < counts[1] as usize {
-                        ipnet_row2_fill(
-                            out.add(base + j),
-                            AF_INET6,
-                            keys[1].add(j * ksizes[1]),
-                            &*(rws[1] as *const nsi_ip_neighbour_rw).add(j),
-                            &*(dyns[1] as *const nsi_ip_neighbour_dynamic).add(j),
-                        );
-                        j += 1;
+        if err == ERROR_SUCCESS {
+            let sz_opt = (counts[0] as usize).checked_add(counts[1] as usize).and_then(|t| {
+                table_byte_size(
+                    offset_of!(MIB_IPNET_TABLE2, Table),
+                    size_of::<MIB_IPNET_ROW2>(),
+                    t,
+                )
+            });
+            if let Some(sz) = sz_opt {
+                let mem = unsafe { heap_alloc(0, sz) } as *mut MIB_IPNET_TABLE2;
+                if mem.is_null() {
+                    err = ERROR_NOT_ENOUGH_MEMORY;
+                } else {
+                    unsafe {
+                        *table = mem;
+                        (*mem).NumEntries = counts[0] + counts[1];
+                        let out = (*mem).Table.as_mut_ptr();
+                        let mut j = 0usize;
+                        while j < counts[0] as usize {
+                            ipnet_row2_fill(
+                                out.add(j),
+                                AF_INET,
+                                keys[0].add(j * ksizes[0]),
+                                &*(rws[0] as *const nsi_ip_neighbour_rw).add(j),
+                                &*(dyns[0] as *const nsi_ip_neighbour_dynamic).add(j),
+                            );
+                            j += 1;
+                        }
+                        let base = counts[0] as usize;
+                        let mut j = 0usize;
+                        while j < counts[1] as usize {
+                            ipnet_row2_fill(
+                                out.add(base + j),
+                                AF_INET6,
+                                keys[1].add(j * ksizes[1]),
+                                &*(rws[1] as *const nsi_ip_neighbour_rw).add(j),
+                                &*(dyns[1] as *const nsi_ip_neighbour_dynamic).add(j),
+                            );
+                            j += 1;
+                        }
                     }
                 }
+            } else {
+                err = ERROR_NOT_ENOUGH_MEMORY;
             }
-        } else {
-            err = ERROR_NOT_ENOUGH_MEMORY;
         }
         let mut i = 0usize;
         while i < 2 {
@@ -2408,9 +2425,10 @@ fn tcp_table_layout(family: u16, class: u32) -> Option<(usize, usize)> {
     }
 }
 
-#[cfg(not(test))]
-fn tcp_row_cmp(a: &MIB_TCPROW, b: &MIB_TCPROW) -> i32 {
-    let r = cmp_u16((a.dwLocalAddr as u16).swap_bytes(), (b.dwLocalAddr as u16).swap_bytes());
+/// Compares two IPv4 `MIB_TCPROW` entries by local addr/port, then remote addr/port.
+#[inline]
+pub fn tcp_row_cmp(a: &MIB_TCPROW, b: &MIB_TCPROW) -> i32 {
+    let r = cmp_u32(a.dwLocalAddr.swap_bytes(), b.dwLocalAddr.swap_bytes());
     if r != 0 {
         return r;
     }
@@ -2418,7 +2436,7 @@ fn tcp_row_cmp(a: &MIB_TCPROW, b: &MIB_TCPROW) -> i32 {
     if r != 0 {
         return r;
     }
-    let r = cmp_u16((a.dwRemoteAddr as u16).swap_bytes(), (b.dwRemoteAddr as u16).swap_bytes());
+    let r = cmp_u32(a.dwRemoteAddr.swap_bytes(), b.dwRemoteAddr.swap_bytes());
     if r != 0 {
         return r;
     }
@@ -2903,7 +2921,7 @@ unsafe fn allocate_tcp_table(
             break;
         }
         unsafe {
-            let _ = HeapFree(heap, flags, mem);
+            let _ = HeapFree(heap, 0, mem);
             *table = ptr::null_mut();
         }
         if err != ERROR_INSUFFICIENT_BUFFER {
@@ -3385,7 +3403,7 @@ pub unsafe extern "system" fn AllocateAndGetUdpTableFromStack(
                 break;
             }
             unsafe {
-                let _ = HeapFree(heap, flags, mem);
+                let _ = HeapFree(heap, 0, mem);
                 *table = ptr::null_mut();
             }
             if err != ERROR_INSUFFICIENT_BUFFER {

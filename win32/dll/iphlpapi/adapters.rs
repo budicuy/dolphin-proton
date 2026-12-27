@@ -1,20 +1,18 @@
 //! Adapter enumeration, interface name/LUID/GUID/mask conversions, and DNS/network params.
 
 use core::ffi::c_void;
-#[cfg(not(test))]
 use core::mem::{offset_of, size_of};
 use core::ptr;
 
 #[cfg(not(test))]
 use crate::{
-    AF_INET, AF_INET6, CP_ACP, ComputerNameDnsDomain, ComputerNameDnsHostname, DEVICE_TCPIP_W,
-    DNS_ADDR, DNS_ADDR_ARRAY, DnsConfigDnsServerList, DnsConfigDnsServersIpv4,
-    DnsConfigDnsServersIpv6, DnsConfigDnsServersUnspec, DnsConfigSearchList, DnsQueryConfig,
-    ERROR_BUFFER_OVERFLOW, ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_NOT_SUPPORTED, ERROR_OUTOFMEMORY,
-    GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_INCLUDE_PREFIX,
-    GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_UNICAST, GetComputerNameExA, GetLastError,
-    HEAP_ZERO_MEMORY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HYBRID_NODETYPE,
-    IF_COUNTED_STRING, IF_TYPE_SOFTWARE_LOOPBACK, IN_ADDR, IN6_ADDR, INADDR_ANY,
+    CP_ACP, ComputerNameDnsDomain, ComputerNameDnsHostname, DEVICE_TCPIP_W,
+    DnsConfigDnsServerList, DnsConfigDnsServersIpv4, DnsConfigDnsServersIpv6,
+    DnsConfigDnsServersUnspec, DnsConfigSearchList, DnsQueryConfig, ERROR_BUFFER_OVERFLOW,
+    ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_NOT_SUPPORTED, ERROR_OUTOFMEMORY,
+    GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_INCLUDE_PREFIX, GAA_FLAG_SKIP_DNS_SERVER,
+    GAA_FLAG_SKIP_UNICAST, GetComputerNameExA, GetLastError, HEAP_ZERO_MEMORY, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, HYBRID_NODETYPE, IF_COUNTED_STRING, IF_TYPE_SOFTWARE_LOOPBACK, IN6_ADDR, INADDR_ANY,
     IP_ADAPTER_ADDRESS_DNS_ELIGIBLE, IP_ADAPTER_DNS_SERVER_ADDRESS, IP_ADAPTER_GATEWAY_ADDRESS_LH,
     IP_ADAPTER_INDEX_MAP, IP_ADAPTER_PREFIX, IP_ADAPTER_UNICAST_ADDRESS_LH, IP_ADDR_STRING,
     IP_PER_ADAPTER_INFO, KEY_READ, MAX_ADAPTER_NAME_LENGTH, MAX_DNS_SUFFIX_STRING_LENGTH,
@@ -25,23 +23,24 @@ use crate::{
     NsiAllocateAndGetTable, NsiEnumerateObjectsAllParameters, NsiFreeTable, NsiGetParameter,
     RegCloseKey, RegOpenKeyA, RegOpenKeyExA, RegQueryValueExA, RtlGUIDFromString,
     RtlInitUnicodeString, RtlIpv4AddressToStringA, RtlIpv4StringToAddressA,
-    RtlIpv4StringToAddressExW, RtlIpv6StringToAddressExW, RtlNtStatusToDosError, SOCKADDR_IN,
-    SOCKADDR_INET, UNICODE_STRING, WideCharToMultiByte, cmp_u32, heap_alloc,
-    if_counted_string_copy, ip_module_id, mem_cmp_bytes, nsi_ip_forward_rw,
-    nsi_ip_unicast_dynamic, nsi_ip_unicast_rw, nsi_ip_unicast_static, nsi_ipv4_forward_key,
-    nsi_ipv4_unicast_key, nsi_ipv6_forward_key, nsi_ipv6_unicast_key, nsi_ndis_ifinfo_dynamic,
-    nsi_ndis_ifinfo_rw, nsi_ndis_ifinfo_static, sort_items, strlen_volatile, table_byte_size,
+    RtlIpv4StringToAddressExW, RtlIpv6StringToAddressExW, RtlNtStatusToDosError, SOCKADDR_INET,
+    UNICODE_STRING, WideCharToMultiByte, cmp_u32, heap_alloc, if_counted_string_copy,
+    ip_module_id, mem_cmp_bytes, nsi_ip_forward_rw, nsi_ip_unicast_dynamic, nsi_ip_unicast_rw,
+    nsi_ip_unicast_static, nsi_ipv4_forward_key, nsi_ipv4_unicast_key, nsi_ipv6_forward_key,
+    nsi_ipv6_unicast_key, nsi_ndis_ifinfo_dynamic, nsi_ndis_ifinfo_rw, nsi_ndis_ifinfo_static,
+    sort_items, strlen_volatile, table_byte_size,
     tables::{AllocateAndGetIpAddrTableFromStack, GetBestRoute, GetIpStatistics},
     wcslen_volatile,
 };
 use crate::{
-    CHARS_IN_GUID, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER,
-    ERROR_NOT_ENOUGH_MEMORY, ERROR_SUCCESS, FIXED_INFO, GUID, IF_MAX_STRING_SIZE, IF_TYPE_ATM,
-    IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE1394, IF_TYPE_IEEE80211, IF_TYPE_ISO88025_TOKENRING,
-    IF_TYPE_OTHER, IF_TYPE_PPP, IF_TYPE_SOFTWARE_LOOPBACK as IF_LOOPBACK_TYPE, IF_TYPE_TUNNEL,
-    INADDR_NONE, IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_INFO, IP_INTERFACE_INFO,
-    NET_IF_COMPARTMENT_ID_PRIMARY, NET_LUID, SOCKADDR_IN6, SOCKADDR_IN6_PAIR, format_guid_bytes,
-    heap_free, parse_dec_u16, push_dec_u32,
+    AF_INET, AF_INET6, CHARS_IN_GUID, DNS_ADDR, DNS_ADDR_ARRAY, ERROR_INSUFFICIENT_BUFFER,
+    ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, ERROR_SUCCESS,
+    FIXED_INFO, GUID, IF_MAX_STRING_SIZE, IF_TYPE_ATM, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE1394,
+    IF_TYPE_IEEE80211, IF_TYPE_ISO88025_TOKENRING, IF_TYPE_OTHER, IF_TYPE_PPP,
+    IF_TYPE_SOFTWARE_LOOPBACK as IF_LOOPBACK_TYPE, IF_TYPE_TUNNEL, IN_ADDR, INADDR_NONE,
+    IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_INFO, IP_INTERFACE_INFO, NET_IF_COMPARTMENT_ID_PRIMARY,
+    NET_LUID, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_IN6_PAIR, format_guid_bytes, heap_free,
+    parse_dec_u16, push_dec_u32,
 };
 
 struct NamePrefix {
@@ -424,23 +423,26 @@ pub unsafe extern "system" fn ConvertInterfaceAliasToLuid(
         }
         let mut res = ERROR_INVALID_PARAMETER;
         let byte_len = len.saturating_mul(2);
-        let mut i = 0usize;
-        while i < count as usize {
-            let row = unsafe { &*(data as *const nsi_ndis_ifinfo_rw).add(i) };
-            if row.alias.Length as usize == byte_len
-                && mem_cmp_bytes(
-                    row.alias.String.as_ptr() as *const u8,
-                    alias as *const u8,
-                    byte_len,
-                ) == 0
-            {
-                unsafe {
-                    (*luid).Value = (*(keys as *const NET_LUID).add(i)).Value;
+        let max_alias_bytes = IF_MAX_STRING_SIZE * 2;
+        if byte_len <= max_alias_bytes {
+            let mut i = 0usize;
+            while i < count as usize {
+                let row = unsafe { &*(data as *const nsi_ndis_ifinfo_rw).add(i) };
+                if (row.alias.Length as usize) == byte_len
+                    && mem_cmp_bytes(
+                        row.alias.String.as_ptr() as *const u8,
+                        alias as *const u8,
+                        byte_len,
+                    ) == 0
+                {
+                    unsafe {
+                        (*luid).Value = (*(keys as *const NET_LUID).add(i)).Value;
+                    }
+                    res = ERROR_SUCCESS;
+                    break;
                 }
-                res = ERROR_SUCCESS;
-                break;
+                i += 1;
             }
-            i += 1;
         }
         unsafe {
             NsiFreeTable(
@@ -972,9 +974,12 @@ unsafe fn get_wins_servers(servers: *mut *mut SOCKADDR_INET) -> usize {
     let values: [*const u8; 2] = [b"WinsServer\0".as_ptr(), b"BackupWinsServer\0".as_ptr()];
     let mut addrs = [IN_ADDR::default(); 2];
     let mut count = 0usize;
-    let mut buf = [0u8; 16];
+    let mut buf = [0u8; 17];
     for &val_name in &values {
-        let mut sz = buf.len() as u32;
+        unsafe {
+            ptr::write_bytes(buf.as_mut_ptr(), 0, buf.len());
+        }
+        let mut sz = 16u32;
         if unsafe {
             RegQueryValueExA(
                 key,
@@ -986,6 +991,10 @@ unsafe fn get_wins_servers(servers: *mut *mut SOCKADDR_INET) -> usize {
             )
         } == 0
         {
+            let nul_idx = (sz as usize).min(16);
+            if let Some(slot) = buf.get_mut(nul_idx) {
+                *slot = 0;
+            }
             let mut tmp = IN_ADDR::default();
             if unsafe { RtlIpv4StringToAddressA(buf.as_ptr(), 1, ptr::null_mut(), &mut tmp) } == 0
                 && tmp.s_addr != INADDR_NONE
@@ -1160,11 +1169,13 @@ pub unsafe extern "system" fn GetAdaptersInfo(info: *mut IP_ADAPTER_INFO, size: 
                                     (*cur_info).AdapterName.as_mut_ptr(),
                                     (*cur_info).AdapterName.len() as u32,
                                 );
+                                let descr_bytes =
+                                    (st.descr.Length as usize).min(IF_MAX_STRING_SIZE * 2 + 2);
                                 let len = WideCharToMultiByte(
                                     CP_ACP,
                                     0,
                                     st.descr.String.as_ptr(),
-                                    (st.descr.Length as i32) / 2,
+                                    (descr_bytes / 2) as i32,
                                     (*cur_info).Description.as_mut_ptr(),
                                     ((*cur_info).Description.len() - 1) as i32,
                                     ptr::null(),
@@ -1302,15 +1313,16 @@ unsafe fn get_dns_server_list(
     if !luid.is_null() && unsafe { (*luid).if_type() } == crate::MIB_IF_TYPE_LOOPBACK {
         return ERROR_NO_DATA;
     }
-    let mut stack_buf = [0u8; 16]; // offsetof(IP4_ARRAY, AddrArray[3])
+    let mut stack_buf = [0u32; 4]; // 16 B, 4-byte aligned for IP4_ARRAY (AddrArray[3])
     let mut servers = stack_buf.as_mut_ptr() as *mut crate::IP4_ARRAY;
-    let mut array_len = stack_buf.len() as u32;
+    let mut array_len = (stack_buf.len() * size_of::<u32>()) as u32;
     let mut on_heap = false;
-    let num: usize;
-    let needed: usize;
-    let mut err: u32;
+    let mut num = 0usize;
+    let mut needed = 0usize;
+    let mut err = ERROR_MORE_DATA;
 
-    loop {
+    let mut attempt = 0u32;
+    while attempt < 5 {
         err = unsafe {
             DnsQueryConfig(
                 DnsConfigDnsServerList,
@@ -1360,6 +1372,14 @@ unsafe fn get_dns_server_list(
         }
         servers = next;
         on_heap = true;
+        attempt += 1;
+    }
+
+    if err != ERROR_SUCCESS {
+        if on_heap {
+            unsafe { heap_free(servers as *mut c_void) };
+        }
+        return err;
     }
 
     unsafe {
@@ -1420,12 +1440,21 @@ pub unsafe extern "system" fn GetNetworkParams(info: *mut FIXED_INFO, size: *mut
             let _ = GetComputerNameExA(ComputerNameDnsHostname, (*info).HostName.as_mut_ptr(), &mut n);
             n = (*info).DomainName.len() as u32;
             let _ = GetComputerNameExA(ComputerNameDnsDomain, (*info).DomainName.as_mut_ptr(), &mut n);
-            let _ = get_dns_server_list(
+            let dns_err = get_dns_server_list(
                 ptr::null(),
                 &mut (*info).DnsServerList,
                 info.add(1) as *mut IP_ADDR_STRING,
                 &mut dns_size,
             );
+            if dns_err == ERROR_BUFFER_OVERFLOW {
+                *size = size_of::<FIXED_INFO>()
+                    .saturating_add((dns_size as usize).saturating_sub(size_of::<IP_ADDR_STRING>()))
+                    as u32;
+                return ERROR_BUFFER_OVERFLOW;
+            }
+            if dns_err != ERROR_SUCCESS && dns_err != ERROR_NO_DATA {
+                return dns_err;
+            }
             (*info).CurrentDnsServer = &mut (*info).DnsServerList;
             (*info).NodeType = HYBRID_NODETYPE;
 
@@ -1503,12 +1532,21 @@ pub unsafe extern "system" fn GetPerAdapterInfo(
         }
         unsafe {
             ptr::write_bytes(info as *mut u8, 0, needed);
-            let _ = get_dns_server_list(
+            let dns_err = get_dns_server_list(
                 &luid,
                 &mut (*info).DnsServerList,
                 info.add(1) as *mut IP_ADDR_STRING,
                 &mut dns_size,
             );
+            if dns_err == ERROR_BUFFER_OVERFLOW {
+                *size = size_of::<IP_PER_ADAPTER_INFO>()
+                    .saturating_add((dns_size as usize).saturating_sub(size_of::<IP_ADDR_STRING>()))
+                    as u32;
+                return ERROR_BUFFER_OVERFLOW;
+            }
+            if dns_err != ERROR_SUCCESS && dns_err != ERROR_NO_DATA {
+                return dns_err;
+            }
             (*info).CurrentDnsServer = &mut (*info).DnsServerList;
         }
         ERROR_SUCCESS
@@ -2084,7 +2122,8 @@ unsafe fn dns_info_alloc(
                     attempt += 1;
                 }
                 if err == ERROR_SUCCESS {
-                    let addr_count = ptr::read_unaligned(ptr::addr_of!((*servers).AddrCount)) as usize;
+                    let raw_count = ptr::read_unaligned(ptr::addr_of!((*servers).AddrCount));
+                    let addr_count = dns_addr_count_clamped(raw_count, size as usize);
                     let base_arr = ptr::addr_of!((*servers).AddrArray) as *const DNS_ADDR;
                     let mut next = &mut (*aa).FirstDnsServerAddress as *mut *mut IP_ADAPTER_DNS_SERVER_ADDRESS;
                     let mut i = 0usize;
@@ -2138,7 +2177,7 @@ unsafe fn dns_info_alloc(
             ) == 0
                 && size >= 2
             {
-                let search = heap_alloc(HEAP_ZERO_MEMORY, size as usize) as *mut u16;
+                let search = heap_alloc(HEAP_ZERO_MEMORY, (size as usize).saturating_add(2)) as *mut u16;
                 if !search.is_null() {
                     if DnsQueryConfig(
                         DnsConfigSearchList,
@@ -2209,6 +2248,18 @@ pub unsafe extern "system" fn GetAdaptersAddresses(
             return err;
         }
         let cnt = count as usize;
+        if cnt == 0 {
+            unsafe {
+                NsiFreeTable(
+                    luids as *mut c_void,
+                    rw as *mut c_void,
+                    dyn_p as *mut c_void,
+                    stat as *mut c_void,
+                );
+                *size = 0;
+            }
+            return ERROR_NO_DATA;
+        }
         let str_stride = ((CHARS_IN_GUID + 1) & !1)
             + size_of::<[u16; IF_MAX_STRING_SIZE + 1]>() * 2;
         let Some(alloc_bytes) = cnt.checked_mul(size_of::<IP_ADAPTER_ADDRESSES_LH>() + str_stride) else {
@@ -2330,6 +2381,47 @@ pub unsafe extern "system" fn GetAdaptersAddresses(
     }
 }
 
+/// Clamps `DNS_ADDR_ARRAY.AddrCount` to the number of `DNS_ADDR` records fitting in `buf_size`.
+#[inline]
+pub fn dns_addr_count_clamped(raw_count: u32, buf_size: usize) -> usize {
+    let max_entries = buf_size
+        .saturating_sub(offset_of!(DNS_ADDR_ARRAY, AddrArray))
+        / size_of::<DNS_ADDR>();
+    let raw = raw_count as usize;
+    if raw < max_entries { raw } else { max_entries }
+}
+
+/// Maps an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) to an IPv4 `SOCKADDR_IN`.
+#[inline]
+pub fn map_6to4(a6: &SOCKADDR_IN6) -> Option<SOCKADDR_IN> {
+    if a6.sin6_family != AF_INET6 {
+        return None;
+    }
+    let mut k = 0usize;
+    while k < 10 {
+        if a6.sin6_addr.u[k] != 0 {
+            return None;
+        }
+        k += 1;
+    }
+    if a6.sin6_addr.u[10] != 0xFF || a6.sin6_addr.u[11] != 0xFF {
+        return None;
+    }
+    Some(SOCKADDR_IN {
+        sin_family: AF_INET,
+        sin_port: a6.sin6_port,
+        sin_addr: IN_ADDR {
+            s_addr: u32::from_ne_bytes([
+                a6.sin6_addr.u[12],
+                a6.sin6_addr.u[13],
+                a6.sin6_addr.u[14],
+                a6.sin6_addr.u[15],
+            ]),
+        },
+        sin_zero: [0; 8],
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn CreateSortedAddressPairs(
     src_list: *const SOCKADDR_IN6,
@@ -2356,30 +2448,6 @@ pub unsafe extern "system" fn CreateSortedAddressPairs(
         {
             return ERROR_INVALID_PARAMETER;
         }
-        let map_6to4 = |a6: &SOCKADDR_IN6| -> Option<SOCKADDR_IN> {
-            if a6.sin6_family != AF_INET6 {
-                return None;
-            }
-            let mut k = 0usize;
-            while k < 5 {
-                if a6.sin6_addr.word_ne(k) != 0 {
-                    return None;
-                }
-                k += 1;
-            }
-            if a6.sin6_addr.word_ne(5) != 0xFFFF {
-                return None;
-            }
-            Some(SOCKADDR_IN {
-                sin_family: AF_INET,
-                sin_port: a6.sin6_port,
-                sin_addr: IN_ADDR {
-                    s_addr: ((a6.sin6_addr.word_ne(6) as u32) << 16)
-                        | (a6.sin6_addr.word_ne(7) as u32),
-                },
-                sin_zero: [0; 8],
-            })
-        };
 
         let cnt = dst_count as usize;
         let mut i = 0usize;
@@ -2492,8 +2560,12 @@ pub unsafe extern "system" fn ParseNetworkString(
                     unsafe {
                         (*info).Format = NET_ADDRESS_IPV4;
                         let dst = (*info).Data.as_mut_ptr() as *mut SOCKADDR_IN;
-                        (*dst).sin_addr = addr4;
-                        (*dst).sin_port = 0;
+                        *dst = SOCKADDR_IN {
+                            sin_family: AF_INET,
+                            sin_port: 0,
+                            sin_addr: addr4,
+                            sin_zero: [0; 8],
+                        };
                     }
                 }
                 if !port.is_null() {
@@ -2513,8 +2585,12 @@ pub unsafe extern "system" fn ParseNetworkString(
                     unsafe {
                         (*info).Format = NET_ADDRESS_IPV4;
                         let dst = (*info).Data.as_mut_ptr() as *mut SOCKADDR_IN;
-                        (*dst).sin_addr = addr4;
-                        (*dst).sin_port = tmp_port;
+                        *dst = SOCKADDR_IN {
+                            sin_family: AF_INET,
+                            sin_port: tmp_port,
+                            sin_addr: addr4,
+                            sin_zero: [0; 8],
+                        };
                     }
                 }
                 if !port.is_null() {
@@ -2534,9 +2610,13 @@ pub unsafe extern "system" fn ParseNetworkString(
                     unsafe {
                         (*info).Format = NET_ADDRESS_IPV6;
                         let dst = (*info).Data.as_mut_ptr() as *mut SOCKADDR_IN6;
-                        (*dst).sin6_addr = addr6;
-                        (*dst).sin6_scope_id = scope;
-                        (*dst).sin6_port = 0;
+                        *dst = SOCKADDR_IN6 {
+                            sin6_family: AF_INET6,
+                            sin6_port: 0,
+                            sin6_flowinfo: 0,
+                            sin6_addr: addr6,
+                            sin6_scope_id: scope,
+                        };
                     }
                 }
                 if !port.is_null() {
@@ -2556,9 +2636,13 @@ pub unsafe extern "system" fn ParseNetworkString(
                     unsafe {
                         (*info).Format = NET_ADDRESS_IPV6;
                         let dst = (*info).Data.as_mut_ptr() as *mut SOCKADDR_IN6;
-                        (*dst).sin6_addr = addr6;
-                        (*dst).sin6_scope_id = scope;
-                        (*dst).sin6_port = tmp_port;
+                        *dst = SOCKADDR_IN6 {
+                            sin6_family: AF_INET6,
+                            sin6_port: tmp_port,
+                            sin6_flowinfo: 0,
+                            sin6_addr: addr6,
+                            sin6_scope_id: scope,
+                        };
                     }
                 }
                 if !port.is_null() {

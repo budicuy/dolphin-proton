@@ -290,6 +290,10 @@ unsafe fn icmp_send_echo_impl(
     } else {
         iosb = &mut iosb_local;
         request_event = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+        if request_event.is_null() {
+            unsafe { heap_free(in_buf as *mut c_void) };
+            return STATUS_NO_MEMORY;
+        }
     }
 
     let data = handle as *const IcmpHandleData;
@@ -318,7 +322,9 @@ unsafe fn icmp_send_echo_impl(
             let _ = CloseHandle(request_event);
         }
     }
-    if !ctxt.is_null() && status != STATUS_PENDING {
+    // Under BindIoCompletionCallback, any non-error NTSTATUS (>= 0) queues a completion
+    // packet to the IOCP, so only free `ctxt` synchronously on NT error (< 0).
+    if !ctxt.is_null() && status < 0 {
         unsafe {
             if !(*ctxt).thread.is_null() {
                 let _ = CloseHandle((*ctxt).thread);
@@ -565,7 +571,9 @@ pub unsafe extern "system" fn GetRTTAndHopCount(
         send_buf[1] = 0xAD;
         send_buf[2] = 0xBE;
         send_buf[3] = 0xEF;
-        let mut recv_buf = [0u8; size_of::<ICMP_ECHO_REPLY>() + 0x20];
+        #[repr(C, align(8))]
+        struct AlignedIcmpReplyBuf([u8; size_of::<ICMP_ECHO_REPLY>() + 0x20]);
+        let mut recv_buf = AlignedIcmpReplyBuf([0u8; size_of::<ICMP_ECHO_REPLY>() + 0x20]);
         let mut opts = IP_OPTION_INFORMATION::default();
         let mut ttl = 1u32;
         while ttl <= max_hops && ttl <= 255 {
@@ -577,8 +585,8 @@ pub unsafe extern "system" fn GetRTTAndHopCount(
                     send_buf.as_mut_ptr() as *mut c_void,
                     send_buf.len() as u16,
                     &mut opts,
-                    recv_buf.as_mut_ptr() as *mut c_void,
-                    recv_buf.len() as u32,
+                    recv_buf.0.as_mut_ptr() as *mut c_void,
+                    recv_buf.0.len() as u32,
                     5000,
                 )
             };
@@ -590,7 +598,7 @@ pub unsafe extern "system" fn GetRTTAndHopCount(
                 }
                 break;
             }
-            let reply = recv_buf.as_ptr() as *const ICMP_ECHO_REPLY;
+            let reply = recv_buf.0.as_ptr() as *const ICMP_ECHO_REPLY;
             if unsafe { (*reply).Status } == IP_SUCCESS {
                 unsafe {
                     *hop_count = ttl;

@@ -2581,4 +2581,66 @@ mod tests {
         unsafe { sort_items(arr.as_mut_ptr(), arr.len(), |a, b| cmp_u32(*a, *b)) };
         assert_eq!(arr, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
+
+    #[test]
+    fn test_map_6to4() {
+        let mut a6 = SOCKADDR_IN6::default();
+        a6.sin6_family = AF_INET6;
+        a6.sin6_port = 8080u16.to_be();
+        a6.sin6_addr.u = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 1, 2, 3, 4];
+        let mapped = adapters::map_6to4(&a6).expect("valid v4-mapped v6");
+        assert_eq!(mapped.sin_family, AF_INET);
+        assert_eq!(mapped.sin_port, 8080u16.to_be());
+        assert_eq!(mapped.sin_addr.s_addr, u32::from_ne_bytes([1, 2, 3, 4]));
+
+        a6.sin6_addr.u[0] = 0x20;
+        assert!(adapters::map_6to4(&a6).is_none());
+
+        a6.sin6_addr.u[0] = 0;
+        a6.sin6_family = AF_INET;
+        assert!(adapters::map_6to4(&a6).is_none());
+    }
+
+    #[test]
+    fn test_tcp_row_cmp() {
+        let mk = |la: [u8; 4], lp: u16, ra: [u8; 4], rp: u16| MIB_TCPROW {
+            dwState: 5,
+            dwLocalAddr: u32::from_ne_bytes(la),
+            dwLocalPort: lp.to_be() as u32,
+            dwRemoteAddr: u32::from_ne_bytes(ra),
+            dwRemotePort: rp.to_be() as u32,
+        };
+        // Same high octets, differ in 3rd octet (where low-16-bit comparison fails).
+        let a = mk([10, 0, 1, 2], 443, [192, 0, 2, 1], 1000);
+        let b = mk([10, 0, 2, 2], 443, [192, 0, 2, 1], 1000);
+        assert!(tables::tcp_row_cmp(&a, &b) < 0);
+        assert!(tables::tcp_row_cmp(&b, &a) > 0);
+        // Same local addr & port, differ in remote high octet.
+        let c = mk([10, 0, 1, 2], 443, [192, 0, 3, 1], 1000);
+        assert!(tables::tcp_row_cmp(&a, &c) < 0);
+        assert_eq!(tables::tcp_row_cmp(&a, &a), 0);
+        // Port tie-break.
+        let d = mk([10, 0, 1, 2], 444, [192, 0, 2, 1], 1000);
+        assert!(tables::tcp_row_cmp(&a, &d) < 0);
+    }
+
+    #[test]
+    fn test_ipv4_mask_prefix_len() {
+        assert_eq!(tables::ipv4_mask_prefix_len(0x0000_0000u32.to_be()), 0);
+        assert_eq!(tables::ipv4_mask_prefix_len(0xFF00_0000u32.to_be()), 8);
+        assert_eq!(tables::ipv4_mask_prefix_len(0xFFFF_FF00u32.to_be()), 24);
+        assert_eq!(tables::ipv4_mask_prefix_len(0xFFFF_FF80u32.to_be()), 25);
+        assert_eq!(tables::ipv4_mask_prefix_len(0xFFFF_FFFFu32.to_be()), 32);
+    }
+
+    #[test]
+    fn test_dns_addr_count_clamped() {
+        // Header offset is 32, each DNS_ADDR is 64 B -> 224 B holds exactly 3 entries.
+        let buf_3 = offset_of!(DNS_ADDR_ARRAY, AddrArray) + 3 * size_of::<DNS_ADDR>();
+        assert_eq!(adapters::dns_addr_count_clamped(5, 0), 0);
+        assert_eq!(adapters::dns_addr_count_clamped(5, 16), 0);
+        assert_eq!(adapters::dns_addr_count_clamped(1, buf_3), 1);
+        assert_eq!(adapters::dns_addr_count_clamped(3, buf_3), 3);
+        assert_eq!(adapters::dns_addr_count_clamped(999, buf_3), 3);
+    }
 }

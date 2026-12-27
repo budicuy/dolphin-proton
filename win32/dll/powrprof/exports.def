@@ -1,0 +1,36 @@
+LIBRARY powrprof.dll
+EXPORTS
+    CallNtPowerInformation @1
+    CanUserWritePwrScheme @2
+    DeletePwrScheme=powr_stub_fnf @3
+    EnumPwrSchemes=powr_stub_fnf @4
+    GetActivePwrScheme=powr_stub_fnf @5
+    GetCurrentPowerPolicies @6
+    GetPwrCapabilities @7
+    GetPwrDiskSpindownRange @8
+    IsAdminOverrideActive=powr_stub_false @9
+    IsPwrHibernateAllowed @10
+    IsPwrShutdownAllowed @11
+    IsPwrSuspendAllowed @12
+    PowerDeterminePlatformRole=powr_stub_desktop_role @13
+    PowerDeterminePlatformRoleEx=powr_stub_desktop_role @14
+    PowerEnumerate=powr_stub_unimpl_dword @15
+    PowerGetActiveScheme=powr_stub_unimpl_dword @16
+    PowerSetActiveScheme=powr_stub_success_dword @17
+    PowerReadDCValue=powr_stub_unimpl_dword @18
+    PowerReadFriendlyName=powr_stub_unimpl_dword @19
+    PowerRegisterForEffectivePowerModeNotifications=powr_stub_enotimpl_hr @20
+    PowerRegisterSuspendResumeNotification @21
+    PowerUnregisterSuspendResumeNotification=powr_stub_success_dword @22
+    PowerSettingRegisterNotification @23
+    PowerSettingUnregisterNotification=powr_stub_success_dword @24
+    PowerReadACValueIndex=powr_stub_success_dword @25
+    PowerWriteACValueIndex=powr_stub_success_dword @26
+    ReadGlobalPwrPolicy=powr_stub_fnf @27
+    ReadProcessorPwrScheme=powr_stub_fnf @28
+    ReadPwrScheme=powr_stub_fnf @29
+    SetActivePwrScheme=powr_stub_fnf @30
+    SetSuspendState=powr_stub_true @31
+    WriteGlobalPwrPolicy=powr_stub_write_unimpl @32
+    WriteProcessorPwrScheme=powr_stub_write_unimpl @33
+    WritePwrScheme=powr_stub_write_unimpl @34

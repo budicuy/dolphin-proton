@@ -512,6 +512,36 @@ class RustPeTests(unittest.TestCase):
             },
         )
 
+    def test_phase1a_core1_dlls(self) -> None:
+        baseline_win = MAIN_REPO_ROOT / "dist/dolphin-proton-0.3.0/files/lib/wine/x86_64-windows"
+        specs = {
+            "atlthunk.dll": ({"kernel32.dll"}, 4),
+            "nsi.dll": ({"kernel32.dll"}, 26),
+            "dwmapi.dll": ({"kernel32.dll", "ntdll.dll", "user32.dll"}, 84),
+            "powrprof.dll": ({"advapi32.dll", "kernel32.dll", "ntdll.dll"}, 34),
+            "cryptbase.dll": ({"kernel32.dll", "ntdll.dll"}, 11),
+        }
+        for dll_name, (allowed_dlls, expected_count) in specs.items():
+            with self.subTest(dll=dll_name):
+                path = self.out_dir / dll_name
+                self.assertTrue(path.is_file(), f"missing {dll_name}")
+                self.assertLess(path.stat().st_size, 24 * 1024)
+                machine, opt_magic, pe_off, sig = _parse_pe_header(path)
+                self.assertEqual((machine, opt_magic, sig), (0x8664, 0x020B, WINE_BUILTIN_SIG))
+                self.assertGreaterEqual(pe_off, 0x60)
+                imports = _parse_imports(self.readobj, path)
+                self.assertNotIn("ucrtbase.dll", imports)
+                self.assertNotIn("msvcrt.dll", imports)
+                self.assertTrue(set(imports.keys()).issubset(allowed_dlls), imports.keys())
+                exports = _parse_exports(self.readobj, path)
+                self.assertEqual(len(exports), expected_count)
+                if (baseline_win / dll_name).is_file():
+                    base_exps = _parse_exports(self.readobj, baseline_win / dll_name)
+                    self.assertEqual(
+                        [(o, n) for o, n, _ in exports],
+                        [(o, n) for o, n, _ in base_exps],
+                    )
+
     def test_builtin_signature_and_exports_survive_llvm_strip(self) -> None:
         strip_bin = _find_llvm_tool("llvm-strip")
         if not strip_bin:
@@ -553,6 +583,11 @@ class RustPeTests(unittest.TestCase):
                 ("bcryptprimitives.dll", 1),
                 ("msimg32.dll", 5),
                 ("avrt.dll", 14),
+                ("atlthunk.dll", 4),
+                ("nsi.dll", 26),
+                ("dwmapi.dll", 84),
+                ("powrprof.dll", 34),
+                ("cryptbase.dll", 11),
                 ("opengl32.dll", 361),
                 ("wined3d.dll", 371),
             ):

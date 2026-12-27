@@ -1,0 +1,28 @@
+LIBRARY nsi.dll
+EXPORTS
+    NsiAllocateAndGetPersistentDataWithMaskTable=nsi_stub_unimpl @1
+    NsiAllocateAndGetTable @2
+    NsiCancelChangeNotification @3
+    NsiDeregisterChangeNotification=nsi_stub_unimpl @4
+    NsiDeregisterChangeNotificationEx=nsi_stub_unimpl @5
+    NsiEnumerateObjectsAllParameters @6
+    NsiEnumerateObjectsAllParametersEx @7
+    NsiEnumerateObjectsAllPersistentParametersWithMask=nsi_stub_unimpl @8
+    NsiFreePersistentDataWithMaskTable=nsi_stub_unimpl @9
+    NsiFreeTable @10
+    NsiGetAllParameters @11
+    NsiGetAllParametersEx @12
+    NsiGetAllPersistentParametersWithMask=nsi_stub_unimpl @13
+    NsiObjectSecurity=nsi_stub_unimpl @14
+    NsiGetParameter @15
+    NsiGetParameterEx @16
+    NsiRegisterChangeNotification=nsi_stub_unimpl @17
+    NsiRegisterChangeNotificationEx=nsi_stub_unimpl @18
+    NsiRequestChangeNotification @19
+    NsiRequestChangeNotificationEx @20
+    NsiSetAllParameters=nsi_stub_unimpl @21
+    NsiSetAllParametersEx=nsi_stub_unimpl @22
+    NsiSetAllPersistentParametersWithMask=nsi_stub_unimpl @23
+    NsiSetObjectSecurity=nsi_stub_unimpl @24
+    NsiSetParameter=nsi_stub_unimpl @25
+    NsiSetParameterEx=nsi_stub_unimpl @26

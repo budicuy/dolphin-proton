@@ -1,0 +1,7 @@
+LIBRARY user32.dll
+EXPORTS
+    IsWindow
+    GetWindowLongW
+    GetWindowRect
+    SetThreadDpiAwarenessContext
+    EnumDisplaySettingsExW

@@ -13,10 +13,10 @@
 ## Posisi Baseline Saat Ini (`exp/phase2-rust-unixlib` @ `4b9cc32`, pasca Fase 2 Selesai — menunggu merge)
 
 ### Sudah 100% Native Rust / Non-Wine (Selesai)
-- [x] `proton` CLI runner (`target/release/dolphin-proton`), cold prefix bootstrapper (`seed.bin.zlib`, `316,7 KiB` / `324,302 B`, default `DOLPHIN_PROTON_GENERATE_SEED=1`, 0 panggilan `wineboot.exe`)
+- [x] `proton` CLI runner (`target/release/dolphin-proton`), cold prefix bootstrapper (`seed.bin.zlib`, `316,8 KiB` / `324,434 B`, default `DOLPHIN_PROTON_GENERATE_SEED=1`, 0 panggilan `wineboot.exe`)
 - [x] 3 Win32 PE64 game bridges di `files/bin/win32/` (`dolphin-endfield-bridge.exe`, `dolphin-silver-palace-bridge.exe`, `dolphin-xxmi-bridge.exe`) + `steam.exe` shim
 - [x] **59 PE64 Rust `#![no_std]` (`0,49 MiB` / `516,096 B` stripped; `58` `.dll`/`.ax` + `steam.exe`):** `wined3d`, `opengl32`, `version`, `xinput1_3`, `xinput1_4`, `xinput9_1_0`, `xinputuap`, `msxml3`, `msxml6`, `oledb32`, `msdaps`, `msisip`, `mfh264enc`, `l3codecx`, `mfwmaaec`, `wmvdecod`, `wmadmod`, `mfasfsrcsnk`, `avicap32`, `difxapi`, `sensapi`, `wevtsvc`, `icmp`, `normaliz`, `security`, `sfc`, `wmi`, `usp10`, `lz32`, `shfolder`, `iprop`, `psapi`, `audioses`, `mferror`, `bcryptprimitives`, `msimg32`, `avrt`, `atlthunk`, `nsi`, `dwmapi`, `powrprof`, `cryptbase`, `userenv`, `wtsapi32`, `hid`, `pdh`, `d2d1`, `evr`, `cryptui`, `wldap32`, `mscms`, `dsound`, `cfgmgr32`, `propsys`, `bcrypt`, `iphlpapi`, `winmm`, `shlwapi` *(+ `steam.exe`)*
-- [x] **15 ELF Unixlib Rust `#![no_std]` (`359,528 B` / `351,1 KiB`, `DT_NEEDED <= {libc.so.6}`, max `GLIBC <= 2.34`):** `crypt32.so`, `dnsapi.so`, `ws2_32.so`, `winspool.so`, `amd_ags_x64.so`, `msv1_0.so`, `mmdevapi.so`, `wineusb.so`, `dwrite.so`, `mountmgr.so`, `secur32.so`, `bcrypt.so`, `nsiproxy.so`, `winebus.so`, `winepipewire.so` *(`winepulse.so` & `winealsa.so` dihapus permanen)*
+- [x] **15 ELF Unixlib Rust `#![no_std]` (`361,480 B` / `353,0 KiB`, `DT_NEEDED <= {libc.so.6}`, max `GLIBC <= 2.34`):** `crypt32.so`, `dnsapi.so`, `ws2_32.so`, `winspool.so`, `amd_ags_x64.so`, `msv1_0.so`, `mmdevapi.so`, `wineusb.so`, `dwrite.so`, `mountmgr.so`, `secur32.so`, `bcrypt.so`, `nsiproxy.so`, `winebus.so`, `winepipewire.so` *(`winepulse.so` & `winealsa.so` dihapus permanen)*
 - [x] **32 PE32 WoW64 stubs export-exact (`0,53 MiB`)** dari generator Python murni (`scripts/shrink-wow64-stubs.py`; 0 binary C Wine 32-bit tersisa)
 - [x] **`dolphin-wineserver` Fondasi + Wave 2 (`561 KiB`, opt-in `DOLPHIN_PROTON_RUST_WINESERVER=1`):** codegen 312 opcode / proto v932, wrapper `/dev/ntsync`, proxy `poll()`, engine Registry penuh (13 Registry + 8 handle opcodes), fix Yama `-f` foreground child — **14/14 E2E PASS**
 
@@ -24,11 +24,11 @@
 | Direktori | File Wine Tersisa | Ukuran | Catatan |
 |---|---:|---:|---|
 | `files/bin/` | 2 | `0,93 MiB` | `wineserver` (`939,2 KiB`), `wine` (`9,9 KiB`) |
-| `files/lib/wine/x86_64-unix/` | 10 *(25 total incl. 15 Rust)* | `4,47 MiB` *(C Wine only; `5,042,264 B` total)* | 6 `.so` (`ntdll.so`, `win32u.so`, `winevulkan.so`, `winewayland.so`, `winex11.so`, `winegstreamer.so`) + 4 loader (`wine`, `wine64`, `wine-preloader`, `wine64-preloader`) |
+| `files/lib/wine/x86_64-unix/` | 10 *(25 total incl. 15 Rust)* | `4,47 MiB` *(C Wine only; `5,044,216 B` total)* | 6 `.so` (`ntdll.so`, `win32u.so`, `winevulkan.so`, `winewayland.so`, `winex11.so`, `winegstreamer.so`) + 4 loader (`wine`, `wine64`, `wine-preloader`, `wine64-preloader`) |
 | `files/lib/wine/x86_64-windows/` | 224 *(283 total incl. 59 Rust)* | `38,30 MiB` | 179 `.dll` (+58 Rust incl. `l3codecx.ax`), 17 `.exe` (+`steam.exe`), 20 `.sys`, 4 `.drv`, 2 `.tlb`, 1 `.cpl`, 0 `.ocx`, 0 `.com` |
 | `files/share/wine/` | 81 | `6,66 MiB` | 24 NLS (`5,81 MiB`), 56 fonts (`791,9 KiB`), 0 winmd, `wine.inf` (tersinkronisasi) |
 
-*(Total runner unpacked terukur: **`102,141,972 B` / `97,41 MiB`**, termasuk `seed.bin.zlib` `324,302 B` — turun `-21,87 MiB` dari baseline `f92ad4c`; arsip `.tar.zst`: **`25,939,376 B` / `24,74 MiB`**; `shell32.dll`: `1,265,664 B`; `i386-windows`: `32` stubs / `557,568 B`; laporan lengkap: `docs/phase1-full-report.md` & `docs/phase2-full-report.md`.)*
+*(Total runner unpacked terukur: **`102,144,056 B` / `97,41 MiB`**, termasuk `seed.bin.zlib` `324,434 B` — turun `-21,87 MiB` dari baseline `f92ad4c`; arsip `.tar.zst`: **`25,943,022 B` / `24,74 MiB`**; `shell32.dll`: `1,265,664 B`; `i386-windows`: `32` stubs / `557,568 B`; laporan lengkap: `docs/phase1-full-report.md` & `docs/phase2-full-report.md`.)*
 
 *(Komponen non-Wine terpisah yang tidak termasuk target penghapusan Wine: DXVK `7,82 MiB`, VKD3D-Proton `5,47 MiB`, NVAPI `1,66 MiB`, ICU 68.2 `14,50 MiB`, GStreamer fallback `15,60 MiB` — opsi pengurangan GStreamer tercatat di Fase 4B.)*
 
@@ -106,9 +106,9 @@
 - [x] **`winebus.so` (`88,152 B → 39,120 B`, `-55,6%`, `GLIBC 2.14`) — zero `libudev`/SDL2:** `hidraw`→`evdev` Rust + Xbox/DS4/DS5/Switch Pro + `FF_RUMBLE`
 
 ### 2C — Audio Low-Latency (`65–122 KiB`, buang 3 `.so` sekaligus)
-- [x] Backend **`winepipewire.so` (`124,624 B → 81,728 B`, `GLIBC 2.34`)** — `39/39` funcs, PipeWire `>= 1.2.0` probe + SPSC ring-buffer lock-free + Pulse/ALSA render-only fallback + empty MIDI stub + `FutexMutex`/`SigQuitGuard`
+- [x] Backend **`winepipewire.so` (`124,624 B → 83,680 B`, `GLIBC 2.34`)** — `39/39` funcs, PipeWire `>= 1.2.0` probe + `PW_STREAM_FLAG_RT_PROCESS` (`RLIMIT_RTTIME` guard) + clock-steered `TimerGrid` (`pw_stream_get_time_n`) + decoupled `held_bytes` / `2×` SPSC ring + Pulse/ALSA render-only fallback + empty MIDI stub + `FutexMutex`/`SigQuitGuard`
 - [x] **Dibuang permanen** `winepulse.so` (`86,640 B`) & `winealsa.so` (`66,576 B`) via Wine `v15` (`--without-pulse --without-alsa`)
-- [x] **Laporan lengkap Fase 2:** `docs/phase2-full-report.md` (`14` C `.so` dieliminasi, `620,544 B → 328,192 B`, `-47,1%`, E2E `14/14` + WuWa 5 menit `304.7s PASS` + `wuwa,hsr` sanity `4b9cc32 PASS`)
+- [x] **Laporan lengkap Fase 2:** `docs/phase2-full-report.md` (`14` C `.so` dieliminasi, `620,544 B → 330,144 B`, `-46,8%`, E2E `14/14` + WuWa 5 menit `304.7s PASS` + `wuwa,hsr` audio-fix sanity `PASS`)
 
 ---
 

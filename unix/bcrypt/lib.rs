@@ -263,32 +263,97 @@ unsafe fn sym_crypt(
     let in_place = input == output;
     let cipher = unsafe { &mut *ptr };
 
-    // Handle AES-GCM in-place vs disjoint cleanly without aliasing `&[u8]` and `&mut [u8]`.
+    // Handle AES-GCM via ptr::copy + in-place so arbitrary overlap is UB-free.
     if let SymCipher::AesGcm(gcm) = cipher {
         if len == 0 {
             return STATUS_SUCCESS;
         }
-        if in_place {
-            let buf = unsafe { slice::from_raw_parts_mut(output, len) };
-            if encrypt {
-                gcm.encrypt_in_place(buf);
-            } else {
-                gcm.decrypt_in_place(buf);
+        if !in_place {
+            unsafe { ptr::copy(input, output, len) };
+        }
+        let buf = unsafe { slice::from_raw_parts_mut(output, len) };
+        if encrypt {
+            gcm.encrypt_in_place(buf);
+        } else {
+            gcm.decrypt_in_place(buf);
+        }
+        return STATUS_SUCCESS;
+    }
+
+    // Handle AES-CCM single-shot before touching `output` or creating `buf`.
+    if let SymCipher::AesCcm {
+        key: kb,
+        key_len,
+        nonce,
+        nonce_len,
+        aad,
+        aad_len,
+        tag,
+        has_tag,
+    } = cipher
+    {
+        if *has_tag {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let tmp = if len > 0 {
+            let t = unsafe { calloc(1, len) }.cast::<u8>();
+            if t.is_null() {
+                return STATUS_NO_MEMORY;
             }
+            unsafe { ptr::copy_nonoverlapping(input, t, len) };
+            t
+        } else {
+            ptr::null_mut()
+        };
+        let src = if len == 0 {
+            &[][..]
+        } else {
+            unsafe { slice::from_raw_parts(tmp, len) }
+        };
+        let dst = if len == 0 {
+            &mut [][..]
+        } else {
+            unsafe { slice::from_raw_parts_mut(output, len) }
+        };
+        let ok = if encrypt {
+            aes_ccm_encrypt(
+                &kb[..*key_len],
+                &nonce[..*nonce_len],
+                &aad[..*aad_len],
+                src,
+                dst,
+                tag,
+            )
+        } else {
+            aes_ccm_decrypt(
+                &kb[..*key_len],
+                &nonce[..*nonce_len],
+                &aad[..*aad_len],
+                src,
+                dst,
+                tag,
+            )
+        };
+        if !tmp.is_null() {
+            zeroize_bytes(unsafe { slice::from_raw_parts_mut(tmp, len) });
+            unsafe { free(tmp.cast::<c_void>()) };
+        }
+        if ok {
+            *has_tag = true;
             return STATUS_SUCCESS;
         }
-        let src = unsafe { slice::from_raw_parts(input, len) };
-        let dst = unsafe { slice::from_raw_parts_mut(output, len) };
-        let ok = if encrypt {
-            gcm.encrypt(src, dst)
-        } else {
-            gcm.decrypt(src, dst)
-        };
-        return if ok {
-            STATUS_SUCCESS
-        } else {
-            STATUS_INVALID_PARAMETER
-        };
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    // Validate block alignment before copying into `output` so rejected calls leave it untouched.
+    match cipher {
+        SymCipher::AesEcb(_) | SymCipher::AesCbc { .. } if len % 16 != 0 => {
+            return STATUS_INVALID_PARAMETER;
+        }
+        SymCipher::Des3Cbc { .. } if len % 8 != 0 => {
+            return STATUS_INVALID_PARAMETER;
+        }
+        _ => {}
     }
 
     // For block/stream modes, copy into output first when disjoint or operate directly in-place.
@@ -302,9 +367,6 @@ unsafe fn sym_crypt(
     };
     match cipher {
         SymCipher::AesEcb(aes) => {
-            if len % 16 != 0 {
-                return STATUS_INVALID_PARAMETER;
-            }
             let mut blk = [0u8; 16];
             let mut out_b = [0u8; 16];
             let mut off = 0usize;
@@ -323,9 +385,6 @@ unsafe fn sym_crypt(
             STATUS_SUCCESS
         }
         SymCipher::AesCbc { key: aes, iv } => {
-            if len % 16 != 0 {
-                return STATUS_INVALID_PARAMETER;
-            }
             let mut blk = [0u8; 16];
             let mut out_b = [0u8; 16];
             let mut off = 0usize;
@@ -364,9 +423,6 @@ unsafe fn sym_crypt(
             STATUS_SUCCESS
         }
         SymCipher::Des3Cbc { key: d3, iv } => {
-            if len % 8 != 0 {
-                return STATUS_INVALID_PARAMETER;
-            }
             let mut blk = [0u8; 8];
             let mut out_b = [0u8; 8];
             let mut off = 0usize;
@@ -391,68 +447,7 @@ unsafe fn sym_crypt(
             zeroize_bytes(&mut out_b);
             STATUS_SUCCESS
         }
-        SymCipher::AesCcm {
-            key: kb,
-            key_len,
-            nonce,
-            nonce_len,
-            aad,
-            aad_len,
-            tag,
-            has_tag,
-        } => {
-            let mut out_copy = if len == 0 {
-                &mut [][..]
-            } else {
-                unsafe { slice::from_raw_parts_mut(output, len) }
-            };
-            // `buf` and `out_copy` would alias if we held both; re-read via temp stack or heap.
-            let tmp = if len > 0 {
-                let t = unsafe { calloc(1, len) }.cast::<u8>();
-                if t.is_null() {
-                    return STATUS_NO_MEMORY;
-                }
-                unsafe { ptr::copy_nonoverlapping(out_copy.as_ptr(), t, len) };
-                t
-            } else {
-                ptr::null_mut()
-            };
-            let src = if len == 0 {
-                &[][..]
-            } else {
-                unsafe { slice::from_raw_parts(tmp, len) }
-            };
-            let ok = if encrypt {
-                aes_ccm_encrypt(
-                    &kb[..*key_len],
-                    &nonce[..*nonce_len],
-                    &aad[..*aad_len],
-                    src,
-                    &mut out_copy,
-                    tag,
-                )
-            } else {
-                aes_ccm_decrypt(
-                    &kb[..*key_len],
-                    &nonce[..*nonce_len],
-                    &aad[..*aad_len],
-                    src,
-                    &mut out_copy,
-                    tag,
-                )
-            };
-            if !tmp.is_null() {
-                zeroize_bytes(unsafe { slice::from_raw_parts_mut(tmp, len) });
-                unsafe { free(tmp.cast::<c_void>()) };
-            }
-            *has_tag = ok;
-            if ok {
-                STATUS_SUCCESS
-            } else {
-                STATUS_INVALID_PARAMETER
-            }
-        }
-        SymCipher::AesGcm(_) => STATUS_SUCCESS,
+        SymCipher::AesGcm(_) | SymCipher::AesCcm { .. } => STATUS_SUCCESS,
     }
 }
 
@@ -495,7 +490,10 @@ unsafe extern "C" fn key_symmetric_get_tag(args: *mut c_void) -> NtStatus {
             }
         }
         SymCipher::AesCcm { tag, has_tag, .. } if *has_tag => {
-            out.copy_from_slice(&tag[..out.len()]);
+            if p.len != 16 {
+                return STATUS_NOT_SUPPORTED;
+            }
+            out.copy_from_slice(tag);
             STATUS_SUCCESS
         }
         _ => STATUS_NOT_SUPPORTED,

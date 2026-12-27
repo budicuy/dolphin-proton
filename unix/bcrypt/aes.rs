@@ -805,6 +805,10 @@ pub fn aes_ccm_encrypt_with_backend(
     if !valid_ccm_params(nonce.len(), tag.len()) || ciphertext.len() < plaintext.len() {
         return false;
     }
+    let l = 15 - nonce.len();
+    if l < 8 && (plaintext.len() as u64) >= (1u64 << (l * 8)) {
+        return false;
+    }
     let Some(aes) = AesKey::new_with_backend(key, use_ni) else {
         return false;
     };
@@ -857,6 +861,10 @@ pub fn aes_ccm_decrypt_with_backend(
     use_ni: bool,
 ) -> bool {
     if !valid_ccm_params(nonce.len(), tag.len()) || plaintext.len() < ciphertext.len() {
+        return false;
+    }
+    let l = 15 - nonce.len();
+    if l < 8 && (ciphertext.len() as u64) >= (1u64 << (l * 8)) {
         return false;
     }
     let Some(aes) = AesKey::new_with_backend(key, use_ni) else {
@@ -1260,5 +1268,49 @@ mod tests {
                 assert!(unwrapped.iter().all(|&b| b == 0));
             }
         }
+    }
+
+    #[test]
+    fn ccm_rejects_oversized_payload() {
+        let key = [0x42u8; 16];
+        let nonce = [0x11u8; 13]; // L = 15 - 13 = 2 -> max payload length is 65535
+        let aad = [0xAAu8; 8];
+        let oversized = vec![0x55u8; 65536];
+        let mut out = vec![0u8; 65536];
+        let mut tag = [0u8; 16];
+
+        for use_ni in [false, true] {
+            if use_ni && !aes_ni::has_aes_pclmul() {
+                continue;
+            }
+            assert!(!aes_ccm_encrypt_with_backend(
+                &key,
+                &nonce,
+                &aad,
+                &oversized,
+                &mut out,
+                &mut tag,
+                use_ni,
+            ));
+            assert!(!aes_ccm_decrypt_with_backend(
+                &key,
+                &nonce,
+                &aad,
+                &oversized,
+                &mut out,
+                &mut tag,
+                use_ni,
+            ));
+        }
+
+        // Exact boundary (2^16 - 1 = 65535) must still succeed.
+        let max_pt = &oversized[..65535];
+        let mut ct = vec![0u8; 65535];
+        let mut dec = vec![0u8; 65535];
+        let mut dtag = [0u8; 16];
+        assert!(aes_ccm_encrypt_with_backend(&key, &nonce, &aad, max_pt, &mut ct, &mut tag, false));
+        assert!(aes_ccm_decrypt_with_backend(&key, &nonce, &aad, &ct, &mut dec, &mut dtag, false));
+        assert_eq!(dec.as_slice(), max_pt);
+        assert_eq!(dtag, tag);
     }
 }

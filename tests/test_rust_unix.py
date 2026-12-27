@@ -2319,6 +2319,15 @@ pub extern "C" fn probe_nt_fns_present() -> usize {{
                 ("flags", ctypes.c_uint32),
             ]
 
+        class _AsymDeriveParams(ctypes.Structure):
+            _fields_ = [
+                ("privkey", ctypes.POINTER(_Key)),
+                ("pubkey", ctypes.POINTER(_Key)),
+                ("output", ctypes.c_void_p),
+                ("output_len", ctypes.c_uint32),
+                ("ret_len", ctypes.POINTER(ctypes.c_uint32)),
+            ]
+
         class _Pkcs1Pad(ctypes.Structure):
             _fields_ = [("pszAlgId", ctypes.c_void_p)]
 
@@ -2396,6 +2405,64 @@ pub extern "C" fn probe_nt_fns_present() -> usize {{
             self.assertEqual(tbuf.raw, exp_tag)
             self.assertEqual(funcs[7](ctypes.byref(gcm_key)), 0)
 
+            # 1b. AES-128-GCM partially overlapping input/output buffers
+            ov_buf = ctypes.create_string_buffer(pt_b + b"\x00", len(pt_b) + 1)
+            ov_in = ctypes.cast(ov_buf, ctypes.c_void_p).value
+            ov_out = ov_in + 1
+            self.assertEqual(
+                funcs[3](ctypes.byref(_SetAuthParams(ctypes.pointer(gcm_key), ctypes.cast(abuf, ctypes.c_void_p), len(aad_b)))),
+                0,
+            )
+            self.assertEqual(
+                funcs[4](ctypes.byref(_CryptParams(ctypes.pointer(gcm_key), ov_in, len(pt_b), ov_out, len(pt_b)))),
+                0,
+            )
+            self.assertEqual(
+                funcs[6](ctypes.byref(_GetTagParams(ctypes.pointer(gcm_key), ctypes.cast(tbuf, ctypes.c_void_p), 16))),
+                0,
+            )
+            self.assertEqual(ctypes.string_at(ov_out, len(pt_b)), exp_ct)
+            self.assertEqual(tbuf.raw, exp_tag)
+            self.assertEqual(funcs[7](ctypes.byref(gcm_key)), 0)
+
+            # 1c. AES-128-CCM get_tag rejects len != 16 and rejects repeated sym_crypt call
+            ccm_nonce = bytes.fromhex("00000003020100a0a1a2a3a4a5")
+            ccm_aad = bytes.fromhex("0001020304050607")
+            ccm_pt = b"CCM single-shot!"
+            ccm_nbuf = ctypes.create_string_buffer(ccm_nonce, len(ccm_nonce))
+            ccm_abuf = ctypes.create_string_buffer(ccm_aad, len(ccm_aad))
+            ccm_pbuf = ctypes.create_string_buffer(ccm_pt, len(ccm_pt))
+            ccm_cbuf = ctypes.create_string_buffer(len(ccm_pt))
+            ccm_tbuf = ctypes.create_string_buffer(16)
+            ccm_key = _Key(magic=0x4B455930, alg_id=1)  # ALG_ID_AES
+            ccm_key.u.s.mode = 3  # CHAIN_MODE_CCM
+            ccm_key.u.s.block_size = 16
+            ccm_key.u.s.vector = ctypes.cast(ccm_nbuf, ctypes.c_void_p)
+            ccm_key.u.s.vector_len = len(ccm_nonce)
+            ccm_key.u.s.secret = ctypes.cast(kbuf, ctypes.c_void_p)
+            ccm_key.u.s.secret_len = len(key_b)
+            self.assertEqual(
+                funcs[3](ctypes.byref(_SetAuthParams(ctypes.pointer(ccm_key), ctypes.cast(ccm_abuf, ctypes.c_void_p), len(ccm_aad)))),
+                0,
+            )
+            self.assertEqual(
+                funcs[4](ctypes.byref(_CryptParams(ctypes.pointer(ccm_key), ctypes.cast(ccm_pbuf, ctypes.c_void_p), len(ccm_pt), ctypes.cast(ccm_cbuf, ctypes.c_void_p), len(ccm_pt)))),
+                0,
+            )
+            self.assertEqual(
+                funcs[6](ctypes.byref(_GetTagParams(ctypes.pointer(ccm_key), ctypes.cast(ccm_tbuf, ctypes.c_void_p), 8))),
+                0xC000_00BB,  # STATUS_NOT_SUPPORTED
+            )
+            self.assertEqual(
+                funcs[6](ctypes.byref(_GetTagParams(ctypes.pointer(ccm_key), ctypes.cast(ccm_tbuf, ctypes.c_void_p), 16))),
+                0,
+            )
+            self.assertEqual(
+                funcs[4](ctypes.byref(_CryptParams(ctypes.pointer(ccm_key), ctypes.cast(ccm_pbuf, ctypes.c_void_p), len(ccm_pt), ctypes.cast(ccm_cbuf, ctypes.c_void_p), len(ccm_pt)))),
+                0xC000_000D,  # STATUS_INVALID_PARAMETER
+            )
+            self.assertEqual(funcs[7](ctypes.byref(ccm_key)), 0)
+
             # 2. AES-128-CBC round-trip (NIST SP 800-38A F.2.1)
             cbc_k = bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c")
             cbc_iv = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
@@ -2430,6 +2497,14 @@ pub extern "C" fn probe_nt_fns_present() -> usize {{
                 0,
             )
             self.assertEqual(co_buf.raw, cbc_pt)
+            self.assertEqual(funcs[2](ctypes.byref(cbc_key)), 0)
+            unalign_in = ctypes.create_string_buffer(b"\x11" * 15, 15)
+            unalign_out = ctypes.create_string_buffer(b"\xAA" * 16, 16)
+            self.assertEqual(
+                funcs[4](ctypes.byref(_CryptParams(ctypes.pointer(cbc_key), ctypes.cast(unalign_in, ctypes.c_void_p), 15, ctypes.cast(unalign_out, ctypes.c_void_p), 16))),
+                0xC000_000D,
+            )
+            self.assertEqual(unalign_out.raw, b"\xAA" * 16)
             self.assertEqual(funcs[7](ctypes.byref(cbc_key)), 0)
 
             # 3. 3DES-CBC round-trip (ALG_ID_3DES = 0)
@@ -2460,6 +2535,14 @@ pub extern "C" fn probe_nt_fns_present() -> usize {{
                 0,
             )
             self.assertEqual(dd_buf.raw, des3_pt)
+            self.assertEqual(funcs[2](ctypes.byref(des3_key)), 0)
+            des3_uin = ctypes.create_string_buffer(b"\x22" * 7, 7)
+            des3_uout = ctypes.create_string_buffer(b"\x55" * 8, 8)
+            self.assertEqual(
+                funcs[4](ctypes.byref(_CryptParams(ctypes.pointer(des3_key), ctypes.cast(des3_uin, ctypes.c_void_p), 7, ctypes.cast(des3_uout, ctypes.c_void_p), 8))),
+                0xC000_000D,
+            )
+            self.assertEqual(des3_uout.raw, b"\x55" * 8)
             self.assertEqual(funcs[7](ctypes.byref(des3_key)), 0)
 
             # 4. Lazy GnuTLS RSA sign/verify round-trip
@@ -2497,6 +2580,46 @@ pub extern "C" fn probe_nt_fns_present() -> usize {{
                     self.assertEqual(funcs[14](ctypes.byref(rsa_key)), 0)
             else:
                 self.assertEqual(gen_st, 0xC000_0135)
+
+            # 4b. key_asymmetric_derive_key validates peer_k alg_id, bitlen, klen, and private[1]
+            der_ret = ctypes.c_uint32(0)
+            der_out = ctypes.create_string_buffer(128)
+            dh_priv = _Key(magic=0x4B455930, alg_id=11)
+            dh_priv.u.a.bitlen = 1024
+            dh_rsa_peer = _Key(magic=0x4B455930, alg_id=10)
+            dh_rsa_peer.u.a.bitlen = 1024
+            dh_rsa_peer.private[1] = 1
+            self.assertEqual(
+                funcs[17](ctypes.byref(_AsymDeriveParams(ctypes.pointer(dh_priv), ctypes.pointer(dh_rsa_peer), ctypes.cast(der_out, ctypes.c_void_p), 128, ctypes.pointer(der_ret)))),
+                0xC000_000D,
+            )
+            dh_bad_len = _Key(magic=0x4B455930, alg_id=11)
+            dh_bad_len.u.a.bitlen = 2048
+            dh_bad_len.private[1] = 1
+            self.assertEqual(
+                funcs[17](ctypes.byref(_AsymDeriveParams(ctypes.pointer(dh_priv), ctypes.pointer(dh_bad_len), ctypes.cast(der_out, ctypes.c_void_p), 128, ctypes.pointer(der_ret)))),
+                0xC000_000D,
+            )
+            dh_zero = _Key(magic=0x4B455930, alg_id=11)
+            dh_zero.private[1] = 1
+            self.assertEqual(
+                funcs[17](ctypes.byref(_AsymDeriveParams(ctypes.pointer(dh_zero), ctypes.pointer(dh_zero), ctypes.cast(der_out, ctypes.c_void_p), 128, ctypes.pointer(der_ret)))),
+                0xC000_000D,
+            )
+            dh_null_peer = _Key(magic=0x4B455930, alg_id=11)
+            dh_null_peer.u.a.bitlen = 1024
+            self.assertEqual(
+                funcs[17](ctypes.byref(_AsymDeriveParams(ctypes.pointer(dh_priv), ctypes.pointer(dh_null_peer), ctypes.cast(der_out, ctypes.c_void_p), 128, ctypes.pointer(der_ret)))),
+                0xC000_000D,
+            )
+            ec_priv = _Key(magic=0x4B455930, alg_id=13)  # ALG_ID_ECDH_P256
+            ec_priv.u.a.bitlen = 256
+            ec_wrong_peer = _Key(magic=0x4B455930, alg_id=14)  # ALG_ID_ECDH_P384
+            ec_wrong_peer.u.a.bitlen = 384
+            self.assertEqual(
+                funcs[17](ctypes.byref(_AsymDeriveParams(ctypes.pointer(ec_priv), ctypes.pointer(ec_wrong_peer), ctypes.cast(der_out, ctypes.c_void_p), 32, ctypes.pointer(der_ret)))),
+                0xC000_000D,
+            )
 
             # 5. WoW64 null safety + MAP_32BIT AES-128-CBC round-trip
             self.assertEqual(wow[2](None), 0xC000_000D)

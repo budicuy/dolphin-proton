@@ -2606,6 +2606,15 @@ pub unsafe extern "C" fn key_asymmetric_derive_key(args: *mut c_void) -> NtStatu
 
     match priv_k.alg_id {
         ALG_ID_DH => {
+            let bitlen = unsafe { priv_k.u.a.bitlen };
+            let klen = (bitlen / 8) as usize;
+            if peer_k.alg_id != ALG_ID_DH
+                || unsafe { peer_k.u.a.bitlen } != bitlen
+                || klen == 0
+                || peer_k.private[1] == 0
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
             let Some(gmp) = ensure_gmp() else {
                 return STATUS_NOT_SUPPORTED;
             };
@@ -2613,11 +2622,9 @@ pub unsafe extern "C" fn key_asymmetric_derive_key(args: *mut c_void) -> NtStatu
                 || (unsafe { peer_k.u.a.flags } & KEY_FLAG_FINALIZED) == 0
                 || priv_k.private[0] == 0
                 || priv_k.private[1] == 0
-                || peer_k.private[1] == 0
             {
                 return STATUS_INVALID_HANDLE;
             }
-            let klen = (unsafe { priv_k.u.a.bitlen } / 8) as usize;
             let p_base = (priv_k.private[1] as *const u8).wrapping_add(size_of::<BcryptDhKeyBlob>());
             let peer_base = (peer_k.private[1] as *const u8).wrapping_add(size_of::<BcryptDhKeyBlob>());
             if unsafe { slice::from_raw_parts(p_base, klen * 2) }
@@ -2672,18 +2679,18 @@ pub unsafe extern "C" fn key_asymmetric_derive_key(args: *mut c_void) -> NtStatu
             st
         }
         ALG_ID_ECDH_P256 | ALG_ID_ECDH_P384 | ALG_ID_ECDH_P521 => {
+            let Some((expected_curve, klen_u, _, curve_name)) = ecc_meta(priv_k, true) else {
+                return STATUS_NOT_IMPLEMENTED;
+            };
+            if peer_k.alg_id != priv_k.alg_id || klen_u != need {
+                return STATUS_INVALID_PARAMETER;
+            }
             let Some(gc) = ensure_gcrypt() else {
                 return STATUS_NOT_SUPPORTED;
             };
             let Some(fns) = ensure_gnutls() else {
                 return STATUS_DLL_NOT_FOUND;
             };
-            let Some((_, klen_u, _, curve_name)) = ecc_meta(priv_k, true) else {
-                return STATUS_NOT_IMPLEMENTED;
-            };
-            if klen_u != need {
-                return STATUS_INVALID_PARAMETER;
-            }
             let klen = klen_u as usize;
             if priv_k.private[0] == 0 || peer_k.private[1] == 0 {
                 return STATUS_INVALID_HANDLE;
@@ -2705,6 +2712,13 @@ pub unsafe extern "C" fn key_asymmetric_derive_key(args: *mut c_void) -> NtStatu
                     free_datum(&mut x2, false); free_datum(&mut y2, false);
                 }
                 return STATUS_INTERNAL_ERROR;
+            }
+            if c1 != expected_curve || c2 != expected_curve {
+                unsafe {
+                    free_datum(&mut x1, false); free_datum(&mut y1, false); free_datum(&mut d1, true);
+                    free_datum(&mut x2, false); free_datum(&mut y2, false);
+                }
+                return STATUS_INVALID_PARAMETER;
             }
             let mut pub_raw = [0u8; 133];
             let mut priv_raw = [0u8; 66];

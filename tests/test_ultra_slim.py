@@ -154,5 +154,94 @@ class ShrinkShell32IconsTests(unittest.TestCase):
                 mod.shrink_shell32_icons(Path(td))
 
 
+class TrimWineNlsTests(unittest.TestCase):
+    def test_keep_nls_has_exact_24_entries(self) -> None:
+        mod = _load_script("trim_wine_nls", "trim-wine-nls.py")
+        self.assertEqual(len(mod.KEEP_NLS_FILES), 24)
+        for required in (
+            "sortdefault.nls",
+            "locale.nls",
+            "l_intl.nls",
+            "c_437.nls",
+            "c_932.nls",
+            "c_936.nls",
+            "c_949.nls",
+            "c_950.nls",
+            "c_1252.nls",
+            "c_28591.nls",
+        ):
+            self.assertIn(required, mod.KEEP_NLS_FILES)
+
+    def test_trim_removes_extra_nls_and_syncs_only_nlsfiles_section_preserving_crlf(
+        self,
+    ) -> None:
+        mod = _load_script("trim_wine_nls", "trim-wine-nls.py")
+        with tempfile.TemporaryDirectory() as td:
+            share_dir = Path(td)
+            nls_dir = share_dir / "nls"
+            nls_dir.mkdir()
+            for name in mod.KEEP_NLS_FILES:
+                (nls_dir / name).write_bytes(b"KEEP")
+            (nls_dir / "c_037.nls").write_bytes(b"DROP1")
+            (nls_dir / "c_10000.nls").write_bytes(b"DROP2")
+
+            wine_inf = share_dir / "wine.inf"
+            inf_text = (
+                "[Other]\r\n"
+                "; c_037.nls mentioned in comment must stay\r\n"
+                "foo=c_037.nls\r\n"
+                "\r\n"
+                "[NlsFiles]\r\n"
+                "c_037.nls\r\n"
+                "c_1252.nls\r\n"
+                "c_10000.nls\r\n"
+                "sortdefault.nls\r\n"
+                "\r\n"
+                "[End]\r\n"
+                "done=1\r\n"
+            )
+            wine_inf.write_bytes(inf_text.encode("utf-8"))
+
+            stats = mod.trim_wine_nls(share_dir)
+            self.assertEqual(stats["kept"], 24)
+            self.assertEqual(stats["removed"], 2)
+            self.assertEqual(stats["inf_removed"], 2)
+            self.assertFalse((nls_dir / "c_037.nls").exists())
+            self.assertFalse((nls_dir / "c_10000.nls").exists())
+            self.assertTrue((nls_dir / "c_1252.nls").is_file())
+
+            updated = wine_inf.read_bytes().decode("utf-8")
+            self.assertNotIn("\n", updated.replace("\r\n", ""))
+            self.assertIn("; c_037.nls mentioned in comment must stay\r\n", updated)
+            self.assertIn("foo=c_037.nls\r\n", updated)
+            self.assertIn("[NlsFiles]\r\nc_1252.nls\r\nsortdefault.nls\r\n", updated)
+
+    def test_trim_raises_when_required_nls_missing_from_disk(self) -> None:
+        mod = _load_script("trim_wine_nls", "trim-wine-nls.py")
+        with tempfile.TemporaryDirectory() as td:
+            share_dir = Path(td)
+            nls_dir = share_dir / "nls"
+            nls_dir.mkdir()
+            for name in mod.KEEP_NLS_FILES:
+                if name == "sortdefault.nls":
+                    continue
+                (nls_dir / name).write_bytes(b"KEEP")
+            (share_dir / "wine.inf").write_text("[NlsFiles]\nc_1252.nls\n", encoding="utf-8")
+            with self.assertRaises(FileNotFoundError):
+                mod.trim_wine_nls(share_dir)
+
+        with tempfile.TemporaryDirectory() as td:
+            share_dir = Path(td)
+            nls_dir = share_dir / "nls"
+            nls_dir.mkdir()
+            for name in mod.KEEP_NLS_FILES:
+                (nls_dir / name).write_bytes(b"KEEP")
+            (share_dir / "wine.inf").write_text(
+                "[NlsFiles]\nmissing.nls\n", encoding="utf-8"
+            )
+            with self.assertRaises(FileNotFoundError):
+                mod.trim_wine_nls(share_dir)
+
+
 if __name__ == "__main__":
     unittest.main()

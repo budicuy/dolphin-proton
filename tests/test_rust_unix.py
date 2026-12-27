@@ -199,7 +199,14 @@ class TestRustUnixBuildAndAbi(unittest.TestCase):
                 self.assertTrue(is_elf64_dyn(so_path), f"{so_path} is not ELF64 ET_DYN")
                 # Baseline Wine C bcrypt.so is 58 KiB; Rust bcrypt.so bundles pure-Rust
                 # AES-NI/SW/GCM/CCM/3DES-CBC plus GnuTLS/GMP/gcrypt in <58 KiB.
-                size_limit = 58 * 1024 if name == "bcrypt" else 32 * 1024
+                # Baseline Wine C nsiproxy.so is 63,048 B; Rust nsiproxy.so implements
+                # NETLINK_ROUTE, /proc/net, server-call TCP/UDP, and ICMPv4/v6 in <60 KiB.
+                if name == "bcrypt":
+                    size_limit = 58 * 1024
+                elif name == "nsiproxy":
+                    size_limit = 60 * 1024
+                else:
+                    size_limit = 32 * 1024
                 self.assertLess(
                     so_path.stat().st_size,
                     size_limit,
@@ -2778,6 +2785,616 @@ assert funcs[1](None) == 0
         finally:
             self.assertEqual(funcs[1](None), 0)
             self.assertEqual(funcs[1](None), 0)
+
+    def test_nsiproxy_live_unixlib_abi(self) -> None:
+        self.assertIn("nsiproxy", self.built, "target 'nsiproxy' not registered in build-rust-unix.py")
+        so_path = self.built["nsiproxy"]
+        self.assertTrue(is_elf64_dyn(so_path), f"{so_path} is not ELF64 ET_DYN")
+        self.assertLessEqual(read_elf_needed(so_path), {"libc.so.6"})
+        max_ver = read_max_glibc_version(so_path)
+        self.assertTrue(
+            max_ver is None or max_ver <= (2, 35),
+            f"nsiproxy.so requires GLIBC_{max_ver}, exceeding (2, 35)",
+        )
+        syms = read_dynsym_sizes(so_path)
+        self.assertEqual(syms.get("__wine_unix_call_funcs"), 7 * 8)
+        self.assertNotIn("__wine_unix_call_wow64_funcs", syms)
+
+        class _Guid(ctypes.Structure):
+            _fields_ = [
+                ("data1", ctypes.c_uint32),
+                ("data2", ctypes.c_uint16),
+                ("data3", ctypes.c_uint16),
+                ("data4", ctypes.c_ubyte * 8),
+            ]
+
+        class _NpiModuleId(ctypes.Structure):
+            _fields_ = [
+                ("length", ctypes.c_uint16),
+                ("_pad", ctypes.c_uint16),
+                ("module_type", ctypes.c_uint32),
+                ("guid", _Guid),
+            ]
+
+        def _ms_mod(last_byte: int) -> _NpiModuleId:
+            return _NpiModuleId(
+                length=24,
+                _pad=0,
+                module_type=1,  # MIT_GUID
+                guid=_Guid(
+                    0xEB004A00 + last_byte,
+                    0x9B1A,
+                    0x11D4,
+                    (ctypes.c_ubyte * 8)(0x91, 0x23, 0x00, 0x50, 0x04, 0x77, 0x59, 0xBC),
+                ),
+            )
+
+        mod_ipv4 = _ms_mod(0x00)
+        mod_ipv6 = _ms_mod(0x01)
+        mod_udp = _ms_mod(0x02)
+        mod_tcp = _ms_mod(0x03)
+        mod_ndis = _ms_mod(0x11)
+
+        class _NsiEnumAllEx(ctypes.Structure):
+            _fields_ = [
+                ("unknown", ctypes.c_void_p * 2),
+                ("module", ctypes.POINTER(_NpiModuleId)),
+                ("table", ctypes.c_size_t),
+                ("first_arg", ctypes.c_uint32),
+                ("second_arg", ctypes.c_uint32),
+                ("key_data", ctypes.c_void_p),
+                ("key_size", ctypes.c_uint32),
+                ("rw_data", ctypes.c_void_p),
+                ("rw_size", ctypes.c_uint32),
+                ("dynamic_data", ctypes.c_void_p),
+                ("dynamic_size", ctypes.c_uint32),
+                ("static_data", ctypes.c_void_p),
+                ("static_size", ctypes.c_uint32),
+                ("count", ctypes.c_size_t),
+            ]
+
+        class _NsiGetAllEx(ctypes.Structure):
+            _fields_ = [
+                ("unknown", ctypes.c_void_p * 2),
+                ("module", ctypes.POINTER(_NpiModuleId)),
+                ("table", ctypes.c_size_t),
+                ("first_arg", ctypes.c_uint32),
+                ("unknown2", ctypes.c_uint32),
+                ("key", ctypes.c_void_p),
+                ("key_size", ctypes.c_uint32),
+                ("rw_data", ctypes.c_void_p),
+                ("rw_size", ctypes.c_uint32),
+                ("dynamic_data", ctypes.c_void_p),
+                ("dynamic_size", ctypes.c_uint32),
+                ("static_data", ctypes.c_void_p),
+                ("static_size", ctypes.c_uint32),
+            ]
+
+        class _NsiGetParamEx(ctypes.Structure):
+            _fields_ = [
+                ("unknown", ctypes.c_void_p * 2),
+                ("module", ctypes.POINTER(_NpiModuleId)),
+                ("table", ctypes.c_size_t),
+                ("first_arg", ctypes.c_uint32),
+                ("unknown2", ctypes.c_uint32),
+                ("key", ctypes.c_void_p),
+                ("key_size", ctypes.c_uint32),
+                ("param_type", ctypes.c_size_t),
+                ("data", ctypes.c_void_p),
+                ("data_size", ctypes.c_uint32),
+                ("data_offset", ctypes.c_uint32),
+            ]
+
+        self.assertEqual(ctypes.sizeof(_NpiModuleId), 24)
+        self.assertEqual(ctypes.sizeof(_NsiEnumAllEx), 112)
+        self.assertEqual(ctypes.sizeof(_NsiGetAllEx), 104)
+        self.assertEqual(ctypes.sizeof(_NsiGetParamEx), 80)
+
+        lib = ctypes.CDLL(str(so_path))
+        funcs = load_entry_table(lib, "__wine_unix_call_funcs", 7)
+
+        # Null and invalid-parameter handling
+        self.assertEqual(funcs[0](None), 0xC000_000D)
+        self.assertEqual(funcs[2](None), 0xC000_000D)
+        self.assertEqual(funcs[3](None), 0xC000_000D)
+        self.assertEqual(funcs[4](None), 0xC000_000D)
+        self.assertEqual(funcs[5](None), 0xC000_000D)
+
+        # Invalid ICMP handle
+        bad_get = (ctypes.c_uint64 * 4)(0, 0, 0, 64)
+        self.assertEqual(funcs[0](ctypes.byref(bad_get)), 0xC000_000D)
+
+        # 1. NDIS IFINFO enumerate_all (probe + fill + overflow check)
+        p_ndis = _NsiEnumAllEx(module=ctypes.pointer(mod_ndis), table=0, first_arg=1)
+        self.assertEqual(funcs[3](ctypes.byref(p_ndis)), 0)
+        if_count = p_ndis.count
+        self.assertGreaterEqual(if_count, 1)
+
+        luid_buf = (ctypes.c_uint64 * if_count)()
+        rw_buf = ctypes.create_string_buffer(if_count * 1092)
+        dyn_buf = ctypes.create_string_buffer(if_count * 216)
+        stat_buf = ctypes.create_string_buffer(if_count * 600)
+
+        # Overflow check when caller requests 0 slots but passes non-zero sizes
+        p_ovf = _NsiEnumAllEx(
+            module=ctypes.pointer(mod_ndis),
+            table=0,
+            first_arg=1,
+            key_data=ctypes.cast(luid_buf, ctypes.c_void_p),
+            key_size=8,
+            count=0,
+        )
+        self.assertEqual(funcs[3](ctypes.byref(p_ovf)), 0x8000_0005)
+
+        # Size mismatch check
+        p_bad_sz = _NsiEnumAllEx(
+            module=ctypes.pointer(mod_ndis),
+            table=0,
+            first_arg=1,
+            key_data=ctypes.cast(luid_buf, ctypes.c_void_p),
+            key_size=4,
+            count=if_count,
+        )
+        self.assertEqual(funcs[3](ctypes.byref(p_bad_sz)), 0xC000_000D)
+
+        p_ndis_fill = _NsiEnumAllEx(
+            module=ctypes.pointer(mod_ndis),
+            table=0,
+            first_arg=1,
+            key_data=ctypes.cast(luid_buf, ctypes.c_void_p),
+            key_size=8,
+            rw_data=ctypes.cast(rw_buf, ctypes.c_void_p),
+            rw_size=1092,
+            dynamic_data=ctypes.cast(dyn_buf, ctypes.c_void_p),
+            dynamic_size=216,
+            static_data=ctypes.cast(stat_buf, ctypes.c_void_p),
+            static_size=600,
+            count=if_count,
+        )
+        self.assertEqual(funcs[3](ctypes.byref(p_ndis_fill)), 0)
+        lo_luid = None
+        lo_index = None
+        for i in range(p_ndis_fill.count):
+            sb = stat_buf.raw[i * 600 : (i + 1) * 600]
+            if_idx = int.from_bytes(sb[0:4], "little")
+            descr_len = int.from_bytes(sb[4:6], "little")
+            descr = sb[6 : 6 + descr_len].decode("utf-16-le")
+            if_type = int.from_bytes(sb[520:524], "little")
+            if descr == "lo":
+                lo_luid = luid_buf[i]
+                lo_index = if_idx
+                self.assertEqual(if_type, 24)  # MIB_IF_TYPE_LOOPBACK
+                db = dyn_buf.raw[i * 216 : (i + 1) * 216]
+                oper_status = int.from_bytes(db[0:4], "little")
+                mtu = int.from_bytes(db[16:20], "little")
+                self.assertEqual(oper_status, 1)  # IfOperStatusUp
+                self.assertGreaterEqual(mtu, 1500)
+                break
+        self.assertIsNotNone(lo_luid, "loopback interface 'lo' not found in NDIS IFINFO table")
+        assert lo_luid is not None and lo_index is not None
+
+        # NDIS INDEX_LUID_TABLE and IFINFO get_parameter
+        key_idx = ctypes.c_uint32(lo_index)
+        out_luid = ctypes.c_uint64(0)
+        self.assertEqual(
+            funcs[5](ctypes.byref(_NsiGetParamEx(
+                module=ctypes.pointer(mod_ndis),
+                table=2,
+                first_arg=1,
+                key=ctypes.cast(ctypes.byref(key_idx), ctypes.c_void_p),
+                key_size=4,
+                param_type=2,
+                data=ctypes.cast(ctypes.byref(out_luid), ctypes.c_void_p),
+                data_size=8,
+                data_offset=0,
+            ))),
+            0,
+        )
+        self.assertEqual(out_luid.value, lo_luid)
+
+        key_luid = ctypes.c_uint64(lo_luid)
+        out_idx = ctypes.c_uint32(0)
+        self.assertEqual(
+            funcs[5](ctypes.byref(_NsiGetParamEx(
+                module=ctypes.pointer(mod_ndis),
+                table=0,
+                first_arg=1,
+                key=ctypes.cast(ctypes.byref(key_luid), ctypes.c_void_p),
+                key_size=8,
+                param_type=2,
+                data=ctypes.cast(ctypes.byref(out_idx), ctypes.c_void_p),
+                data_size=4,
+                data_offset=0,
+            ))),
+            0,
+        )
+        self.assertEqual(out_idx.value, lo_index)
+
+        out_alias = ctypes.create_string_buffer(516)
+        self.assertEqual(
+            funcs[5](ctypes.byref(_NsiGetParamEx(
+                module=ctypes.pointer(mod_ndis),
+                table=0,
+                first_arg=1,
+                key=ctypes.cast(ctypes.byref(key_luid), ctypes.c_void_p),
+                key_size=8,
+                param_type=0,
+                data=ctypes.cast(out_alias, ctypes.c_void_p),
+                data_size=516,
+                data_offset=20,
+            ))),
+            0,
+        )
+        alen = int.from_bytes(out_alias.raw[0:2], "little")
+        self.assertEqual(out_alias.raw[2 : 2 + alen].decode("utf-16-le"), "lo")
+
+        # 2. IPv4 UNICAST table contains 127.0.0.1 on lo with prefix_len=8
+        p_uni = _NsiEnumAllEx(module=ctypes.pointer(mod_ipv4), table=10, first_arg=1)
+        self.assertEqual(funcs[3](ctypes.byref(p_uni)), 0)
+        self.assertGreaterEqual(p_uni.count, 1)
+        u_keys = ctypes.create_string_buffer(p_uni.count * 16)
+        u_rw = ctypes.create_string_buffer(p_uni.count * 28)
+        u_dyn = ctypes.create_string_buffer(p_uni.count * 8)
+        u_stat = ctypes.create_string_buffer(p_uni.count * 8)
+        p_uni_fill = _NsiEnumAllEx(
+            module=ctypes.pointer(mod_ipv4),
+            table=10,
+            first_arg=1,
+            key_data=ctypes.cast(u_keys, ctypes.c_void_p),
+            key_size=16,
+            rw_data=ctypes.cast(u_rw, ctypes.c_void_p),
+            rw_size=28,
+            dynamic_data=ctypes.cast(u_dyn, ctypes.c_void_p),
+            dynamic_size=8,
+            static_data=ctypes.cast(u_stat, ctypes.c_void_p),
+            static_size=8,
+            count=p_uni.count,
+        )
+        self.assertEqual(funcs[3](ctypes.byref(p_uni_fill)), 0)
+        found_lo_v4 = False
+        for i in range(p_uni_fill.count):
+            kb = u_keys.raw[i * 16 : (i + 1) * 16]
+            rb = u_rw.raw[i * 28 : (i + 1) * 28]
+            db = u_dyn.raw[i * 8 : (i + 1) * 8]
+            addr = kb[8:12]
+            if addr == bytes([127, 0, 0, 1]):
+                self.assertEqual(int.from_bytes(kb[0:8], "little"), lo_luid)
+                self.assertEqual(int.from_bytes(rb[16:20], "little"), 8)  # on_link_prefix
+                self.assertEqual(int.from_bytes(db[4:8], "little"), 4)  # IpDadStatePreferred
+                found_lo_v4 = True
+                break
+        self.assertTrue(found_lo_v4, "127.0.0.1 not found in IPv4 NSI_IP_UNICAST_TABLE")
+
+        # IPv4 UNICAST get_all_parameters_ex for 127.0.0.1
+        uni_key = ctypes.create_string_buffer(lo_luid.to_bytes(8, "little") + bytes([127, 0, 0, 1]) + b"\x00\x00\x00\x00", 16)
+        uni_rw_one = ctypes.create_string_buffer(28)
+        self.assertEqual(
+            funcs[4](ctypes.byref(_NsiGetAllEx(
+                module=ctypes.pointer(mod_ipv4),
+                table=10,
+                first_arg=1,
+                key=ctypes.cast(uni_key, ctypes.c_void_p),
+                key_size=16,
+                rw_data=ctypes.cast(uni_rw_one, ctypes.c_void_p),
+                rw_size=28,
+            ))),
+            0,
+        )
+        self.assertEqual(int.from_bytes(uni_rw_one.raw[16:20], "little"), 8)
+
+        # 3. IPv4 INTERFACE, FORWARD, NEIGHBOUR, COMPARTMENT, ICMPSTATS, IPSTATS
+        p_iface = _NsiEnumAllEx(module=ctypes.pointer(mod_ipv4), table=7, first_arg=1)
+        self.assertEqual(funcs[3](ctypes.byref(p_iface)), 0)
+        self.assertGreaterEqual(p_iface.count, 1)
+
+        p_fwd = _NsiEnumAllEx(module=ctypes.pointer(mod_ipv4), table=16, first_arg=1)
+        self.assertEqual(funcs[3](ctypes.byref(p_fwd)), 0)
+        self.assertGreaterEqual(p_fwd.count, 2)
+        fk = ctypes.create_string_buffer(p_fwd.count * 48)
+        frw = ctypes.create_string_buffer(p_fwd.count * 32)
+        p_fwd_fill = _NsiEnumAllEx(
+            module=ctypes.pointer(mod_ipv4),
+            table=16,
+            first_arg=1,
+            key_data=ctypes.cast(fk, ctypes.c_void_p),
+            key_size=48,
+            rw_data=ctypes.cast(frw, ctypes.c_void_p),
+            rw_size=32,
+            count=p_fwd.count,
+        )
+        self.assertEqual(funcs[3](ctypes.byref(p_fwd_fill)), 0)
+        prefixes = [(fk.raw[i * 48 + 4 : i * 48 + 8], fk.raw[i * 48 + 8]) for i in range(p_fwd_fill.count)]
+        self.assertIn((bytes([127, 0, 0, 0]), 8), prefixes)
+
+        p_nbr = _NsiEnumAllEx(module=ctypes.pointer(mod_ipv4), table=11, first_arg=1)
+        self.assertEqual(funcs[3](ctypes.byref(p_nbr)), 0)
+        self.assertGreaterEqual(p_nbr.count, 2)
+        nk = ctypes.create_string_buffer(p_nbr.count * 24)
+        p_nbr_fill = _NsiEnumAllEx(
+            module=ctypes.pointer(mod_ipv4),
+            table=11,
+            first_arg=1,
+            key_data=ctypes.cast(nk, ctypes.c_void_p),
+            key_size=24,
+            count=p_nbr.count,
+        )
+        self.assertEqual(funcs[3](ctypes.byref(p_nbr_fill)), 0)
+        nbr_addrs = {nk.raw[i * 24 + 16 : i * 24 + 20] for i in range(p_nbr_fill.count)}
+        self.assertIn(bytes([224, 0, 0, 22]), nbr_addrs)
+        self.assertIn(bytes([239, 255, 255, 250]), nbr_addrs)
+
+        cmpt_key = ctypes.c_uint32(1)
+        cmpt_rw = ctypes.create_string_buffer(16)
+        cmpt_dyn = ctypes.create_string_buffer(16)
+        self.assertEqual(
+            funcs[4](ctypes.byref(_NsiGetAllEx(
+                module=ctypes.pointer(mod_ipv4),
+                table=2,
+                first_arg=1,
+                key=ctypes.cast(ctypes.byref(cmpt_key), ctypes.c_void_p),
+                key_size=4,
+                rw_data=ctypes.cast(cmpt_rw, ctypes.c_void_p),
+                rw_size=16,
+                dynamic_data=ctypes.cast(cmpt_dyn, ctypes.c_void_p),
+                dynamic_size=16,
+            ))),
+            0,
+        )
+        self.assertGreaterEqual(int.from_bytes(cmpt_dyn.raw[0:4], "little"), 1)
+        self.assertGreaterEqual(int.from_bytes(cmpt_dyn.raw[12:16], "little"), 1)
+
+        icmp_dyn = ctypes.create_string_buffer(2064)
+        self.assertEqual(
+            funcs[4](ctypes.byref(_NsiGetAllEx(
+                module=ctypes.pointer(mod_ipv4),
+                table=3,
+                first_arg=1,
+                dynamic_data=ctypes.cast(icmp_dyn, ctypes.c_void_p),
+                dynamic_size=2064,
+            ))),
+            0,
+        )
+        ip_dyn = ctypes.create_string_buffer(216)
+        ip_stat = ctypes.create_string_buffer(4)
+        self.assertEqual(
+            funcs[4](ctypes.byref(_NsiGetAllEx(
+                module=ctypes.pointer(mod_ipv4),
+                table=6,
+                first_arg=1,
+                dynamic_data=ctypes.cast(ip_dyn, ctypes.c_void_p),
+                dynamic_size=216,
+                static_data=ctypes.cast(ip_stat, ctypes.c_void_p),
+                static_size=4,
+            ))),
+            0,
+        )
+
+        # 4. TCP/UDP stats + live /proc/net fallback with bound loopback sockets
+        import socket as _sock
+        fam_v4 = ctypes.c_uint16(2)
+        tcp_stat_dyn = ctypes.create_string_buffer(104)
+        tcp_stat_stat = ctypes.create_string_buffer(20)
+        self.assertEqual(
+            funcs[4](ctypes.byref(_NsiGetAllEx(
+                module=ctypes.pointer(mod_tcp),
+                table=0,
+                first_arg=1,
+                key=ctypes.cast(ctypes.byref(fam_v4), ctypes.c_void_p),
+                key_size=2,
+                dynamic_data=ctypes.cast(tcp_stat_dyn, ctypes.c_void_p),
+                dynamic_size=104,
+                static_data=ctypes.cast(tcp_stat_stat, ctypes.c_void_p),
+                static_size=20,
+            ))),
+            0,
+        )
+        udp_stat_dyn = ctypes.create_string_buffer(48)
+        self.assertEqual(
+            funcs[4](ctypes.byref(_NsiGetAllEx(
+                module=ctypes.pointer(mod_udp),
+                table=0,
+                first_arg=1,
+                key=ctypes.cast(ctypes.byref(fam_v4), ctypes.c_void_p),
+                key_size=2,
+                dynamic_data=ctypes.cast(udp_stat_dyn, ctypes.c_void_p),
+                dynamic_size=48,
+            ))),
+            0,
+        )
+
+        with _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM) as ts, _sock.socket(_sock.AF_INET, _sock.SOCK_DGRAM) as us:
+            ts.bind(("127.0.0.1", 0))
+            ts.listen(1)
+            tport = ts.getsockname()[1]
+            us.bind(("127.0.0.1", 0))
+            uport = us.getsockname()[1]
+
+            p_tl = _NsiEnumAllEx(module=ctypes.pointer(mod_tcp), table=5, first_arg=1)
+            self.assertEqual(funcs[3](ctypes.byref(p_tl)), 0)
+            self.assertGreaterEqual(p_tl.count, 1)
+            tk = ctypes.create_string_buffer(p_tl.count * 56)
+            td = ctypes.create_string_buffer(p_tl.count * 24)
+            p_tl_fill = _NsiEnumAllEx(
+                module=ctypes.pointer(mod_tcp),
+                table=5,
+                first_arg=1,
+                key_data=ctypes.cast(tk, ctypes.c_void_p),
+                key_size=56,
+                dynamic_data=ctypes.cast(td, ctypes.c_void_p),
+                dynamic_size=24,
+                count=p_tl.count,
+            )
+            self.assertEqual(funcs[3](ctypes.byref(p_tl_fill)), 0)
+            found_tcp = False
+            for i in range(p_tl_fill.count):
+                kb = tk.raw[i * 56 : (i + 1) * 56]
+                fam = int.from_bytes(kb[0:2], "little")
+                port = int.from_bytes(kb[2:4], "big")
+                addr = kb[4:8]
+                if fam == 2 and addr == bytes([127, 0, 0, 1]) and port == tport:
+                    self.assertEqual(int.from_bytes(td.raw[i * 24 : i * 24 + 4], "little"), 2)  # LISTEN
+                    found_tcp = True
+                    break
+            self.assertTrue(found_tcp, f"bound loopback TCP port {tport} not found in NSI_TCP_LISTEN_TABLE")
+
+            p_ue = _NsiEnumAllEx(module=ctypes.pointer(mod_udp), table=1, first_arg=1)
+            self.assertEqual(funcs[3](ctypes.byref(p_ue)), 0)
+            self.assertGreaterEqual(p_ue.count, 1)
+            uk = ctypes.create_string_buffer(p_ue.count * 28)
+            p_ue_fill = _NsiEnumAllEx(
+                module=ctypes.pointer(mod_udp),
+                table=1,
+                first_arg=1,
+                key_data=ctypes.cast(uk, ctypes.c_void_p),
+                key_size=28,
+                count=p_ue.count,
+            )
+            self.assertEqual(funcs[3](ctypes.byref(p_ue_fill)), 0)
+            found_udp = any(
+                int.from_bytes(uk.raw[i * 28 : i * 28 + 2], "little") == 2
+                and uk.raw[i * 28 + 4 : i * 28 + 8] == bytes([127, 0, 0, 1])
+                and int.from_bytes(uk.raw[i * 28 + 2 : i * 28 + 4], "big") == uport
+                for i in range(p_ue_fill.count)
+            )
+            self.assertTrue(found_udp, f"bound loopback UDP port {uport} not found in NSI_UDP_ENDPOINT_TABLE")
+
+        # IPv6 module smoke check (stats/interfaces may be empty on IPv4-only hosts, must not fail)
+        p_v6_uni = _NsiEnumAllEx(module=ctypes.pointer(mod_ipv6), table=10, first_arg=1)
+        self.assertEqual(funcs[3](ctypes.byref(p_v6_uni)), 0)
+
+        # 5. Isolated subprocess test verifying local-scope ntdll.so bridge (wine_server_call + NtQuerySystemInformation)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_c = Path(tmp) / "fake_ntdll.c"
+            fake_so = Path(tmp) / "ntdll.so"
+            fake_c.write_text(
+                r"""#include <stdint.h>
+#include <string.h>
+struct req_info {
+    uint32_t req_code;
+    uint32_t req_size;
+    uint32_t reply_size;
+    uint32_t pad0;
+    uint8_t rest[48];
+    uint32_t data_count;
+    uint32_t pad1;
+    void *reply_data;
+};
+uint32_t NtQuerySystemInformation(uint32_t cls, void *info, uint32_t len, uint32_t *ret_len) {
+    if (cls == 3 && info && len >= 48) {
+        uint64_t boot = 0x1122334455667788ULL;
+        memcpy(info, &boot, 8);
+        if (ret_len) *ret_len = 48;
+        return 0;
+    }
+    return 0xC000000D;
+}
+uint32_t wine_server_call(void *req_ptr) {
+    struct req_info *r = (struct req_info *)req_ptr;
+    if (r->req_code == 239) { /* REQ_get_tcp_connections */
+        uint32_t rsize = r->reply_size;
+        uint32_t cnt = 1;
+        memcpy(((uint8_t *)r) + 8, &cnt, 4);
+        if (rsize == 0) return 0xC0000023; /* STATUS_BUFFER_TOO_SMALL */
+        if (r->reply_data && rsize >= 60) {
+            uint8_t conn[60];
+            memset(conn, 0, sizeof(conn));
+            uint32_t fam = 2, own = 4242, st = 5;
+            uint32_t la = 0x04030201u, lp = 0x3930u; /* 1.2.3.4:12345 (BE) */
+            uint32_t ra = 0x08070605u, rp = 0x5000u; /* 5.6.7.8:80 (BE) */
+            memcpy(conn + 0, &fam, 4);
+            memcpy(conn + 4, &own, 4);
+            memcpy(conn + 8, &st, 4);
+            memcpy(conn + 12, &la, 4);
+            memcpy(conn + 16, &lp, 4);
+            memcpy(conn + 20, &ra, 4);
+            memcpy(conn + 24, &rp, 4);
+            memcpy(r->reply_data, conn, 60);
+            return 0;
+        }
+        return 0xC0000023;
+    }
+    if (r->req_code == 240) { /* REQ_get_udp_endpoints */
+        uint32_t rsize = r->reply_size;
+        uint32_t cnt = 1;
+        memcpy(((uint8_t *)r) + 8, &cnt, 4);
+        if (rsize == 0) return 0xC0000023;
+        if (r->reply_data && rsize >= 32) {
+            uint8_t ep[32];
+            memset(ep, 0, sizeof(ep));
+            uint32_t fam = 2, own = 5151, addr = 0x0100007Fu, port = 0x3500u; /* 127.0.0.1:53 */
+            memcpy(ep + 0, &fam, 4);
+            memcpy(ep + 4, &own, 4);
+            memcpy(ep + 8, &addr, 4);
+            memcpy(ep + 12, &port, 4);
+            memcpy(r->reply_data, ep, 32);
+            return 0;
+        }
+        return 0xC0000023;
+    }
+    return 0xC0000002;
+}
+""",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["clang", "-shared", "-fPIC", "-Wl,-soname,ntdll.so", str(fake_c), "-o", str(fake_so)],
+                check=True,
+            )
+            child = f"""
+import ctypes
+nt = ctypes.CDLL({str(fake_so)!r})  # RTLD_LOCAL, never RTLD_GLOBAL
+lib = ctypes.CDLL({str(so_path)!r})
+ENTRY = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
+arr = (ctypes.c_void_p * 7).in_dll(lib, "__wine_unix_call_funcs")
+funcs = [ENTRY(arr[i]) for i in range(7)]
+
+class Guid(ctypes.Structure):
+    _fields_ = [("d1", ctypes.c_uint32), ("d2", ctypes.c_uint16), ("d3", ctypes.c_uint16), ("d4", ctypes.c_ubyte * 8)]
+class Mod(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_uint16), ("pad", ctypes.c_uint16), ("typ", ctypes.c_uint32), ("guid", Guid)]
+def ms_mod(b):
+    return Mod(24, 0, 1, Guid(0xEB004A00 + b, 0x9B1A, 0x11D4, (ctypes.c_ubyte * 8)(0x91,0x23,0x00,0x50,0x04,0x77,0x59,0xBC)))
+class EnumEx(ctypes.Structure):
+    _fields_ = [
+        ("u", ctypes.c_void_p * 2), ("mod", ctypes.POINTER(Mod)), ("tbl", ctypes.c_size_t),
+        ("fa", ctypes.c_uint32), ("sa", ctypes.c_uint32),
+        ("kd", ctypes.c_void_p), ("ks", ctypes.c_uint32),
+        ("rd", ctypes.c_void_p), ("rs", ctypes.c_uint32),
+        ("dd", ctypes.c_void_p), ("ds", ctypes.c_uint32),
+        ("sd", ctypes.c_void_p), ("ss", ctypes.c_uint32),
+        ("cnt", ctypes.c_size_t),
+    ]
+
+m_v4, m_udp, m_tcp = ms_mod(0), ms_mod(2), ms_mod(3)
+# Verify NtQuerySystemInformation BootTime flows into IPv4 unicast static creation_time
+p_u = EnumEx(mod=ctypes.pointer(m_v4), tbl=10, fa=1)
+assert funcs[3](ctypes.byref(p_u)) == 0 and p_u.cnt >= 1
+us = ctypes.create_string_buffer(p_u.cnt * 8)
+p_u2 = EnumEx(mod=ctypes.pointer(m_v4), tbl=10, fa=1, sd=ctypes.cast(us, ctypes.c_void_p), ss=8, cnt=p_u.cnt)
+assert funcs[3](ctypes.byref(p_u2)) == 0
+assert int.from_bytes(us.raw[0:8], "little") == 0x1122334455667788
+
+# Verify wine_server_call flows into TCP & UDP tables
+p_t = EnumEx(mod=ctypes.pointer(m_tcp), tbl=3, fa=1)
+assert funcs[3](ctypes.byref(p_t)) == 0 and p_t.cnt == 1
+tk = ctypes.create_string_buffer(56)
+td = ctypes.create_string_buffer(24)
+ts = ctypes.create_string_buffer(32)
+p_t2 = EnumEx(mod=ctypes.pointer(m_tcp), tbl=3, fa=1, kd=ctypes.cast(tk, ctypes.c_void_p), ks=56, dd=ctypes.cast(td, ctypes.c_void_p), ds=24, sd=ctypes.cast(ts, ctypes.c_void_p), ss=32, cnt=1)
+assert funcs[3](ctypes.byref(p_t2)) == 0
+assert tk.raw[4:8] == bytes([1, 2, 3, 4])
+assert int.from_bytes(ts.raw[12:16], "little") == 4242
+
+p_d = EnumEx(mod=ctypes.pointer(m_udp), tbl=1, fa=1)
+assert funcs[3](ctypes.byref(p_d)) == 0 and p_d.cnt == 1
+uk = ctypes.create_string_buffer(28)
+us2 = ctypes.create_string_buffer(32)
+p_d2 = EnumEx(mod=ctypes.pointer(m_udp), tbl=1, fa=1, kd=ctypes.cast(uk, ctypes.c_void_p), ks=28, sd=ctypes.cast(us2, ctypes.c_void_p), ss=32, cnt=1)
+assert funcs[3](ctypes.byref(p_d2)) == 0
+assert uk.raw[4:8] == bytes([127, 0, 0, 1])
+assert int.from_bytes(us2.raw[0:4], "little") == 5151
+"""
+            subprocess.run([sys.executable, "-c", child], check=True)
 
 
 if __name__ == "__main__":

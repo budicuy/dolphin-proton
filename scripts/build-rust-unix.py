@@ -109,6 +109,13 @@ TARGETS: dict[str, UnixTarget] = {
         expected_funcs=18,
         expected_wow64_funcs=18,
     ),
+    "nsiproxy": UnixTarget(
+        name="nsiproxy",
+        source="unix/nsiproxy/lib.rs",
+        output_name="nsiproxy.so",
+        expected_funcs=7,
+        expected_wow64_funcs=0,
+    ),
 }
 
 

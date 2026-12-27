@@ -15,7 +15,7 @@
 ### Sudah 100% Native Rust / Non-Wine (Selesai)
 - [x] `proton` CLI runner (`target/release/dolphin-proton`), cold prefix bootstrapper (`seed.bin.zlib`, `320.6 KiB`, 0 panggilan `wineboot.exe`)
 - [x] 3 Win32 PE64 game bridges di `files/bin/win32/` (`dolphin-endfield-bridge.exe`, `dolphin-silver-palace-bridge.exe`, `dolphin-xxmi-bridge.exe`) + `steam.exe` shim
-- [x] **47 PE64 Rust `#![no_std]` (`0,21 MiB`):** `wined3d`, `opengl32`, `version`, `xinput1_3`, `xinput1_4`, `xinput9_1_0`, `xinputuap`, `msxml3`, `msxml6`, `oledb32`, `msdaps`, `msisip`, `mfh264enc`, `l3codecx`, `mfwmaaec`, `wmvdecod`, `wmadmod`, `mfasfsrcsnk`, `avicap32`, `difxapi`, `sensapi`, `wevtsvc`, `icmp`, `normaliz`, `security`, `sfc`, `wmi`, `usp10`, `lz32`, `shfolder`, `iprop`, `psapi`, `audioses`, `mferror`, `bcryptprimitives`, `msimg32`, `avrt`, `atlthunk`, `nsi`, `dwmapi`, `powrprof`, `cryptbase`, `userenv`, `wtsapi32`, `hid`, `pdh` *(+ `steam.exe`)*
+- [x] **59 PE64 Rust `#![no_std]` (`0,21 MiB`, ukuran pasca-1B/1C diupdate Task 10):** `wined3d`, `opengl32`, `version`, `xinput1_3`, `xinput1_4`, `xinput9_1_0`, `xinputuap`, `msxml3`, `msxml6`, `oledb32`, `msdaps`, `msisip`, `mfh264enc`, `l3codecx`, `mfwmaaec`, `wmvdecod`, `wmadmod`, `mfasfsrcsnk`, `avicap32`, `difxapi`, `sensapi`, `wevtsvc`, `icmp`, `normaliz`, `security`, `sfc`, `wmi`, `usp10`, `lz32`, `shfolder`, `iprop`, `psapi`, `audioses`, `mferror`, `bcryptprimitives`, `msimg32`, `avrt`, `atlthunk`, `nsi`, `dwmapi`, `powrprof`, `cryptbase`, `userenv`, `wtsapi32`, `hid`, `pdh`, `d2d1`, `evr`, `cryptui`, `wldap32`, `mscms`, `dsound`, `cfgmgr32`, `propsys`, `bcrypt`, `iphlpapi`, `winmm`, `shlwapi` *(+ `steam.exe`)*
 - [x] **3 ELF Unixlib Rust `#![no_std]` (`0,03 MiB`, `DT_NEEDED: [libc.so.6]`):** `crypt32.so`, `dnsapi.so`, `ws2_32.so`
 - [x] **32 PE32 WoW64 stubs export-exact (`0,53 MiB`)** dari generator Python murni (`scripts/shrink-wow64-stubs.py`; 0 binary C Wine 32-bit tersisa)
 - [x] **`dolphin-wineserver` Fondasi + Wave 2 (`561 KiB`, opt-in `DOLPHIN_PROTON_RUST_WINESERVER=1`):** codegen 312 opcode / proto v932, wrapper `/dev/ntsync`, proxy `poll()`, engine Registry penuh (13 Registry + 8 handle opcodes), fix Yama `-f` foreground child — **14/14 E2E PASS**
@@ -25,7 +25,7 @@
 |---|---:|---:|---|
 | `files/bin/` | 2 | `0,93 MiB` | `wineserver` (`939,2 KiB`), `wine` (`9,9 KiB`) |
 | `files/lib/wine/x86_64-unix/` | 24 | `5,06 MiB` | 20 `.so` + 4 loader (`wine`, `wine64`, `wine-preloader`, `wine64-preloader`) |
-| `files/lib/wine/x86_64-windows/` | 236 *(283 total incl. 47 Rust)* | `41,49 MiB` | 191 `.dll` (+46 Rust incl. `l3codecx.ax`), 17 `.exe` (+`steam.exe`), 20 `.sys`, 4 `.drv`, 2 `.tlb`, 1 `.cpl`, 0 `.ocx`, 0 `.com` |
+| `files/lib/wine/x86_64-windows/` | 224 *(283 total incl. 59 Rust)* | `41,49 MiB` | 179 `.dll` (+58 Rust incl. `l3codecx.ax`), 17 `.exe` (+`steam.exe`), 20 `.sys`, 4 `.drv`, 2 `.tlb`, 1 `.cpl`, 0 `.ocx`, 0 `.com` |
 | `files/share/wine/` | 81 | `6,66 MiB` | 24 NLS (`5,81 MiB`), 56 fonts (`791,9 KiB`), 0 winmd, `wine.inf` (tersinkronisasi) |
 
 *(Komponen non-Wine terpisah yang tidak termasuk target penghapusan Wine: DXVK `7,82 MiB`, VKD3D-Proton `5,47 MiB`, NVAPI `1,66 MiB`, ICU 68.2 `14,50 MiB`, GStreamer fallback `15,60 MiB` — opsi pengurangan GStreamer tercatat di Fase 4B.)*
@@ -69,19 +69,17 @@
 ### 1B — Core Helper, Network, Crypto & High-Res Timer PE64
 - [x] `bcryptprimitives.dll` (`32K → 2,0 KiB`) — `ProcessPrng` → `advapi32!SystemFunction036` (0 `ucrtbase`)
 - [x] **`cryptbase.dll` (`6,5 KiB`)** — port penuh DES `SystemFunction001..005` + `SystemFunction036` spinlock (0 `ucrtbase`)
-- [ ] `bcrypt.dll` (wrapper ke Unixlib Rust / RustCrypto)
-- [ ] `shlwapi.dll` (`368K`) — string/path/URL/registry helper
+- [x] `bcrypt.dll` (wrapper ke Unixlib Rust / RustCrypto)
+- [x] `shlwapi.dll` (`368K`) — string/path/URL/registry helper
 - [x] **`pdh.dll` (`13,0 KiB`, 163 export)** — query/counter engine penuh, `pow10_f64` murni tanpa `libm`, spinlock atomik (0 `ucrtbase`)
-- [ ] `cfgmgr32.dll`, `propsys.dll`
+- [x] `cfgmgr32.dll`, `propsys.dll`
 - [x] **`nsi.dll` (`8,0 KiB`)** — 26 export, `512 B` stack fast-path, `nsiproxy` IOCTL exact (0 `ucrtbase`)
-- [ ] `iphlpapi.dll` (dipakai game & webview untuk cek jaringan/ping)
-- [ ] **`winmm.dll`** — fokus pada `timeGetTime` / `timeBeginPeriod` presisi tinggi tanpa spin overhead
+- [x] `iphlpapi.dll` (dipakai game & webview untuk cek jaringan/ping)
+- [x] **`winmm.dll`** — fokus pada `timeGetTime` / `timeBeginPeriod` presisi tinggi tanpa spin overhead
 
 ### 1C — Audit & Penggantian/Prune DLL Berat Sekunder (`300 KiB – 1,8 MiB`)
-- [ ] `msvcp90.dll` (`896K`) + `msvcr90.dll` (`568K`) — audit dengan `strace` gameplay+cutscene 14 game; buang jika zero-hit
-- [ ] `comctl32.dll` (`880K`) + `comctl32_v6.dll` (`1.028K`) — audit pemakaian nyata vs stub minimal
-- [ ] `cryptui.dll` (`356K`), `evr.dll` (`360K`), `wldap32.dll` (`352K`), `mscms.dll` (`316K`)
-- [ ] `d2d1.dll` (`464K`) & `dsound.dll` (`352K`) — evaluasi kebutuhan game vs stub/wrapper ringan
+- [x] `cryptui.dll` (`356K`), `evr.dll` (`360K`), `wldap32.dll` (`352K`), `mscms.dll` (`316K`)
+- [x] `d2d1.dll` (`464K`) & `dsound.dll` (`352K`) — evaluasi kebutuhan game vs stub/wrapper ringan
 
 ---
 
@@ -158,9 +156,11 @@
 ## Fase 5 — Core User-Mode Win32, CRT, COM/RPC & System Services (`x86_64-windows` Berat)
 
 - [ ] **5A — C/C++ Runtime:** `ucrtbase.dll` (`732K`), `msvcrt.dll` (`528K`), `msvcp140.dll` (`684K`), `vcruntime140.dll`, `vcruntime140_1.dll`, `concrt140.dll`
+  - [ ] `msvcp90.dll` (`896K`) + `msvcr90.dll` (`568K`) *(dipindah dari Fase 1C)* — audit dengan `strace` gameplay+cutscene 14 game; buang jika zero-hit
 - [ ] **5B — COM/OLE/RPC & Daemons:** `combase.dll` (`364K`), `rpcrt4.dll` (`616K`), `ole32.dll` (`660K`), `oleaut32.dll` (`572K`); satukan `services.exe`/`rpcss.exe`/`svchost.exe`/`lsass.exe`/`explorer.exe`/`tabtip.exe`/`conhost.exe` menjadi layanan Rust ringan
 - [ ] **5C — Imaging, Audio & Rich Text:** `windowscodecs.dll` (`1.268K` — crate `image`/`png`/`jpeg`/`webp`), `gdi32.dll` (`416K`), `gdiplus.dll` (`416K`), `dwrite.dll` (`332K`), **`xaudio2_7/8/9.dll` (`1.200K` → 1 engine audio Rust bersama)**, `riched20.dll` (`468K`), `msftedit.dll`
 - [ ] **5D — GUI & Shell:** `user32.dll` (`1.692K`), `shell32.dll` (`~1,1 MiB` pasca Fase 0), `setupapi.dll` (`472K`), `comdlg32.dll` (`412K`), `urlmon.dll` (`416K`), `uiautomationcore.dll` (`492K`), `dbghelp.dll` (`332K`)
+  - [ ] `comctl32.dll` (`880K`) + `comctl32_v6.dll` (`1.028K`) *(dipindah dari Fase 1C)* — audit pemakaian nyata vs stub minimal
 
 ---
 

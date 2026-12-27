@@ -782,6 +782,18 @@ class RustPeTests(unittest.TestCase):
                 ("pdh.dll", 163),
                 ("opengl32.dll", 361),
                 ("wined3d.dll", 371),
+                ("d2d1.dll", 12),
+                ("evr.dll", 28),
+                ("cryptui.dll", 48),
+                ("wldap32.dll", 245),
+                ("mscms.dll", 104),
+                ("dsound.dll", 14),
+                ("cfgmgr32.dll", 276),
+                ("propsys.dll", 208),
+                ("bcrypt.dll", 62),
+                ("iphlpapi.dll", 181),
+                ("winmm.dll", 189),
+                ("shlwapi.dll", 851),
             ):
                 copy_path = Path(tmp) / name
                 shutil.copy2(self.out_dir / name, copy_path)

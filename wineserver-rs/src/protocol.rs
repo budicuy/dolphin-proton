@@ -14,10 +14,184 @@ pub const NEW_THREAD_REQ_REQUEST_FD_OFF: usize = 24;
 pub const NEW_THREAD_REPLY_TID_OFF: usize = 8;
 
 pub const NEW_PROCESS_REQ_SOCKET_FD_OFF: usize = 28;
+pub const NEW_PROCESS_REQ_MACHINE_OFF: usize = 36;
 pub const NEW_PROCESS_REPLY_PID_OFF: usize = 12;
 
 pub const ALLOC_LUID_REPLY_LOW_OFF: usize = 8;
 pub const ALLOC_LUID_REPLY_HIGH_OFF: usize = 12;
+
+// NTSTATUS codes
+pub const STATUS_SUCCESS: u32 = 0x0000_0000;
+pub const STATUS_PENDING: u32 = 0x0000_0103;
+pub const STATUS_OBJECT_NAME_EXISTS: u32 = 0x4000_0000;
+pub const STATUS_PREDEFINED_HANDLE: u32 = 0x4000_0016;
+pub const STATUS_NO_MORE_ENTRIES: u32 = 0x8000_001A;
+pub const STATUS_NOT_IMPLEMENTED: u32 = 0xC000_0002;
+pub const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
+pub const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
+pub const STATUS_NO_MEMORY: u32 = 0xC000_0017;
+pub const STATUS_ACCESS_DENIED: u32 = 0xC000_0022;
+pub const STATUS_BUFFER_TOO_SMALL: u32 = 0xC000_0023;
+pub const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
+pub const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
+pub const STATUS_OBJECT_NAME_COLLISION: u32 = 0xC000_0035;
+pub const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
+pub const STATUS_PRIVILEGE_NOT_HELD: u32 = 0xC000_0061;
+pub const STATUS_NAME_TOO_LONG: u32 = 0xC000_0106;
+pub const STATUS_CANNOT_DELETE: u32 = 0xC000_0121;
+pub const STATUS_NOT_REGISTRY_FILE: u32 = 0xC000_015C;
+pub const STATUS_KEY_DELETED: u32 = 0xC000_017C;
+pub const STATUS_CHILD_MUST_BE_VOLATILE: u32 = 0xC000_0181;
+
+// Registry / Key / Object / Handle flags
+pub const REG_OPTION_VOLATILE: u32 = 0x0000_0001;
+pub const REG_OPTION_CREATE_LINK: u32 = 0x0000_0002;
+
+pub const KEY_QUERY_VALUE: u32 = 0x0000_0001;
+pub const KEY_SET_VALUE: u32 = 0x0000_0002;
+pub const KEY_CREATE_SUB_KEY: u32 = 0x0000_0004;
+pub const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0000_0008;
+pub const KEY_NOTIFY: u32 = 0x0000_0010;
+pub const KEY_CREATE_LINK: u32 = 0x0000_0020;
+pub const KEY_WOW64_64KEY: u32 = 0x0000_0100;
+pub const KEY_WOW64_32KEY: u32 = 0x0000_0200;
+pub const KEY_ALL_ACCESS: u32 = 0x000F_003F;
+pub const KEY_READ: u32 = 0x0002_0019;
+pub const KEY_WRITE: u32 = 0x0002_0006;
+pub const KEY_EXECUTE: u32 = 0x0002_0019;
+pub const SYNCHRONIZE: u32 = 0x0010_0000;
+pub const GENERIC_READ: u32 = 0x8000_0000;
+pub const GENERIC_WRITE: u32 = 0x4000_0000;
+pub const GENERIC_EXECUTE: u32 = 0x2000_0000;
+pub const GENERIC_ALL: u32 = 0x1000_0000;
+
+pub const REG_NONE: u32 = 0;
+pub const REG_SZ: u32 = 1;
+pub const REG_EXPAND_SZ: u32 = 2;
+pub const REG_BINARY: u32 = 3;
+pub const REG_DWORD: u32 = 4;
+pub const REG_LINK: u32 = 6;
+pub const REG_MULTI_SZ: u32 = 7;
+
+pub const REG_NOTIFY_CHANGE_NAME: u32 = 0x01;
+pub const REG_NOTIFY_CHANGE_LAST_SET: u32 = 0x04;
+
+pub const OBJ_INHERIT: u32 = 0x0000_0002;
+pub const OBJ_PERMANENT: u32 = 0x0000_0010;
+pub const OBJ_EXCLUSIVE: u32 = 0x0000_0020;
+pub const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+pub const OBJ_OPENIF: u32 = 0x0000_0080;
+pub const OBJ_OPENLINK: u32 = 0x0000_0100;
+
+pub const DUPLICATE_CLOSE_SOURCE: u32 = 0x0000_0001;
+pub const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
+pub const DUPLICATE_SAME_ATTRIBUTES: u32 = 0x0000_0004;
+
+pub const EVENT_OP_PULSE: i32 = 0;
+pub const EVENT_OP_SET: i32 = 1;
+pub const EVENT_OP_RESET: i32 = 2;
+
+pub const KEY_BASIC_INFO: i32 = 0;
+pub const KEY_NODE_INFO: i32 = 1;
+pub const KEY_FULL_INFO: i32 = 2;
+pub const KEY_NAME_INFO: i32 = 3;
+pub const KEY_CACHED_INFO: i32 = 4;
+
+pub const KEY_VALUE_BASIC_INFO: i32 = 0;
+pub const KEY_VALUE_FULL_INFO: i32 = 1;
+pub const KEY_VALUE_PARTIAL_INFO: i32 = 2;
+
+// Registry & handle byte offsets (verified against include/wine/server_protocol.h via gcc)
+pub const CREATE_KEY_REQ_ACCESS_OFF: usize = 12;
+pub const CREATE_KEY_REQ_OPTIONS_OFF: usize = 16;
+pub const CREATE_KEY_REPLY_HKEY_OFF: usize = 8;
+
+pub const OPEN_KEY_REQ_PARENT_OFF: usize = 12;
+pub const OPEN_KEY_REQ_ACCESS_OFF: usize = 16;
+pub const OPEN_KEY_REQ_ATTRIBUTES_OFF: usize = 20;
+pub const OPEN_KEY_REPLY_HKEY_OFF: usize = 8;
+
+pub const DELETE_KEY_REQ_HKEY_OFF: usize = 12;
+
+pub const FLUSH_KEY_REQ_HKEY_OFF: usize = 12;
+pub const FLUSH_KEY_REPLY_TS_OFF: usize = 8;
+pub const FLUSH_KEY_REPLY_TOTAL_OFF: usize = 16;
+pub const FLUSH_KEY_REPLY_BRANCH_COUNT_OFF: usize = 20;
+
+pub const FLUSH_KEY_DONE_REQ_TS_OFF: usize = 16;
+pub const FLUSH_KEY_DONE_REQ_BRANCH_OFF: usize = 24;
+
+pub const ENUM_KEY_REQ_HKEY_OFF: usize = 12;
+pub const ENUM_KEY_REQ_INDEX_OFF: usize = 16;
+pub const ENUM_KEY_REQ_INFO_CLASS_OFF: usize = 20;
+pub const ENUM_KEY_REPLY_SUBKEYS_OFF: usize = 8;
+pub const ENUM_KEY_REPLY_MAX_SUBKEY_OFF: usize = 12;
+pub const ENUM_KEY_REPLY_MAX_CLASS_OFF: usize = 16;
+pub const ENUM_KEY_REPLY_VALUES_OFF: usize = 20;
+pub const ENUM_KEY_REPLY_MAX_VALUE_OFF: usize = 24;
+pub const ENUM_KEY_REPLY_MAX_DATA_OFF: usize = 28;
+pub const ENUM_KEY_REPLY_MODIF_OFF: usize = 32;
+pub const ENUM_KEY_REPLY_TOTAL_OFF: usize = 40;
+pub const ENUM_KEY_REPLY_NAMELEN_OFF: usize = 44;
+
+pub const SET_KEY_VALUE_REQ_HKEY_OFF: usize = 12;
+pub const SET_KEY_VALUE_REQ_TYPE_OFF: usize = 16;
+pub const SET_KEY_VALUE_REQ_NAMELEN_OFF: usize = 20;
+
+pub const GET_KEY_VALUE_REQ_HKEY_OFF: usize = 12;
+pub const GET_KEY_VALUE_REPLY_TYPE_OFF: usize = 8;
+pub const GET_KEY_VALUE_REPLY_TOTAL_OFF: usize = 12;
+
+pub const ENUM_KEY_VALUE_REQ_HKEY_OFF: usize = 12;
+pub const ENUM_KEY_VALUE_REQ_INDEX_OFF: usize = 16;
+pub const ENUM_KEY_VALUE_REQ_INFO_CLASS_OFF: usize = 20;
+pub const ENUM_KEY_VALUE_REPLY_TYPE_OFF: usize = 8;
+pub const ENUM_KEY_VALUE_REPLY_TOTAL_OFF: usize = 12;
+pub const ENUM_KEY_VALUE_REPLY_NAMELEN_OFF: usize = 16;
+
+pub const DELETE_KEY_VALUE_REQ_HKEY_OFF: usize = 12;
+pub const RENAME_KEY_REQ_HKEY_OFF: usize = 12;
+pub const SAVE_REGISTRY_REQ_HKEY_OFF: usize = 12;
+pub const SAVE_REGISTRY_REPLY_TOTAL_OFF: usize = 8;
+
+pub const SET_REG_NOTIFY_REQ_HKEY_OFF: usize = 12;
+pub const SET_REG_NOTIFY_REQ_EVENT_OFF: usize = 16;
+pub const SET_REG_NOTIFY_REQ_SUBTREE_OFF: usize = 20;
+pub const SET_REG_NOTIFY_REQ_FILTER_OFF: usize = 24;
+
+pub const CLOSE_HANDLE_REQ_HANDLE_OFF: usize = 12;
+pub const SET_HANDLE_INFO_REQ_HANDLE_OFF: usize = 12;
+pub const SET_HANDLE_INFO_REQ_FLAGS_OFF: usize = 16;
+pub const SET_HANDLE_INFO_REQ_MASK_OFF: usize = 20;
+pub const SET_HANDLE_INFO_REPLY_OLD_FLAGS_OFF: usize = 8;
+
+pub const DUP_HANDLE_REQ_SRC_PROC_OFF: usize = 12;
+pub const DUP_HANDLE_REQ_SRC_HANDLE_OFF: usize = 16;
+pub const DUP_HANDLE_REQ_DST_PROC_OFF: usize = 20;
+pub const DUP_HANDLE_REQ_ACCESS_OFF: usize = 24;
+pub const DUP_HANDLE_REQ_ATTRIBUTES_OFF: usize = 28;
+pub const DUP_HANDLE_REQ_OPTIONS_OFF: usize = 32;
+pub const DUP_HANDLE_REPLY_HANDLE_OFF: usize = 8;
+
+pub const GET_OBJ_INFO_REQ_HANDLE_OFF: usize = 12;
+pub const GET_OBJ_INFO_REPLY_ACCESS_OFF: usize = 8;
+pub const GET_OBJ_INFO_REPLY_REF_COUNT_OFF: usize = 12;
+pub const GET_OBJ_INFO_REPLY_HANDLE_COUNT_OFF: usize = 16;
+
+pub const GET_OBJ_NAME_REQ_HANDLE_OFF: usize = 12;
+pub const GET_OBJ_NAME_REPLY_TOTAL_OFF: usize = 8;
+
+pub const GET_OBJ_TYPE_REQ_HANDLE_OFF: usize = 12;
+
+pub const GET_SEC_OBJ_REQ_HANDLE_OFF: usize = 12;
+pub const GET_SEC_OBJ_REQ_INFO_OFF: usize = 16;
+pub const GET_SEC_OBJ_REPLY_SD_LEN_OFF: usize = 8;
+
+pub const SET_SEC_OBJ_REQ_HANDLE_OFF: usize = 12;
+pub const SET_SEC_OBJ_REQ_INFO_OFF: usize = 16;
+
+pub const EVENT_OP_REQ_HANDLE_OFF: usize = 12;
+pub const EVENT_OP_REQ_OP_OFF: usize = 16;
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
@@ -56,11 +230,56 @@ pub struct Luid {
     pub high_part: i32,
 }
 
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ObjectAttributes {
+    pub rootdir: u32,
+    pub attributes: u32,
+    pub sd_len: u32,
+    pub name_len: u32,
+}
+
 const _: () = assert!(std::mem::size_of::<RequestHeader>() == REQUEST_HEADER_SIZE);
 const _: () = assert!(std::mem::size_of::<ReplyHeader>() == REPLY_HEADER_SIZE);
 const _: () = assert!(std::mem::size_of::<SendFd>() == 8);
 const _: () = assert!(std::mem::size_of::<WakeUpReply>() == 16);
 const _: () = assert!(std::mem::size_of::<Luid>() == 8);
+const _: () = assert!(std::mem::size_of::<ObjectAttributes>() == 16);
+
+#[allow(clippy::type_complexity)]
+pub fn parse_object_attributes(
+    data: &[u8],
+) -> Result<(ObjectAttributes, &[u8], &[u8], &[u8]), u32> {
+    if data.is_empty() {
+        return Ok((ObjectAttributes::default(), &[], &[], &[]));
+    }
+    if data.len() < 16 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let attr = ObjectAttributes {
+        rootdir: u32::from_ne_bytes([data[0], data[1], data[2], data[3]]),
+        attributes: u32::from_ne_bytes([data[4], data[5], data[6], data[7]]),
+        sd_len: u32::from_ne_bytes([data[8], data[9], data[10], data[11]]),
+        name_len: u32::from_ne_bytes([data[12], data[13], data[14], data[15]]),
+    };
+    let sd_len = attr.sd_len as usize;
+    let name_len = attr.name_len as usize;
+    if data.len() - 16 < sd_len || data.len() - 16 - sd_len < name_len {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    if (name_len & 1) != 0 || name_len >= 65534 {
+        return Err(STATUS_OBJECT_NAME_INVALID);
+    }
+    let sd = &data[16..16 + sd_len];
+    let name = &data[16 + sd_len..16 + sd_len + name_len];
+    let after_off = (16 + (sd_len & !1) + (name_len & !1) + 3) & !3;
+    let after = if after_off < data.len() {
+        &data[after_off..]
+    } else {
+        &[]
+    };
+    Ok((attr, sd, name, after))
+}
 
 #[derive(Debug, Clone)]
 pub struct RawRequest {
@@ -92,6 +311,10 @@ impl RawRequest {
         self.read_u32(8)
     }
 
+    pub fn read_u16(&self, off: usize) -> u16 {
+        u16::from_ne_bytes([self.fixed[off], self.fixed[off + 1]])
+    }
+
     pub fn read_i32(&self, off: usize) -> i32 {
         i32::from_ne_bytes([
             self.fixed[off],
@@ -107,6 +330,19 @@ impl RawRequest {
             self.fixed[off + 1],
             self.fixed[off + 2],
             self.fixed[off + 3],
+        ])
+    }
+
+    pub fn read_i64(&self, off: usize) -> i64 {
+        i64::from_ne_bytes([
+            self.fixed[off],
+            self.fixed[off + 1],
+            self.fixed[off + 2],
+            self.fixed[off + 3],
+            self.fixed[off + 4],
+            self.fixed[off + 5],
+            self.fixed[off + 6],
+            self.fixed[off + 7],
         ])
     }
 
@@ -149,6 +385,11 @@ impl RawReply {
         self.write_u32(4, size);
     }
 
+    pub fn set_data(&mut self, data: Vec<u8>) {
+        self.set_reply_size(data.len() as u32);
+        self.data = data;
+    }
+
     pub fn read_u32(&self, off: usize) -> u32 {
         u32::from_ne_bytes([
             self.fixed[off],
@@ -173,6 +414,14 @@ impl RawReply {
 
     pub fn write_i32(&mut self, off: usize, val: i32) {
         self.fixed[off..off + 4].copy_from_slice(&val.to_ne_bytes());
+    }
+
+    pub fn write_i64(&mut self, off: usize, val: i64) {
+        self.fixed[off..off + 8].copy_from_slice(&val.to_ne_bytes());
+    }
+
+    pub fn write_u64(&mut self, off: usize, val: u64) {
+        self.fixed[off..off + 8].copy_from_slice(&val.to_ne_bytes());
     }
 }
 
@@ -290,14 +539,39 @@ mod tests {
         assert_eq!(RequestCode::NewThread as i32, 2);
         assert_eq!(RequestCode::InitFirstThread as i32, 5);
         assert_eq!(RequestCode::InitThread as i32, 6);
+        assert_eq!(RequestCode::CreateKey as i32, 86);
+        assert_eq!(RequestCode::OpenKey as i32, 87);
+        assert_eq!(RequestCode::SetKeyValue as i32, 92);
+        assert_eq!(RequestCode::GetKeyValue as i32, 93);
+        assert_eq!(RequestCode::EnumKeyValue as i32, 94);
         assert_eq!(RequestCode::AllocateLocallyUniqueId as i32, 254);
         assert_eq!(RequestCode::GetInprocSyncFd as i32, 301);
         assert_eq!(
             RequestCode::from_i32(254),
             Some(RequestCode::AllocateLocallyUniqueId)
         );
-        assert_eq!(RequestCode::AllocateLocallyUniqueId.name(), "allocate_locally_unique_id");
+        assert_eq!(
+            RequestCode::AllocateLocallyUniqueId.name(),
+            "allocate_locally_unique_id"
+        );
         assert_eq!(RequestCode::from_i32(312), None);
+    }
+
+    #[test]
+    fn parse_object_attributes_handles_alignment() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0x2000_0004u32.to_ne_bytes()); // rootdir
+        buf.extend_from_slice(&OBJ_CASE_INSENSITIVE.to_ne_bytes()); // attributes
+        buf.extend_from_slice(&0u32.to_ne_bytes()); // sd_len
+        buf.extend_from_slice(&6u32.to_ne_bytes()); // name_len = 3 WCHARs
+        buf.extend_from_slice(&[b'A', 0, b'B', 0, b'C', 0, 0, 0]); // padded to 4-byte boundary
+        buf.extend_from_slice(&[b'X', 0]); // class after_data
+        let (attr, sd, name, after) = parse_object_attributes(&buf).unwrap();
+        assert_eq!(attr.rootdir, 0x2000_0004);
+        assert_eq!(attr.attributes, OBJ_CASE_INSENSITIVE);
+        assert!(sd.is_empty());
+        assert_eq!(name.len(), 6);
+        assert_eq!(after, &[b'X', 0]);
     }
 
     #[test]

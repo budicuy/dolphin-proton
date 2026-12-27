@@ -8,11 +8,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::protocol::{
-    ALLOC_LUID_REPLY_HIGH_OFF, ALLOC_LUID_REPLY_LOW_OFF, INIT_FIRST_THREAD_REPLY_TID_OFF,
-    INIT_FIRST_THREAD_REQ_REPLY_FD_OFF, INIT_THREAD_REQ_REPLY_FD_OFF, NEW_PROCESS_REQ_SOCKET_FD_OFF,
-    NEW_THREAD_REPLY_TID_OFF, NEW_THREAD_REQ_REQUEST_FD_OFF, OpcodeStats, RawReply, RawRequest,
-    RequestCode, SERVER_PROTOCOL_VERSION,
+    ALLOC_LUID_REPLY_HIGH_OFF, ALLOC_LUID_REPLY_LOW_OFF, CLOSE_HANDLE_REQ_HANDLE_OFF,
+    DUP_HANDLE_REQ_SRC_HANDLE_OFF, EVENT_OP_REQ_HANDLE_OFF, EVENT_OP_REQ_OP_OFF, EVENT_OP_RESET,
+    EVENT_OP_SET, GET_OBJ_INFO_REQ_HANDLE_OFF, GET_OBJ_NAME_REQ_HANDLE_OFF,
+    GET_OBJ_TYPE_REQ_HANDLE_OFF, GET_SEC_OBJ_REQ_HANDLE_OFF, INIT_FIRST_THREAD_REPLY_TID_OFF,
+    INIT_FIRST_THREAD_REQ_REPLY_FD_OFF, INIT_THREAD_REQ_REPLY_FD_OFF,
+    NEW_PROCESS_REQ_MACHINE_OFF, NEW_PROCESS_REQ_SOCKET_FD_OFF, NEW_THREAD_REPLY_TID_OFF,
+    NEW_THREAD_REQ_REQUEST_FD_OFF, OpcodeStats, RawReply, RawRequest, RequestCode,
+    SERVER_PROTOCOL_VERSION, SET_HANDLE_INFO_REQ_HANDLE_OFF, SET_SEC_OBJ_REQ_HANDLE_OFF,
 };
+use crate::registry::{Registry, TriggeredNotify, is_rust_key_handle};
 use crate::server_dir::{SERVER_SOCKET_NAME, UPSTREAM_SOCKET_NAME, is_lock_held};
 use crate::wire::{
     create_pipe_cloexec, create_unix_socketpair, read_raw_reply, read_raw_request,
@@ -30,6 +35,7 @@ struct InflightFd {
 
 struct ProcessSession {
     id: u64,
+    machine: u16,
     client_msg_fd: OwnedFd,
     upstream_msg_fd: OwnedFd,
     initial_handshake_done: bool,
@@ -49,6 +55,7 @@ struct ThreadSession {
 }
 
 pub struct ProxyConfig {
+    pub prefix: PathBuf,
     pub server_dir: PathBuf,
     pub debug_level: i32,
     pub stats_file: Option<PathBuf>,
@@ -64,6 +71,7 @@ pub struct ProxyServer {
     next_luid_low: u32,
     processes: Vec<ProcessSession>,
     threads: Vec<ThreadSession>,
+    registry: Registry,
     pub stats: OpcodeStats,
 }
 
@@ -192,9 +200,10 @@ impl ProxyServer {
         listener: OwnedFd,
         listener_ino: u64,
         upstream_lock: File,
-    ) -> Self {
+    ) -> io::Result<Self> {
         let upstream_sock_path = config.server_dir.join(UPSTREAM_SOCKET_NAME);
-        Self {
+        let registry = Registry::load_from_prefix(&config.prefix)?;
+        Ok(Self {
             config,
             listener,
             listener_ino,
@@ -204,8 +213,9 @@ impl ProxyServer {
             next_luid_low: 0,
             processes: Vec::new(),
             threads: Vec::new(),
+            registry,
             stats: OpcodeStats::new(),
-        }
+        })
     }
 
     pub fn run(&mut self) -> io::Result<()> {
@@ -301,7 +311,8 @@ impl ProxyServer {
         Ok(())
     }
 
-    fn cleanup_and_flush(&self) {
+    fn cleanup_and_flush(&mut self) {
+        self.registry.flush_dirty_hives();
         if let Some(ref stats_path) = self.config.stats_file
             && let Err(err) = self.stats.write_json(stats_path)
         {
@@ -331,6 +342,7 @@ impl ProxyServer {
         self.next_process_id += 1;
         self.processes.push(ProcessSession {
             id,
+            machine: 0x8664,
             client_msg_fd,
             upstream_msg_fd,
             initial_handshake_done: false,
@@ -548,26 +560,15 @@ impl ProxyServer {
     ) -> io::Result<()> {
         let raw_code = req.req_code_raw();
         let code = RequestCode::from_i32(raw_code);
+        let proc_id = self.processes[proc_idx].id;
+        let is_wow64 = !matches!(self.processes[proc_idx].machine, 0x8664 | 0xAA64);
         let thr_tid = self.threads[thr_idx].tid;
         let is_first = self.threads[thr_idx].is_first_thread;
 
-        if code == Some(RequestCode::AllocateLocallyUniqueId)
-            && self.threads[thr_idx].client_reply_w.is_some()
+        if self.threads[thr_idx].client_reply_w.is_some()
+            && let Some(c) = code
+            && self.try_dispatch_rust(proc_id, is_wow64, thr_idx, c, &req)?
         {
-            self.next_luid_low = self.next_luid_low.wrapping_add(1).max(1);
-            let mut reply = RawReply::zeroed();
-            reply.set_error(0);
-            reply.set_reply_size(0);
-            reply.write_u32(ALLOC_LUID_REPLY_LOW_OFF, self.next_luid_low);
-            // Disjoint high_part prevents collisions with upstream C wineserver LUIDs (high_part = 0).
-            reply.write_i32(ALLOC_LUID_REPLY_HIGH_OFF, 1);
-            self.stats.record_rust(RequestCode::AllocateLocallyUniqueId);
-            let cw = self.threads[thr_idx]
-                .client_reply_w
-                .as_ref()
-                .unwrap()
-                .as_raw_fd();
-            write_raw_reply(cw, &reply)?;
             return Ok(());
         }
 
@@ -672,6 +673,10 @@ impl ProxyServer {
 
         if code == Some(RequestCode::NewProcess) {
             let sock_fd_num = req.read_i32(NEW_PROCESS_REQ_SOCKET_FD_OFF);
+            let child_machine = match req.read_u16(NEW_PROCESS_REQ_MACHINE_OFF) {
+                0 => 0x8664,
+                m => m,
+            };
             let mut pending_child: Option<(OwnedFd, OwnedFd)> = None;
             if let Some(popped) = self.pop_inflight_fd(proc_idx, thr_tid, sock_fd_num)
                 && let Some(child_client_msg_fd) = popped.unix_fd
@@ -696,10 +701,12 @@ impl ProxyServer {
             if reply.error() == 0
                 && let Some((child_client_msg_fd, child_up_local)) = pending_child
             {
-                let id = self.next_process_id;
+                let child_id = self.next_process_id;
                 self.next_process_id += 1;
+                self.registry.inherit_handles(proc_id, child_id);
                 self.processes.push(ProcessSession {
-                    id,
+                    id: child_id,
+                    machine: child_machine,
                     client_msg_fd: child_client_msg_fd,
                     upstream_msg_fd: child_up_local,
                     initial_handshake_done: false,
@@ -725,6 +732,144 @@ impl ProxyServer {
         Ok(())
     }
 
+    fn try_dispatch_rust(
+        &mut self,
+        proc_id: u64,
+        is_wow64: bool,
+        thr_idx: usize,
+        code: RequestCode,
+        req: &RawRequest,
+    ) -> io::Result<bool> {
+        let mut triggered: Vec<TriggeredNotify> = Vec::new();
+        let reply = match code {
+            RequestCode::AllocateLocallyUniqueId => {
+                self.next_luid_low = self.next_luid_low.wrapping_add(1).max(1);
+                let mut r = RawReply::zeroed();
+                r.set_error(0);
+                r.set_reply_size(0);
+                r.write_u32(ALLOC_LUID_REPLY_LOW_OFF, self.next_luid_low);
+                // Disjoint high_part prevents collisions with upstream C wineserver LUIDs (high_part = 0).
+                r.write_i32(ALLOC_LUID_REPLY_HIGH_OFF, 1);
+                r
+            }
+            RequestCode::CreateKey => {
+                let (r, t) = self.registry.handle_create_key(proc_id, is_wow64, req);
+                triggered = t;
+                r
+            }
+            RequestCode::OpenKey => self.registry.handle_open_key(proc_id, is_wow64, req),
+            RequestCode::DeleteKey => {
+                let (r, t) = self.registry.handle_delete_key(proc_id, req);
+                triggered = t;
+                r
+            }
+            RequestCode::EnumKey => self.registry.handle_enum_key(proc_id, req),
+            RequestCode::SetKeyValue => {
+                let (r, t) = self.registry.handle_set_key_value(proc_id, req);
+                triggered = t;
+                r
+            }
+            RequestCode::GetKeyValue => self.registry.handle_get_key_value(proc_id, req),
+            RequestCode::EnumKeyValue => self.registry.handle_enum_key_value(proc_id, req),
+            RequestCode::DeleteKeyValue => {
+                let (r, t) = self.registry.handle_delete_key_value(proc_id, req);
+                triggered = t;
+                r
+            }
+            RequestCode::RenameKey => {
+                let (r, t) = self.registry.handle_rename_key(proc_id, req);
+                triggered = t;
+                r
+            }
+            RequestCode::FlushKey => self.registry.handle_flush_key(proc_id, req),
+            RequestCode::FlushKeyDone => self.registry.handle_flush_key_done(req),
+            RequestCode::SaveRegistry => self.registry.handle_save_registry(proc_id, req),
+            RequestCode::SetRegistryNotification => {
+                let (r, reset_ev) = self.registry.handle_set_registry_notification(proc_id, req);
+                if let Some(ev) = reset_ev {
+                    self.send_upstream_event_op(proc_id, ev, EVENT_OP_RESET);
+                }
+                r
+            }
+            RequestCode::CloseHandle
+                if is_rust_key_handle(req.read_u32(CLOSE_HANDLE_REQ_HANDLE_OFF)) =>
+            {
+                let (r, t) = self.registry.handle_close_handle(proc_id, req);
+                triggered = t;
+                r
+            }
+            RequestCode::SetHandleInfo
+                if is_rust_key_handle(req.read_u32(SET_HANDLE_INFO_REQ_HANDLE_OFF)) =>
+            {
+                self.registry.handle_set_handle_info(proc_id, req)
+            }
+            RequestCode::DupHandle
+                if is_rust_key_handle(req.read_u32(DUP_HANDLE_REQ_SRC_HANDLE_OFF)) =>
+            {
+                let (r, t) = self.registry.handle_dup_handle(proc_id, req);
+                triggered = t;
+                r
+            }
+            RequestCode::GetObjectInfo
+                if is_rust_key_handle(req.read_u32(GET_OBJ_INFO_REQ_HANDLE_OFF)) =>
+            {
+                self.registry.handle_get_object_info(proc_id, req)
+            }
+            RequestCode::GetObjectName
+                if is_rust_key_handle(req.read_u32(GET_OBJ_NAME_REQ_HANDLE_OFF)) =>
+            {
+                self.registry.handle_get_object_name(proc_id, req)
+            }
+            RequestCode::GetObjectType
+                if is_rust_key_handle(req.read_u32(GET_OBJ_TYPE_REQ_HANDLE_OFF)) =>
+            {
+                self.registry.handle_get_object_type(proc_id, req)
+            }
+            RequestCode::GetSecurityObject
+                if is_rust_key_handle(req.read_u32(GET_SEC_OBJ_REQ_HANDLE_OFF)) =>
+            {
+                self.registry.handle_get_security_object(proc_id, req)
+            }
+            RequestCode::SetSecurityObject
+                if is_rust_key_handle(req.read_u32(SET_SEC_OBJ_REQ_HANDLE_OFF)) =>
+            {
+                self.registry.handle_set_security_object(proc_id, req)
+            }
+            _ => return Ok(false),
+        };
+
+        self.stats.record_rust(code);
+        for notify in triggered {
+            self.send_upstream_event_op(notify.proc_id, notify.event_handle, EVENT_OP_SET);
+        }
+        let cw = self.threads[thr_idx]
+            .client_reply_w
+            .as_ref()
+            .unwrap()
+            .as_raw_fd();
+        write_raw_reply(cw, &reply)?;
+        Ok(true)
+    }
+
+    fn send_upstream_event_op(&mut self, target_proc_id: u64, event_handle: u32, op: i32) {
+        let Some(target_thr_idx) = self.threads.iter().position(|t| {
+            !t.dead && t.process_id == target_proc_id && t.upstream_reply_r.is_some()
+        }) else {
+            return;
+        };
+        let Some(target_proc_idx) = self.find_process_idx(target_proc_id) else {
+            return;
+        };
+        let mut req = RawRequest::zeroed();
+        req.write_i32(0, RequestCode::EventOp as i32);
+        req.write_u32(EVENT_OP_REQ_HANDLE_OFF, event_handle);
+        req.write_i32(EVENT_OP_REQ_OP_OFF, op);
+        let uw = self.threads[target_thr_idx].upstream_req_w.as_raw_fd();
+        if write_raw_request(uw, &req).is_ok() {
+            let _ = self.read_reply_and_drain(target_proc_idx, target_thr_idx);
+        }
+    }
+
     fn read_reply_and_drain(&mut self, proc_idx: usize, thr_idx: usize) -> io::Result<RawReply> {
         let ur = self.threads[thr_idx]
             .upstream_reply_r
@@ -745,6 +890,9 @@ impl ProxyServer {
             .map(|p| p.id)
             .collect();
         if !dead_proc_ids.is_empty() {
+            for &pid in &dead_proc_ids {
+                let _ = self.registry.close_process_handles(pid);
+            }
             for thr in &mut self.threads {
                 if dead_proc_ids.contains(&thr.process_id) {
                     thr.dead = true;

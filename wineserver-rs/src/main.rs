@@ -298,6 +298,7 @@ fn run_daemon(args: CliArgs) -> io::Result<i32> {
             }
         }
         let code = run_proxy_body(
+            prefix,
             server_dir,
             upstream_bin,
             args.persistent,
@@ -309,6 +310,7 @@ fn run_daemon(args: CliArgs) -> io::Result<i32> {
     }
 
     run_proxy_body(
+        prefix,
         server_dir,
         upstream_bin,
         args.persistent,
@@ -319,6 +321,7 @@ fn run_daemon(args: CliArgs) -> io::Result<i32> {
 }
 
 fn run_proxy_body(
+    prefix: PathBuf,
     server_dir: PathBuf,
     upstream_bin: PathBuf,
     persistent: Option<Option<u64>>,
@@ -358,11 +361,12 @@ fn run_proxy_body(
     }
 
     let config = ProxyConfig {
+        prefix,
         server_dir,
         debug_level,
         stats_file,
     };
-    let mut server = ProxyServer::new(config, listener, listener_ino, upstream_lock);
+    let mut server = ProxyServer::new(config, listener, listener_ino, upstream_lock)?;
     server.run()?;
     Ok(0)
 }

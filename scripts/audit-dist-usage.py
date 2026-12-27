@@ -138,9 +138,34 @@ CONSERVATIVE_KEEP: frozenset[str] = (
             "msvproc.dll",
             "vidreszr.dll",
             "msvdsp.dll",
-            # Core OLE Automation typelibs (checked separately during triage)
+            # Core OLE Automation typelibs
             "stdole2.tlb",
             "stdole32.tlb",
+            # Cross-hardware (AMD GPU) & ICU forwarder compatibility
+            "amd_ags_x64.dll",
+            "amd_ags_x64.so",
+            "atidxx64.dll",
+            "amdxc64.dll",
+            "icuin.dll",
+            # System browser URL protocol handler (wine.inf http/https/mailto)
+            "winebrowser.exe",
+            # Kernel drivers (.sys -> Fase 6D; conservative per spec)
+            "http.sys",
+            "netio.sys",
+            "ksecdd.sys",
+            "cng.sys",
+            "tdi.sys",
+            "scsiport.sys",
+            "usbd.sys",
+            "wmilib.sys",
+            # VC++ / OpenMP / WinRT C++ runtime siblings (conservative for gameplay/DLC)
+            "vcomp140.dll",
+            "msvcp_win.dll",
+            "msvcp140_atomic_wait.dll",
+            "msvcp140_codecvt_ids.dll",
+            "vccorlib140.dll",
+            # UI glyph font required by wine.inf [FontsNT]
+            "marlett.ttf",
         }
     )
 )
@@ -451,11 +476,12 @@ def scan_seed_refs(seed_path: Path) -> set[str]:
     if not seed_path.is_file():
         return set()
     raw = seed_path.read_bytes()
-    if not raw.startswith(_SEED_MAGIC):
+    payload = zlib.decompress(raw)
+    if not payload.startswith(_SEED_MAGIC):
         return set()
-    payload = zlib.decompress(raw[len(_SEED_MAGIC) :])
-    meta_len = struct.unpack_from("<I", payload, 0)[0]
-    meta = json.loads(payload[4 : 4 + meta_len].decode("utf-8"))
+    offset = len(_SEED_MAGIC)
+    meta_len = struct.unpack_from("<I", payload, offset)[0]
+    meta = json.loads(payload[offset + 4 : offset + 4 + meta_len].decode("utf-8"))
     refs: set[str] = set()
     for entry in meta.get("copies", []):
         if isinstance(entry, list) and len(entry) >= 3:
@@ -742,7 +768,11 @@ def classify_entries(
 
         is_used = bool(gh or idep or rh or crefs)
 
-        if n in conservative_keep:
+        # Keep ALL 24 NLS codepages and locale bitmap fonts from win32u/font.c conservatively
+        if entry.category in ("share/wine/nls", "share/wine/fonts"):
+            bucket = "ember3_core_or_conservative"
+            reason = "locale_or_font_keep"
+        elif n in conservative_keep:
             bucket = "ember3_core_or_conservative"
             if n in ALREADY_RUST_FILES:
                 reason = "already_rust"

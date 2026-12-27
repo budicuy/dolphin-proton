@@ -289,25 +289,36 @@ pub struct SendFd {
 
 const _: () = assert!(std::mem::size_of::<SendFd>() == 8);
 
+/// Decodes a fixed-size `#[repr(C)]` protocol request struct from `raw.fixed`.
+///
+/// `T` must be plain-old-data where every bit pattern is valid (no Rust `bool`,
+/// `enum`, or reference fields). Wire sizes exceeding `MAX_REQUEST_SIZE` fail
+/// to compile.
 #[inline]
 pub fn decode_req<T: Copy>(raw: &RawRequest) -> T {
-    let sz = core::mem::size_of::<T>();
-    assert!(
-        sz <= MAX_REQUEST_SIZE,
-        "request struct exceeds MAX_REQUEST_SIZE"
-    );
-    // Safety: caller supplies a #[repr(C)] POD protocol request struct <= MAX_REQUEST_SIZE.
+    const {
+        assert!(core::mem::size_of::<T>() <= MAX_REQUEST_SIZE);
+    }
+    // Safety: raw.fixed holds MAX_REQUEST_SIZE readable bytes, T fits within it
+    // (checked at compile time), and caller guarantees T is POD for all bit patterns.
     unsafe { core::ptr::read_unaligned(raw.fixed.as_ptr().cast::<T>()) }
 }
 
+/// Copies a fixed-size `#[repr(C)]` protocol reply struct into `dst.fixed`,
+/// zeroes trailing bytes in `dst.fixed`, and calls `dst.data.clear()` to drop
+/// any stale vararg payload while preserving `dst.data`'s heap capacity.
+///
+/// `T` must be plain-old-data with no uninitialized padding or union tail bytes
+/// (construct with `Default::default()` or zeroed memory before encoding).
+/// Sizes exceeding `MAX_REQUEST_SIZE` fail to compile.
 #[inline]
 pub fn encode_reply_into<T: Copy>(dst: &mut RawReply, val: &T) {
+    const {
+        assert!(core::mem::size_of::<T>() <= MAX_REQUEST_SIZE);
+    }
     let sz = core::mem::size_of::<T>();
-    assert!(
-        sz <= MAX_REQUEST_SIZE,
-        "reply struct exceeds MAX_REQUEST_SIZE"
-    );
-    // Safety: dst.fixed is MAX_REQUEST_SIZE writable bytes and val is Copy POD of size <= MAX_REQUEST_SIZE.
+    // Safety: dst.fixed is MAX_REQUEST_SIZE writable bytes, T fits within it
+    // (checked at compile time), and caller ensures val has no uninitialized bytes.
     unsafe {
         core::ptr::copy_nonoverlapping(
             (val as *const T).cast::<u8>(),
@@ -318,8 +329,13 @@ pub fn encode_reply_into<T: Copy>(dst: &mut RawReply, val: &T) {
     if sz < MAX_REQUEST_SIZE {
         dst.fixed[sz..].fill(0);
     }
+    dst.data.clear();
 }
 
+/// Allocates a `RawReply`, encodes `val` into `fixed`, and attaches `vararg` if non-empty.
+///
+/// `T` must satisfy the same plain-old-data and initialized-bytes contract as
+/// [`encode_reply_into`].
 #[inline]
 pub fn encode_reply<T: Copy>(val: &T, vararg: Vec<u8>) -> RawReply {
     let mut reply = RawReply::zeroed();

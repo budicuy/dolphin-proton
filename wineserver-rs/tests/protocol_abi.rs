@@ -3,19 +3,27 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use wineserver_rs::protocol::{
-    AccessCheckReply, AccessCheckRequest, ApcCall, ApcResult, AsyncData, CpuTopologyOverride,
+    AccessCheckReply, AccessCheckRequest, ApcCall, ApcCallAsyncIo, ApcCallCreateThread,
+    ApcCallDupHandle, ApcCallMapView, ApcCallMapViewEx, ApcCallUnmapView, ApcCallVirtualAlloc,
+    ApcCallVirtualAllocEx, ApcCallVirtualFlush, ApcCallVirtualFree, ApcCallVirtualLock,
+    ApcCallVirtualProtect, ApcCallVirtualQuery, ApcCallVirtualUnlock, ApcResult, ApcResultAsyncIo,
+    ApcResultBreakProcess, ApcResultCreateThread, ApcResultDupHandle, ApcResultMapView,
+    ApcResultMapViewEx, ApcResultUnmapView, ApcResultVirtualAlloc, ApcResultVirtualAllocEx,
+    ApcResultVirtualFlush, ApcResultVirtualFree, ApcResultVirtualLock, ApcResultVirtualProtect,
+    ApcResultVirtualQuery, ApcResultVirtualUnlock, ApcType, AsyncData, CpuTopologyOverride,
     CreateEventReply, CreateEventRequest, CreateJobReply, CreateJobRequest, CreateMutexReply,
     CreateMutexRequest, CreateSemaphoreReply, CreateSemaphoreRequest, CreateTimerReply,
     CreateTimerRequest, DupHandleReply, DupHandleRequest, FSYNC_SHM_PAGE_SIZE,
-    FSYNC_USED_BY_SERVER, FsyncFreeShmIdxReply, FsyncFreeShmIdxRequest, GenericMap,
+    FSYNC_USED_BY_SERVER, FsyncFreeShmIdxReply, FsyncFreeShmIdxRequest, FsyncType, GenericMap,
     GetApcResultReply, GetApcResultRequest, GetInprocAlertFdReply, GetInprocAlertFdRequest,
     GetInprocSyncFdReply, GetInprocSyncFdRequest, InitFirstThreadReply, InitFirstThreadRequest,
-    InprocSyncType, Luid, LuidAttr, MAX_REQUEST_SIZE, NewProcessReply, NewProcessRequest,
+    InprocSyncType, IrpType, Luid, LuidAttr, MAX_REQUEST_SIZE, NewProcessReply, NewProcessRequest,
     NewThreadReply, NewThreadRequest, ObjLocator, ObjectAttributes, OpenTokenReply,
     OpenTokenRequest, QueueApcReply, QueueApcRequest, RawReply, RawRequest, Rectangle,
-    ReplyHeader, RequestHeader, SelectOp, SelectOpcode, SelectReply, SelectRequest,
-    SetJobCompletionPortReply, SetJobCompletionPortRequest, SetTimerReply, SetTimerRequest,
-    StartupInfoData, TIMEOUT_INFINITE, WakeUpReply, decode_req, encode_reply, encode_reply_into,
+    ReplyHeader, RequestHeader, SelectOp, SelectOpKeyedEvent, SelectOpSignalAndWait, SelectOpWait,
+    SelectOpcode, SelectReply, SelectRequest, SetJobCompletionPortReply,
+    SetJobCompletionPortRequest, SetTimerReply, SetTimerRequest, StartupInfoData, TIMEOUT_INFINITE,
+    UserApc, WakeUpReply, decode_req, encode_reply, encode_reply_into,
 };
 
 fn find_wine_dirs() -> Option<(PathBuf, PathBuf)> {
@@ -76,8 +84,50 @@ fn wave3a_struct_sizes_and_offsets_match_c_header() {
     assert_eq!(FSYNC_SHM_PAGE_SIZE, 0x10000);
     assert_eq!(FSYNC_USED_BY_SERVER, 0x7eadfeef);
     assert_eq!(TIMEOUT_INFINITE, i64::MAX);
+    assert_eq!(SelectOpcode::None as i32, 0);
     assert_eq!(SelectOpcode::Wait as i32, 1);
+    assert_eq!(SelectOpcode::WaitAll as i32, 2);
+    assert_eq!(SelectOpcode::SignalAndWait as i32, 3);
+    assert_eq!(SelectOpcode::KeyedEventWait as i32, 4);
+    assert_eq!(SelectOpcode::KeyedEventRelease as i32, 5);
+    assert_eq!(InprocSyncType::Unknown as i32, 0);
+    assert_eq!(InprocSyncType::Internal as i32, 1);
+    assert_eq!(InprocSyncType::Event as i32, 2);
+    assert_eq!(InprocSyncType::Mutex as i32, 3);
     assert_eq!(InprocSyncType::Semaphore as i32, 4);
+    assert_eq!(ApcType::None as i32, 0);
+    assert_eq!(ApcType::User as i32, 1);
+    assert_eq!(ApcType::AsyncIo as i32, 2);
+    assert_eq!(ApcType::VirtualAlloc as i32, 3);
+    assert_eq!(ApcType::VirtualAllocEx as i32, 4);
+    assert_eq!(ApcType::VirtualFree as i32, 5);
+    assert_eq!(ApcType::VirtualQuery as i32, 6);
+    assert_eq!(ApcType::VirtualProtect as i32, 7);
+    assert_eq!(ApcType::VirtualFlush as i32, 8);
+    assert_eq!(ApcType::VirtualLock as i32, 9);
+    assert_eq!(ApcType::VirtualUnlock as i32, 10);
+    assert_eq!(ApcType::MapView as i32, 11);
+    assert_eq!(ApcType::MapViewEx as i32, 12);
+    assert_eq!(ApcType::UnmapView as i32, 13);
+    assert_eq!(ApcType::CreateThread as i32, 14);
+    assert_eq!(ApcType::DupHandle as i32, 15);
+    assert_eq!(FsyncType::Semaphore as i32, 1);
+    assert_eq!(FsyncType::AutoEvent as i32, 2);
+    assert_eq!(FsyncType::ManualEvent as i32, 3);
+    assert_eq!(FsyncType::Mutex as i32, 4);
+    assert_eq!(FsyncType::AutoServer as i32, 5);
+    assert_eq!(FsyncType::ManualServer as i32, 6);
+    assert_eq!(FsyncType::Queue as i32, 7);
+    assert_eq!(IrpType::None as i32, 0);
+    assert_eq!(IrpType::Create as i32, 1);
+    assert_eq!(IrpType::Close as i32, 2);
+    assert_eq!(IrpType::Read as i32, 3);
+    assert_eq!(IrpType::Write as i32, 4);
+    assert_eq!(IrpType::Flush as i32, 5);
+    assert_eq!(IrpType::Ioctl as i32, 6);
+    assert_eq!(IrpType::Volume as i32, 7);
+    assert_eq!(IrpType::Free as i32, 8);
+    assert_eq!(IrpType::Cancel as i32, 9);
 
     let specs = vec![
         spec!(
@@ -212,6 +262,43 @@ fn wave3a_struct_sizes_and_offsets_match_c_header() {
             ]
         ),
         spec!(
+            "__typeof__(((union select_op *)0)->wait)",
+            SelectOpWait,
+            [
+                field!(SelectOpWait, op),
+                field!(SelectOpWait, handles),
+                field!(SelectOpWait, __pad),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union select_op *)0)->signal_and_wait)",
+            SelectOpSignalAndWait,
+            [
+                field!(SelectOpSignalAndWait, op),
+                field!(SelectOpSignalAndWait, wait),
+                field!(SelectOpSignalAndWait, signal),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union select_op *)0)->keyed_event)",
+            SelectOpKeyedEvent,
+            [
+                field!(SelectOpKeyedEvent, op),
+                field!(SelectOpKeyedEvent, handle),
+                field!(SelectOpKeyedEvent, key),
+            ]
+        ),
+        spec!(
+            "struct user_apc",
+            UserApc,
+            [
+                field!(UserApc, r#type, "type"),
+                field!(UserApc, flags),
+                field!(UserApc, func),
+                field!(UserApc, args),
+            ]
+        ),
+        spec!(
             "union apc_call",
             ApcCall,
             [
@@ -234,6 +321,168 @@ fn wave3a_struct_sizes_and_offsets_match_c_header() {
             ]
         ),
         spec!(
+            "__typeof__(((union apc_call *)0)->async_io)",
+            ApcCallAsyncIo,
+            [
+                field!(ApcCallAsyncIo, r#type, "type"),
+                field!(ApcCallAsyncIo, status),
+                field!(ApcCallAsyncIo, user),
+                field!(ApcCallAsyncIo, sb),
+                field!(ApcCallAsyncIo, result),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_call *)0)->virtual_alloc)",
+            ApcCallVirtualAlloc,
+            [
+                field!(ApcCallVirtualAlloc, r#type, "type"),
+                field!(ApcCallVirtualAlloc, op_type),
+                field!(ApcCallVirtualAlloc, addr),
+                field!(ApcCallVirtualAlloc, size),
+                field!(ApcCallVirtualAlloc, zero_bits),
+                field!(ApcCallVirtualAlloc, prot),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_call *)0)->virtual_alloc_ex)",
+            ApcCallVirtualAllocEx,
+            [
+                field!(ApcCallVirtualAllocEx, r#type, "type"),
+                field!(ApcCallVirtualAllocEx, op_type),
+                field!(ApcCallVirtualAllocEx, addr),
+                field!(ApcCallVirtualAllocEx, size),
+                field!(ApcCallVirtualAllocEx, limit_low),
+                field!(ApcCallVirtualAllocEx, limit_high),
+                field!(ApcCallVirtualAllocEx, align),
+                field!(ApcCallVirtualAllocEx, prot),
+                field!(ApcCallVirtualAllocEx, attributes),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_call *)0)->virtual_free)",
+            ApcCallVirtualFree,
+            [
+                field!(ApcCallVirtualFree, r#type, "type"),
+                field!(ApcCallVirtualFree, op_type),
+                field!(ApcCallVirtualFree, addr),
+                field!(ApcCallVirtualFree, size),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_call *)0)->virtual_query)",
+            ApcCallVirtualQuery,
+            [
+                field!(ApcCallVirtualQuery, r#type, "type"),
+                field!(ApcCallVirtualQuery, __pad),
+                field!(ApcCallVirtualQuery, addr),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_call *)0)->virtual_protect)",
+            ApcCallVirtualProtect,
+            [
+                field!(ApcCallVirtualProtect, r#type, "type"),
+                field!(ApcCallVirtualProtect, prot),
+                field!(ApcCallVirtualProtect, addr),
+                field!(ApcCallVirtualProtect, size),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_call *)0)->virtual_flush)",
+            ApcCallVirtualFlush,
+            [
+                field!(ApcCallVirtualFlush, r#type, "type"),
+                field!(ApcCallVirtualFlush, __pad),
+                field!(ApcCallVirtualFlush, addr),
+                field!(ApcCallVirtualFlush, size),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_call *)0)->virtual_lock)",
+            ApcCallVirtualLock,
+            [
+                field!(ApcCallVirtualLock, r#type, "type"),
+                field!(ApcCallVirtualLock, __pad),
+                field!(ApcCallVirtualLock, addr),
+                field!(ApcCallVirtualLock, size),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_call *)0)->virtual_unlock)",
+            ApcCallVirtualUnlock,
+            [
+                field!(ApcCallVirtualUnlock, r#type, "type"),
+                field!(ApcCallVirtualUnlock, __pad),
+                field!(ApcCallVirtualUnlock, addr),
+                field!(ApcCallVirtualUnlock, size),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_call *)0)->map_view)",
+            ApcCallMapView,
+            [
+                field!(ApcCallMapView, r#type, "type"),
+                field!(ApcCallMapView, handle),
+                field!(ApcCallMapView, addr),
+                field!(ApcCallMapView, size),
+                field!(ApcCallMapView, offset),
+                field!(ApcCallMapView, zero_bits),
+                field!(ApcCallMapView, alloc_type),
+                field!(ApcCallMapView, prot),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_call *)0)->map_view_ex)",
+            ApcCallMapViewEx,
+            [
+                field!(ApcCallMapViewEx, r#type, "type"),
+                field!(ApcCallMapViewEx, handle),
+                field!(ApcCallMapViewEx, addr),
+                field!(ApcCallMapViewEx, size),
+                field!(ApcCallMapViewEx, offset),
+                field!(ApcCallMapViewEx, limit_low),
+                field!(ApcCallMapViewEx, limit_high),
+                field!(ApcCallMapViewEx, alloc_type),
+                field!(ApcCallMapViewEx, prot),
+                field!(ApcCallMapViewEx, machine),
+                field!(ApcCallMapViewEx, __pad),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_call *)0)->unmap_view)",
+            ApcCallUnmapView,
+            [
+                field!(ApcCallUnmapView, r#type, "type"),
+                field!(ApcCallUnmapView, flags),
+                field!(ApcCallUnmapView, addr),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_call *)0)->create_thread)",
+            ApcCallCreateThread,
+            [
+                field!(ApcCallCreateThread, r#type, "type"),
+                field!(ApcCallCreateThread, flags),
+                field!(ApcCallCreateThread, func),
+                field!(ApcCallCreateThread, arg),
+                field!(ApcCallCreateThread, zero_bits),
+                field!(ApcCallCreateThread, reserve),
+                field!(ApcCallCreateThread, commit),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_call *)0)->dup_handle)",
+            ApcCallDupHandle,
+            [
+                field!(ApcCallDupHandle, r#type, "type"),
+                field!(ApcCallDupHandle, src_handle),
+                field!(ApcCallDupHandle, dst_process),
+                field!(ApcCallDupHandle, access),
+                field!(ApcCallDupHandle, attributes),
+                field!(ApcCallDupHandle, options),
+            ]
+        ),
+        spec!(
             "union apc_result",
             ApcResult,
             [
@@ -253,6 +502,158 @@ fn wave3a_struct_sizes_and_offsets_match_c_header() {
                 field!(ApcResult, create_thread),
                 field!(ApcResult, dup_handle),
                 field!(ApcResult, break_process),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_result *)0)->async_io)",
+            ApcResultAsyncIo,
+            [
+                field!(ApcResultAsyncIo, r#type, "type"),
+                field!(ApcResultAsyncIo, status),
+                field!(ApcResultAsyncIo, total),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_result *)0)->virtual_alloc)",
+            ApcResultVirtualAlloc,
+            [
+                field!(ApcResultVirtualAlloc, r#type, "type"),
+                field!(ApcResultVirtualAlloc, status),
+                field!(ApcResultVirtualAlloc, addr),
+                field!(ApcResultVirtualAlloc, size),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_result *)0)->virtual_alloc_ex)",
+            ApcResultVirtualAllocEx,
+            [
+                field!(ApcResultVirtualAllocEx, r#type, "type"),
+                field!(ApcResultVirtualAllocEx, status),
+                field!(ApcResultVirtualAllocEx, addr),
+                field!(ApcResultVirtualAllocEx, size),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_result *)0)->virtual_free)",
+            ApcResultVirtualFree,
+            [
+                field!(ApcResultVirtualFree, r#type, "type"),
+                field!(ApcResultVirtualFree, status),
+                field!(ApcResultVirtualFree, addr),
+                field!(ApcResultVirtualFree, size),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_result *)0)->virtual_query)",
+            ApcResultVirtualQuery,
+            [
+                field!(ApcResultVirtualQuery, r#type, "type"),
+                field!(ApcResultVirtualQuery, status),
+                field!(ApcResultVirtualQuery, base),
+                field!(ApcResultVirtualQuery, alloc_base),
+                field!(ApcResultVirtualQuery, size),
+                field!(ApcResultVirtualQuery, state),
+                field!(ApcResultVirtualQuery, prot),
+                field!(ApcResultVirtualQuery, alloc_prot),
+                field!(ApcResultVirtualQuery, alloc_type),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_result *)0)->virtual_protect)",
+            ApcResultVirtualProtect,
+            [
+                field!(ApcResultVirtualProtect, r#type, "type"),
+                field!(ApcResultVirtualProtect, status),
+                field!(ApcResultVirtualProtect, addr),
+                field!(ApcResultVirtualProtect, size),
+                field!(ApcResultVirtualProtect, prot),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_result *)0)->virtual_flush)",
+            ApcResultVirtualFlush,
+            [
+                field!(ApcResultVirtualFlush, r#type, "type"),
+                field!(ApcResultVirtualFlush, status),
+                field!(ApcResultVirtualFlush, addr),
+                field!(ApcResultVirtualFlush, size),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_result *)0)->virtual_lock)",
+            ApcResultVirtualLock,
+            [
+                field!(ApcResultVirtualLock, r#type, "type"),
+                field!(ApcResultVirtualLock, status),
+                field!(ApcResultVirtualLock, addr),
+                field!(ApcResultVirtualLock, size),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_result *)0)->virtual_unlock)",
+            ApcResultVirtualUnlock,
+            [
+                field!(ApcResultVirtualUnlock, r#type, "type"),
+                field!(ApcResultVirtualUnlock, status),
+                field!(ApcResultVirtualUnlock, addr),
+                field!(ApcResultVirtualUnlock, size),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_result *)0)->map_view)",
+            ApcResultMapView,
+            [
+                field!(ApcResultMapView, r#type, "type"),
+                field!(ApcResultMapView, status),
+                field!(ApcResultMapView, addr),
+                field!(ApcResultMapView, size),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_result *)0)->map_view_ex)",
+            ApcResultMapViewEx,
+            [
+                field!(ApcResultMapViewEx, r#type, "type"),
+                field!(ApcResultMapViewEx, status),
+                field!(ApcResultMapViewEx, addr),
+                field!(ApcResultMapViewEx, size),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_result *)0)->unmap_view)",
+            ApcResultUnmapView,
+            [
+                field!(ApcResultUnmapView, r#type, "type"),
+                field!(ApcResultUnmapView, status),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_result *)0)->create_thread)",
+            ApcResultCreateThread,
+            [
+                field!(ApcResultCreateThread, r#type, "type"),
+                field!(ApcResultCreateThread, status),
+                field!(ApcResultCreateThread, pid),
+                field!(ApcResultCreateThread, tid),
+                field!(ApcResultCreateThread, teb),
+                field!(ApcResultCreateThread, handle),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_result *)0)->dup_handle)",
+            ApcResultDupHandle,
+            [
+                field!(ApcResultDupHandle, r#type, "type"),
+                field!(ApcResultDupHandle, status),
+                field!(ApcResultDupHandle, handle),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union apc_result *)0)->break_process)",
+            ApcResultBreakProcess,
+            [
+                field!(ApcResultBreakProcess, r#type, "type"),
+                field!(ApcResultBreakProcess, status),
             ]
         ),
         spec!(
@@ -741,6 +1142,7 @@ fn zero_copy_roundtrip_encode_decode() {
     let mut dst = RawReply::zeroed();
     dst.fixed.fill(0xAA);
     dst.data.reserve(128);
+    dst.data.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
     let initial_cap = dst.data.capacity();
 
     let rep = InitFirstThreadReply {
@@ -757,6 +1159,7 @@ fn zero_copy_roundtrip_encode_decode() {
         __pad_36: [0; 4],
     };
     encode_reply_into(&mut dst, &rep);
+    assert!(dst.data.is_empty(), "encode_reply_into must clear stale vararg data");
     assert_eq!(dst.data.capacity(), initial_cap);
     assert_eq!(dst.read_u32(8), 0x0020);
     assert_eq!(dst.read_u32(12), 0x0024);

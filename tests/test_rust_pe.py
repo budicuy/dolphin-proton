@@ -609,6 +609,10 @@ class RustPeTests(unittest.TestCase):
         # 208 active exports (incl. 21 active NONAME) plus 212 empty RVA=0x0 ordinal gaps
         # filtered by _parse_exports.
         specs = {
+            "bcrypt.dll": (
+                {"advapi32.dll", "kernel32.dll", "ntdll.dll"},
+                62,
+            ),
             "cfgmgr32.dll": (
                 {"advapi32.dll", "kernel32.dll", "ntdll.dll", "sechost.dll"},
                 276,

@@ -768,6 +768,22 @@ TARGETS: dict[str, PeTarget] = {
         wine_builtin=True,
         default_stage_subdir="rust-pe/x86_64-windows",
     ),
+    "bcrypt": PeTarget(
+        name="bcrypt",
+        kind="dll",
+        source="win32/dll/bcrypt/lib.rs",
+        output_name="bcrypt.dll",
+        entry="_DllMainCRTStartup",
+        import_defs=(
+            "win32/dll/bcrypt/advapi32.def",
+            "win32/dll/bcrypt/kernel32.def",
+            "win32/dll/bcrypt/ntdll.def",
+        ),
+        export_def="win32/dll/bcrypt/exports.def",
+        include_syms=("bcrypt_stub_not_impl",),
+        wine_builtin=True,
+        default_stage_subdir="rust-pe/x86_64-windows",
+    ),
 }
 
 

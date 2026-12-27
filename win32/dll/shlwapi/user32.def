@@ -1,0 +1,23 @@
+LIBRARY user32.dll
+EXPORTS
+    CharNextA
+    CharPrevA
+    GetClientRect
+    GetDC
+    GetDlgItem
+    GetMenuItemCount
+    GetMenuItemInfoW
+    GetParent
+    GetWindowLongW
+    IsChild
+    LoadStringA
+    LoadStringW
+    MessageBoxA
+    MessageBoxW
+    ReleaseDC
+    SendMessageTimeoutA
+    SendMessageTimeoutW
+    SendMessageW
+    SetParent
+    SetWindowLongW
+    SetWindowTextW

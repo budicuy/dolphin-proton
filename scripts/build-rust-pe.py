@@ -823,6 +823,32 @@ TARGETS: dict[str, PeTarget] = {
         wine_builtin=True,
         default_stage_subdir="rust-pe/x86_64-windows",
     ),
+    "shlwapi": PeTarget(
+        name="shlwapi",
+        kind="dll",
+        source="win32/dll/shlwapi/lib.rs",
+        output_name="shlwapi.dll",
+        entry="_DllMainCRTStartup",
+        import_defs=(
+            "win32/dll/shlwapi/advapi32.def",
+            "win32/dll/shlwapi/gdi32.def",
+            "win32/dll/shlwapi/kernel32.def",
+            "win32/dll/shlwapi/kernelbase.def",
+            "win32/dll/shlwapi/ole32.def",
+            "win32/dll/shlwapi/oleaut32.def",
+            "win32/dll/shlwapi/shcore.def",
+            "win32/dll/shlwapi/shell32.def",
+            "win32/dll/shlwapi/user32.def",
+        ),
+        export_def="win32/dll/shlwapi/exports.def",
+        include_syms=(
+            "shlwapi_stub_enotimpl",
+            "shlwapi_stub_false",
+            "shlwapi_stub_zero",
+        ),
+        wine_builtin=True,
+        default_stage_subdir="rust-pe/x86_64-windows",
+    ),
 }
 
 

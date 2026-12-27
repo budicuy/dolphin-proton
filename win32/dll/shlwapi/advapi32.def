@@ -1,0 +1,14 @@
+LIBRARY advapi32.dll
+EXPORTS
+    GetCurrentHwProfileA
+    RegCloseKey
+    RegDeleteKeyA
+    RegDeleteKeyW
+    RegDeleteValueA
+    RegOpenKeyExA
+    RegOpenKeyExW
+    RegQueryInfoKeyA
+    RegQueryInfoKeyW
+    RegQueryValueExA
+    RegQueryValueExW
+    RegSetValueExA

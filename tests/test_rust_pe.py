@@ -642,6 +642,21 @@ class RustPeTests(unittest.TestCase):
                 189,
                 96 * 1024,
             ),
+            "shlwapi.dll": (
+                {
+                    "advapi32.dll",
+                    "gdi32.dll",
+                    "kernel32.dll",
+                    "kernelbase.dll",
+                    "ole32.dll",
+                    "oleaut32.dll",
+                    "shcore.dll",
+                    "shell32.dll",
+                    "user32.dll",
+                },
+                851,
+                96 * 1024,
+            ),
         }
         for dll_name, (allowed_dlls, expected_count, max_size) in specs.items():
             with self.subTest(dll=dll_name):
@@ -662,6 +677,58 @@ class RustPeTests(unittest.TestCase):
                     [(o, n) for o, n, _ in exports],
                     [(o, n) for o, n, _ in base_exps],
                 )
+                if dll_name == "shlwapi.dll":
+                    export_cache: dict[str, tuple[set[str], set[int]]] = {}
+                    for ord_num, exp_name, target in exports:
+                        if target.startswith("0x"):
+                            continue
+                        tgt_dll, tgt_sym = target.split(".", 1)
+                        tgt_key = tgt_dll.lower()
+                        if tgt_key not in export_cache:
+                            tgt_path = self.out_dir / f"{tgt_key}.dll"
+                            if not tgt_path.is_file():
+                                tgt_path = baseline_win / f"{tgt_key}.dll"
+                            self.assertTrue(
+                                tgt_path.is_file(),
+                                f"shlwapi @{ord_num} {exp_name} forwards to missing DLL {tgt_key}.dll",
+                            )
+                            tgt_exps = _parse_exports(self.readobj, tgt_path)
+                            export_cache[tgt_key] = (
+                                {n for _, n, _ in tgt_exps if n},
+                                {o for o, _, _ in tgt_exps},
+                            )
+                        tgt_names, tgt_ords = export_cache[tgt_key]
+                        if tgt_sym.startswith("#"):
+                            self.assertIn(
+                                int(tgt_sym[1:]),
+                                tgt_ords,
+                                f"shlwapi @{ord_num} {exp_name} -> {target} missing ordinal",
+                            )
+                        else:
+                            self.assertIn(
+                                tgt_sym,
+                                tgt_names,
+                                f"shlwapi @{ord_num} {exp_name} -> {target} missing symbol",
+                            )
+                    for core_dll in ("kernelbase.dll", "shcore.dll"):
+                        core_path = baseline_win / core_dll
+                        core_imports = _parse_imports(self.readobj, core_path)
+                        self.assertNotIn(
+                            "shlwapi.dll",
+                            core_imports,
+                            f"{core_dll} statically imports shlwapi.dll (cycle)",
+                        )
+                        core_exports = _parse_exports(self.readobj, core_path)
+                        back_fwds = [
+                            (o, n, t)
+                            for o, n, t in core_exports
+                            if not t.startswith("0x") and t.lower().startswith("shlwapi.")
+                        ]
+                        self.assertEqual(
+                            back_fwds,
+                            [],
+                            f"{core_dll} forwards back to shlwapi.dll: {back_fwds}",
+                        )
 
     def test_builtin_signature_and_exports_survive_llvm_strip(self) -> None:
         strip_bin = _find_llvm_tool("llvm-strip")

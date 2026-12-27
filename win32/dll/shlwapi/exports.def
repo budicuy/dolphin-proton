@@ -1,0 +1,852 @@
+EXPORTS
+    ParseURLA=kernelbase.ParseURLA @1
+    ParseURLW=kernelbase.ParseURLW @2
+    PathFileExistsDefExtA @3 NONAME
+    PathFileExistsDefExtW @4 NONAME
+    PathFindOnPathExA @5 NONAME
+    PathFindOnPathExW @6 NONAME
+    SHAllocShared @7
+    SHLockShared @8
+    SHUnlockShared @9
+    SHFreeShared @10
+    SHMapHandle @11 NONAME
+    SHCreateMemStream=shcore.SHCreateMemStream @12
+    shlwapi_ord_13=shlwapi_stub_false @13 NONAME
+    GetAcceptLanguagesA=kernelbase.GetAcceptLanguagesA @14
+    GetAcceptLanguagesW=kernelbase.GetAcceptLanguagesW @15
+    SHCreateThread=shcore.SHCreateThread @16
+    shlwapi_ord_17=shlwapi_stub_enotimpl @17 NONAME
+    shlwapi_ord_18=shlwapi_stub_enotimpl @18 NONAME
+    shlwapi_ord_19=shlwapi_stub_false @19 NONAME
+    shlwapi_ord_20=shlwapi_stub_false @20 NONAME
+    shlwapi_ord_21=shlwapi_stub_false @21 NONAME
+    shlwapi_ord_22=shlwapi_stub_false @22 NONAME
+    SHStringFromGUIDA @23 NONAME
+    SHStringFromGUIDW @24 NONAME
+    shlwapi_fwd_25=user32.IsCharAlphaW @25 NONAME
+    shlwapi_fwd_26=user32.IsCharUpperW @26 NONAME
+    shlwapi_fwd_27=user32.IsCharLowerW @27 NONAME
+    shlwapi_fwd_28=user32.IsCharAlphaNumericW @28 NONAME
+    IsCharSpaceW=kernelbase.IsCharSpaceW @29
+    shlwapi_fwd_30=kernelbase.IsCharBlankW @30 NONAME
+    shlwapi_fwd_31=kernelbase.IsCharPunctW @31 NONAME
+    shlwapi_fwd_32=kernelbase.IsCharCntrlW @32 NONAME
+    shlwapi_fwd_33=kernelbase.IsCharDigitW @33 NONAME
+    shlwapi_fwd_34=kernelbase.IsCharXDigitW @34 NONAME
+    GetStringType3ExW @35 NONAME
+    shlwapi_fwd_36=user32.AppendMenuW @36 NONAME
+    shlwapi_fwd_37=user32.CallWindowProcW @37 NONAME
+    shlwapi_fwd_38=user32.CharLowerW @38 NONAME
+    shlwapi_fwd_39=user32.CharLowerBuffW @39 NONAME
+    shlwapi_fwd_40=user32.CharNextW @40 NONAME
+    shlwapi_fwd_41=user32.CharPrevW @41 NONAME
+    shlwapi_fwd_42=user32.CharToOemW @42 NONAME
+    shlwapi_fwd_43=user32.CharUpperW @43 NONAME
+    shlwapi_fwd_44=user32.CharUpperBuffW @44 NONAME
+    shlwapi_fwd_45=kernel32.CompareStringW @45 NONAME
+    shlwapi_fwd_46=user32.CopyAcceleratorTableW @46 NONAME
+    shlwapi_fwd_47=user32.CreateAcceleratorTableW @47 NONAME
+    shlwapi_fwd_48=gdi32.CreateDCW @48 NONAME
+    shlwapi_fwd_49=user32.CreateDialogParamW @49 NONAME
+    shlwapi_fwd_50=kernel32.CreateDirectoryW @50 NONAME
+    shlwapi_fwd_51=kernel32.CreateEventW @51 NONAME
+    shlwapi_fwd_52=kernel32.CreateFileW @52 NONAME
+    shlwapi_fwd_53=gdi32.CreateFontIndirectW @53 NONAME
+    shlwapi_fwd_54=gdi32.CreateICW @54 NONAME
+    shlwapi_fwd_55=user32.CreateWindowExW @55 NONAME
+    shlwapi_fwd_56=user32.DefWindowProcW @56 NONAME
+    shlwapi_fwd_57=kernel32.DeleteFileW @57 NONAME
+    shlwapi_fwd_58=user32.DialogBoxIndirectParamW @58 NONAME
+    shlwapi_fwd_59=user32.DialogBoxParamW @59 NONAME
+    shlwapi_fwd_60=user32.DispatchMessageW @60 NONAME
+    shlwapi_fwd_61=user32.DrawTextW @61 NONAME
+    shlwapi_fwd_62=gdi32.EnumFontFamiliesW @62 NONAME
+    shlwapi_fwd_63=gdi32.EnumFontFamiliesExW @63 NONAME
+    shlwapi_fwd_64=kernel32.EnumResourceNamesW @64 NONAME
+    shlwapi_fwd_65=kernel32.FindFirstFileW @65 NONAME
+    shlwapi_fwd_66=kernel32.FindResourceW @66 NONAME
+    shlwapi_fwd_67=user32.FindWindowW @67 NONAME
+    shlwapi_fwd_68=kernel32.FormatMessageW @68 NONAME
+    shlwapi_fwd_69=user32.GetClassInfoW @69 NONAME
+    shlwapi_fwd_70=user32.GetClassLongW @70 NONAME
+    shlwapi_fwd_71=user32.GetClassNameW @71 NONAME
+    shlwapi_fwd_72=user32.GetClipboardFormatNameW @72 NONAME
+    shlwapi_fwd_73=kernel32.GetCurrentDirectoryW @73 NONAME
+    shlwapi_fwd_74=user32.GetDlgItemTextW @74 NONAME
+    shlwapi_fwd_75=kernel32.GetFileAttributesW @75 NONAME
+    shlwapi_fwd_76=kernel32.GetFullPathNameW @76 NONAME
+    shlwapi_fwd_77=kernel32.GetLocaleInfoW @77 NONAME
+    shlwapi_fwd_78=user32.GetMenuStringW @78 NONAME
+    shlwapi_fwd_79=user32.GetMessageW @79 NONAME
+    shlwapi_fwd_80=kernel32.GetModuleFileNameW @80 NONAME
+    shlwapi_fwd_81=kernel32.GetSystemDirectoryW @81 NONAME
+    shlwapi_fwd_82=kernel32.SearchPathW @82 NONAME
+    shlwapi_fwd_83=kernel32.GetModuleHandleW @83 NONAME
+    shlwapi_fwd_84=gdi32.GetObjectW @84 NONAME
+    shlwapi_fwd_85=kernel32.GetPrivateProfileIntW @85 NONAME
+    shlwapi_fwd_86=kernel32.GetProfileStringW @86 NONAME
+    shlwapi_fwd_87=user32.GetPropW @87 NONAME
+    shlwapi_fwd_88=kernel32.GetStringTypeExW @88 NONAME
+    shlwapi_fwd_89=kernel32.GetTempFileNameW @89 NONAME
+    shlwapi_fwd_90=kernel32.GetTempPathW @90 NONAME
+    shlwapi_fwd_91=gdi32.GetTextExtentPoint32W @91 NONAME
+    shlwapi_fwd_92=gdi32.GetTextFaceW @92 NONAME
+    shlwapi_fwd_93=gdi32.GetTextMetricsW @93 NONAME
+    shlwapi_fwd_94=user32.GetWindowLongW @94 NONAME
+    shlwapi_fwd_95=user32.GetWindowTextW @95 NONAME
+    shlwapi_fwd_96=user32.GetWindowTextLengthW @96 NONAME
+    shlwapi_fwd_97=kernel32.GetWindowsDirectoryW @97 NONAME
+    shlwapi_fwd_98=user32.InsertMenuW @98 NONAME
+    shlwapi_fwd_99=user32.IsDialogMessageW @99 NONAME
+    shlwapi_fwd_100=user32.LoadAcceleratorsW @100 NONAME
+    shlwapi_fwd_101=user32.LoadBitmapW @101 NONAME
+    shlwapi_fwd_102=user32.LoadCursorW @102 NONAME
+    shlwapi_fwd_103=user32.LoadIconW @103 NONAME
+    shlwapi_fwd_104=user32.LoadImageW @104 NONAME
+    shlwapi_fwd_105=kernel32.LoadLibraryExW @105 NONAME
+    shlwapi_fwd_106=user32.LoadMenuW @106 NONAME
+    shlwapi_fwd_107=user32.LoadStringW @107 NONAME
+    shlwapi_fwd_108=user32.MessageBoxIndirectW @108 NONAME
+    shlwapi_fwd_109=user32.ModifyMenuW @109 NONAME
+    shlwapi_fwd_110=gdi32.GetCharWidth32W @110 NONAME
+    shlwapi_fwd_111=gdi32.GetCharacterPlacementW @111 NONAME
+    shlwapi_fwd_112=kernel32.CopyFileW @112 NONAME
+    shlwapi_fwd_113=kernel32.MoveFileW @113 NONAME
+    shlwapi_fwd_114=user32.OemToCharW @114 NONAME
+    shlwapi_fwd_115=kernel32.OutputDebugStringW @115 NONAME
+    shlwapi_fwd_116=user32.PeekMessageW @116 NONAME
+    shlwapi_fwd_117=user32.PostMessageW @117 NONAME
+    shlwapi_fwd_118=user32.PostThreadMessageW @118 NONAME
+    shlwapi_fwd_119=advapi32.RegCreateKeyW @119 NONAME
+    shlwapi_fwd_120=advapi32.RegCreateKeyExW @120 NONAME
+    shlwapi_fwd_121=advapi32.RegDeleteKeyW @121 NONAME
+    shlwapi_fwd_122=advapi32.RegEnumKeyW @122 NONAME
+    shlwapi_fwd_123=advapi32.RegEnumKeyExW @123 NONAME
+    shlwapi_fwd_124=advapi32.RegOpenKeyW @124 NONAME
+    shlwapi_fwd_125=advapi32.RegOpenKeyExW @125 NONAME
+    shlwapi_fwd_126=advapi32.RegQueryInfoKeyW @126 NONAME
+    shlwapi_fwd_127=advapi32.RegQueryValueW @127 NONAME
+    shlwapi_fwd_128=advapi32.RegQueryValueExW @128 NONAME
+    shlwapi_fwd_129=advapi32.RegSetValueW @129 NONAME
+    shlwapi_fwd_130=advapi32.RegSetValueExW @130 NONAME
+    shlwapi_fwd_131=user32.RegisterClassW @131 NONAME
+    shlwapi_fwd_132=user32.RegisterClipboardFormatW @132 NONAME
+    shlwapi_fwd_133=user32.RegisterWindowMessageW @133 NONAME
+    shlwapi_fwd_134=user32.RemovePropW @134 NONAME
+    shlwapi_fwd_135=user32.SendDlgItemMessageW @135 NONAME
+    shlwapi_fwd_136=user32.SendMessageW @136 NONAME
+    shlwapi_fwd_137=kernel32.SetCurrentDirectoryW @137 NONAME
+    shlwapi_fwd_138=user32.SetDlgItemTextW @138 NONAME
+    shlwapi_fwd_139=user32.SetMenuItemInfoW @139 NONAME
+    shlwapi_fwd_140=user32.SetPropW @140 NONAME
+    shlwapi_fwd_141=user32.SetWindowLongW @141 NONAME
+    shlwapi_fwd_142=user32.SetWindowsHookExW @142 NONAME
+    shlwapi_fwd_143=user32.SetWindowTextW @143 NONAME
+    shlwapi_fwd_144=gdi32.StartDocW @144 NONAME
+    shlwapi_fwd_145=user32.SystemParametersInfoW @145 NONAME
+    shlwapi_fwd_146=user32.TranslateAcceleratorW @146 NONAME
+    shlwapi_fwd_147=user32.UnregisterClassW @147 NONAME
+    shlwapi_fwd_148=user32.VkKeyScanW @148 NONAME
+    shlwapi_fwd_149=user32.WinHelpW @149 NONAME
+    shlwapi_fwd_150=user32.wvsprintfW @150 NONAME
+    StrCmpNCA=kernelbase.StrCmpNCA @151
+    StrCmpNCW=kernelbase.StrCmpNCW @152
+    StrCmpNICA=kernelbase.StrCmpNICA @153
+    StrCmpNICW=kernelbase.StrCmpNICW @154
+    StrCmpCA=kernelbase.StrCmpCA @155
+    StrCmpCW=kernelbase.StrCmpCW @156
+    StrCmpICA=kernelbase.StrCmpICA @157
+    StrCmpICW=kernelbase.StrCmpICW @158
+    shlwapi_fwd_159=kernel32.CompareStringW @159 NONAME
+    shlwapi_ord_160=shlwapi_stub_enotimpl @160 NONAME
+    shlwapi_ord_161=shlwapi_stub_enotimpl @161 NONAME
+    shlwapi_fwd_162=kernelbase.SHTruncateString @162 NONAME
+    shlwapi_ord_163=shlwapi_stub_enotimpl @163 NONAME
+    shlwapi_ord_164=shlwapi_stub_enotimpl @164 NONAME
+    SHSetWindowBits @165 NONAME
+    shlwapi_ord_166=shlwapi_stub_false @166 NONAME
+    SHSetParentHwnd @167 NONAME
+    ConnectToConnectionPoint @168
+    IUnknown_AtomicRelease=shcore.IUnknown_AtomicRelease @169
+    PathSkipLeadingSlashesA @170 NONAME
+    SHIsSameObject @171 NONAME
+    IUnknown_GetWindow @172
+    IUnknown_SetOwner @173 NONAME
+    IUnknown_SetSite=shcore.IUnknown_SetSite @174
+    IUnknown_GetClassID @175 NONAME
+    IUnknown_QueryService=shcore.IUnknown_QueryService @176
+    shlwapi_ord_177=shlwapi_stub_false @177 NONAME
+    shlwapi_ord_178=shlwapi_stub_false @178 NONAME
+    SHMenuIndexFromID @179 NONAME
+    shlwapi_ord_180=shlwapi_stub_false @180 NONAME
+    shlwapi_ord_181=shlwapi_stub_false @181 NONAME
+    shlwapi_ord_182=shlwapi_stub_false @182 NONAME
+    shlwapi_ord_183=shlwapi_stub_false @183 NONAME
+    IStream_Read=shcore.IStream_Read @184
+    SHMessageBoxCheckA @185
+    shlwapi_ord_186=shlwapi_stub_enotimpl @186 NONAME
+    shlwapi_ord_187=shlwapi_stub_enotimpl @187 NONAME
+    shlwapi_ord_188=shlwapi_stub_enotimpl @188 NONAME
+    shlwapi_ord_189=shlwapi_stub_enotimpl @189 NONAME
+    shlwapi_ord_190=shlwapi_stub_enotimpl @190 NONAME
+    SHMessageBoxCheckW @191
+    shlwapi_ord_192=shlwapi_stub_enotimpl @192 NONAME
+    shlwapi_ord_193=shlwapi_stub_enotimpl @193 NONAME
+    shlwapi_ord_194=shlwapi_stub_enotimpl @194 NONAME
+    shlwapi_ord_195=shlwapi_stub_false @195 NONAME
+    shlwapi_ord_196=shlwapi_stub_enotimpl @196 NONAME
+    shlwapi_ord_197=shlwapi_stub_enotimpl @197 NONAME
+    shlwapi_ord_198=shlwapi_stub_enotimpl @198 NONAME
+    IUnknown_Set=shcore.IUnknown_Set @199
+    shlwapi_ord_200=shlwapi_stub_enotimpl @200 NONAME
+    shlwapi_ord_201=shlwapi_stub_enotimpl @201 NONAME
+    shlwapi_ord_202=shlwapi_stub_enotimpl @202 NONAME
+    SHStripMneumonicA @203
+    SHIsChildOrSelf @204
+    shlwapi_ord_205=shlwapi_stub_enotimpl @205 NONAME
+    shlwapi_ord_206=shlwapi_stub_enotimpl @206 NONAME
+    shlwapi_ord_207=shlwapi_stub_enotimpl @207 NONAME
+    shlwapi_ord_208=shlwapi_stub_enotimpl @208 NONAME
+    shlwapi_ord_209=shlwapi_stub_enotimpl @209 NONAME
+    shlwapi_ord_210=shlwapi_stub_enotimpl @210 NONAME
+    shlwapi_ord_211=shlwapi_stub_enotimpl @211 NONAME
+    IStream_Write=shcore.IStream_Write @212
+    IStream_Reset=shcore.IStream_Reset @213
+    IStream_Size=shcore.IStream_Size @214
+    SHAnsiToUnicode=shcore.SHAnsiToUnicode @215
+    shlwapi_ord_216=shlwapi_stub_enotimpl @216 NONAME
+    SHUnicodeToAnsi=shcore.SHUnicodeToAnsi @217
+    shlwapi_ord_218=shlwapi_stub_enotimpl @218 NONAME
+    QISearch=kernelbase.QISearch @219
+    shlwapi_ord_220=shlwapi_stub_enotimpl @220 NONAME
+    shlwapi_ord_221=shlwapi_stub_enotimpl @221 NONAME
+    shlwapi_ord_222=shlwapi_stub_false @222 NONAME
+    shlwapi_ord_223=shlwapi_stub_false @223 NONAME
+    shlwapi_ord_224=shlwapi_stub_false @224 NONAME
+    SHStripMneumonicW @225
+    shlwapi_ord_226=shlwapi_stub_enotimpl @226 NONAME
+    shlwapi_ord_227=shlwapi_stub_enotimpl @227 NONAME
+    shlwapi_ord_228=shlwapi_stub_enotimpl @228 NONAME
+    shlwapi_ord_229=shlwapi_stub_enotimpl @229 NONAME
+    shlwapi_ord_230=shlwapi_stub_enotimpl @230 NONAME
+    shlwapi_ord_231=shlwapi_stub_enotimpl @231 NONAME
+    shlwapi_ord_232=shlwapi_stub_enotimpl @232 NONAME
+    shlwapi_ord_233=shlwapi_stub_enotimpl @233 NONAME
+    shlwapi_ord_234=shlwapi_stub_enotimpl @234 NONAME
+    shlwapi_ord_235=shlwapi_stub_enotimpl @235 NONAME
+    shlwapi_ord_236=shlwapi_stub_enotimpl @236 NONAME
+    shlwapi_ord_237=shlwapi_stub_false @237 NONAME
+    shlwapi_ord_238=shlwapi_stub_false @238 NONAME
+    shlwapi_ord_239=shlwapi_stub_false @239 NONAME
+    shlwapi_ord_240=shlwapi_stub_enotimpl @240 NONAME
+    shlwapi_ord_241=shlwapi_stub_enotimpl @241 NONAME
+    shlwapi_ord_242=shlwapi_stub_enotimpl @242 NONAME
+    shlwapi_ord_243=shlwapi_stub_enotimpl @243 NONAME
+    shlwapi_ord_244=shlwapi_stub_enotimpl @244 NONAME
+    shlwapi_ord_245=shlwapi_stub_enotimpl @245 NONAME
+    shlwapi_ord_246=shlwapi_stub_enotimpl @246 NONAME
+    shlwapi_ord_247=shlwapi_stub_enotimpl @247 NONAME
+    shlwapi_ord_248=shlwapi_stub_enotimpl @248 NONAME
+    shlwapi_ord_249=shlwapi_stub_enotimpl @249 NONAME
+    shlwapi_ord_250=shlwapi_stub_enotimpl @250 NONAME
+    shlwapi_ord_251=shlwapi_stub_enotimpl @251 NONAME
+    shlwapi_ord_252=shlwapi_stub_enotimpl @252 NONAME
+    shlwapi_ord_253=shlwapi_stub_enotimpl @253 NONAME
+    shlwapi_ord_254=shlwapi_stub_enotimpl @254 NONAME
+    shlwapi_ord_255=shlwapi_stub_enotimpl @255 NONAME
+    IUnknown_GetSite=shcore.IUnknown_GetSite @256
+    shlwapi_ord_257=shlwapi_stub_enotimpl @257 NONAME
+    shlwapi_ord_258=shlwapi_stub_enotimpl @258 NONAME
+    shlwapi_ord_259=shlwapi_stub_enotimpl @259 NONAME
+    shlwapi_ord_260=shlwapi_stub_enotimpl @260 NONAME
+    shlwapi_ord_261=shlwapi_stub_enotimpl @261 NONAME
+    shlwapi_ord_262=shlwapi_stub_enotimpl @262 NONAME
+    shlwapi_ord_263=shlwapi_stub_enotimpl @263 NONAME
+    shlwapi_ord_264=shlwapi_stub_enotimpl @264 NONAME
+    shlwapi_ord_265=shlwapi_stub_enotimpl @265 NONAME
+    shlwapi_ord_266=shlwapi_stub_enotimpl @266 NONAME
+    shlwapi_ord_267=shlwapi_stub_enotimpl @267 NONAME
+    shlwapi_ord_268=shlwapi_stub_enotimpl @268 NONAME
+    shlwapi_ord_269=shlwapi_stub_enotimpl @269 NONAME
+    shlwapi_ord_270=shlwapi_stub_enotimpl @270 NONAME
+    shlwapi_ord_271=shlwapi_stub_enotimpl @271 NONAME
+    shlwapi_ord_272=shlwapi_stub_enotimpl @272 NONAME
+    shlwapi_ord_273=shlwapi_stub_enotimpl @273 NONAME
+    shlwapi_ord_274=shlwapi_stub_enotimpl @274 NONAME
+    shlwapi_ord_275=shlwapi_stub_enotimpl @275 NONAME
+    WhichPlatform @276
+    shlwapi_ord_277=shlwapi_stub_enotimpl @277 NONAME
+    shlwapi_ord_278=shlwapi_stub_enotimpl @278 NONAME
+    shlwapi_ord_279=shlwapi_stub_enotimpl @279 NONAME
+    SHRegGetIntW=shcore.SHRegGetIntW @280
+    shlwapi_ord_281=shlwapi_stub_enotimpl @281 NONAME
+    shlwapi_ord_282=shlwapi_stub_enotimpl @282 NONAME
+    shlwapi_ord_283=shlwapi_stub_enotimpl @283 NONAME
+    shlwapi_ord_284=shlwapi_stub_enotimpl @284 NONAME
+    shlwapi_ord_285=shlwapi_stub_enotimpl @285 NONAME
+    shlwapi_ord_286=shlwapi_stub_enotimpl @286 NONAME
+    shlwapi_ord_287=shlwapi_stub_enotimpl @287 NONAME
+    shlwapi_ord_288=shlwapi_stub_enotimpl @288 NONAME
+    shlwapi_ord_289=shlwapi_stub_false @289 NONAME
+    shlwapi_ord_290=shlwapi_stub_enotimpl @290 NONAME
+    shlwapi_ord_291=shlwapi_stub_false @291 NONAME
+    shlwapi_ord_292=shlwapi_stub_false @292 NONAME
+    shlwapi_ord_293=shlwapi_stub_enotimpl @293 NONAME
+    shlwapi_ord_294=shlwapi_stub_false @294 NONAME
+    shlwapi_ord_295=shlwapi_stub_false @295 NONAME
+    shlwapi_ord_296=shlwapi_stub_enotimpl @296 NONAME
+    shlwapi_ord_297=shlwapi_stub_enotimpl @297 NONAME
+    shlwapi_fwd_298=kernel32.WritePrivateProfileStringW @298 NONAME
+    shlwapi_fwd_299=gdi32.ExtTextOutW @299 NONAME
+    shlwapi_fwd_300=gdi32.CreateFontW @300 NONAME
+    shlwapi_fwd_301=user32.DrawTextExW @301 NONAME
+    shlwapi_fwd_302=user32.GetMenuItemInfoW @302 NONAME
+    shlwapi_fwd_303=user32.InsertMenuItemW @303 NONAME
+    shlwapi_fwd_304=gdi32.CreateMetaFileW @304 NONAME
+    shlwapi_fwd_305=kernel32.CreateMutexW @305 NONAME
+    shlwapi_fwd_306=kernel32.ExpandEnvironmentStringsW @306 NONAME
+    shlwapi_fwd_307=kernel32.CreateSemaphoreW @307 NONAME
+    shlwapi_fwd_308=kernel32.IsBadStringPtrW @308 NONAME
+    shlwapi_fwd_309=kernel32.LoadLibraryW @309 NONAME
+    shlwapi_fwd_310=kernel32.GetTimeFormatW @310 NONAME
+    shlwapi_fwd_311=kernel32.GetDateFormatW @311 NONAME
+    shlwapi_fwd_312=kernel32.GetPrivateProfileStringW @312 NONAME
+    shlwapi_ord_313=shlwapi_stub_false @313 NONAME
+    shlwapi_fwd_314=user32.RegisterClassExW @314 NONAME
+    shlwapi_fwd_315=user32.GetClassInfoExW @315 NONAME
+    shlwapi_ord_316=shlwapi_stub_enotimpl @316 NONAME
+    shlwapi_ord_317=shlwapi_stub_enotimpl @317 NONAME
+    shlwapi_ord_318=shlwapi_stub_false @318 NONAME
+    shlwapi_fwd_319=user32.FindWindowExW @319 NONAME
+    shlwapi_ord_320=shlwapi_stub_false @320 NONAME
+    shlwapi_ord_321=shlwapi_stub_false @321 NONAME
+    shlwapi_ord_322=shlwapi_stub_false @322 NONAME
+    shlwapi_ord_323=shlwapi_stub_false @323 NONAME
+    shlwapi_ord_324=shlwapi_stub_false @324 NONAME
+    shlwapi_ord_325=shlwapi_stub_false @325 NONAME
+    shlwapi_ord_326=shlwapi_stub_false @326 NONAME
+    shlwapi_ord_327=shlwapi_stub_false @327 NONAME
+    shlwapi_ord_328=shlwapi_stub_false @328 NONAME
+    shlwapi_ord_329=shlwapi_stub_false @329 NONAME
+    shlwapi_ord_330=shlwapi_stub_false @330 NONAME
+    shlwapi_ord_331=shlwapi_stub_false @331 NONAME
+    shlwapi_fwd_332=user32.CallMsgFilterW @332 NONAME
+    shlwapi_ord_333=shlwapi_stub_false @333 NONAME
+    shlwapi_ord_334=shlwapi_stub_false @334 NONAME
+    shlwapi_ord_335=shlwapi_stub_false @335 NONAME
+    shlwapi_ord_336=shlwapi_stub_false @336 NONAME
+    shlwapi_fwd_337=user32.PrivateExtractIconExW @337 NONAME
+    shlwapi_fwd_338=kernel32.SetFileAttributesW @338 NONAME
+    shlwapi_fwd_339=kernel32.GetNumberFormatW @339 NONAME
+    shlwapi_fwd_340=user32.MessageBoxW @340 NONAME
+    shlwapi_fwd_341=kernel32.FindNextFileW @341 NONAME
+    SHInterlockedCompareExchange @342 NONAME
+    shlwapi_ord_343=shlwapi_stub_enotimpl @343 NONAME
+    shlwapi_ord_344=shlwapi_stub_enotimpl @344 NONAME
+    SHAnsiToAnsi=shcore.SHAnsiToAnsi @345
+    SHUnicodeToUnicode=shcore.SHUnicodeToUnicode @346
+    shlwapi_fwd_347=advapi32.RegDeleteValueW @347 NONAME
+    shlwapi_ord_348=shlwapi_stub_enotimpl @348 NONAME
+    shlwapi_ord_349=shlwapi_stub_enotimpl @349 NONAME
+    shlwapi_ord_350=shlwapi_stub_false @350 NONAME
+    shlwapi_ord_351=shlwapi_stub_false @351 NONAME
+    shlwapi_ord_352=shlwapi_stub_false @352 NONAME
+    SHFormatDateTimeA @353
+    SHFormatDateTimeW @354
+    shlwapi_ord_355=shlwapi_stub_enotimpl @355 NONAME
+    shlwapi_ord_356=shlwapi_stub_false @356 NONAME
+    shlwapi_ord_357=shlwapi_stub_false @357 NONAME
+    shlwapi_ord_358=shlwapi_stub_false @358 NONAME
+    shlwapi_fwd_359=kernel32.OpenEventW @359 NONAME
+    shlwapi_fwd_360=kernel32.RemoveDirectoryW @360 NONAME
+    shlwapi_fwd_361=kernel32.GetShortPathNameW @361 NONAME
+    shlwapi_fwd_362=advapi32.GetUserNameW @362 NONAME
+    shlwapi_ord_363=shlwapi_stub_enotimpl @363 NONAME
+    shlwapi_ord_364=shlwapi_stub_false @364 NONAME
+    shlwapi_ord_365=shlwapi_stub_false @365 NONAME
+    shlwapi_fwd_366=advapi32.RegEnumValueW @366 NONAME
+    shlwapi_fwd_367=kernel32.WritePrivateProfileStructW @367 NONAME
+    shlwapi_fwd_368=kernel32.GetPrivateProfileStructW @368 NONAME
+    shlwapi_fwd_369=kernel32.CreateProcessW @369 NONAME
+    shlwapi_ord_370=shlwapi_stub_false @370 NONAME
+    shlwapi_fwd_371=user32.DdeInitializeW @371 NONAME
+    shlwapi_fwd_372=user32.DdeCreateStringHandleW @372 NONAME
+    shlwapi_fwd_373=user32.DdeQueryStringW @373 NONAME
+    shlwapi_ord_374=shlwapi_stub_enotimpl @374 NONAME
+    shlwapi_ord_375=shlwapi_stub_enotimpl @375 NONAME
+    shlwapi_fwd_376=kernel32.GetUserDefaultUILanguage @376 NONAME
+    MLLoadLibraryA @377
+    MLLoadLibraryW @378
+    shlwapi_ord_379=shlwapi_stub_enotimpl @379 NONAME
+    shlwapi_ord_380=shlwapi_stub_enotimpl @380 NONAME
+    shlwapi_ord_381=shlwapi_stub_enotimpl @381 NONAME
+    shlwapi_ord_382=shlwapi_stub_false @382 NONAME
+    shlwapi_ord_383=shlwapi_stub_enotimpl @383 NONAME
+    shlwapi_ord_384=shlwapi_stub_enotimpl @384 NONAME
+    shlwapi_ord_385=shlwapi_stub_enotimpl @385 NONAME
+    shlwapi_ord_386=shlwapi_stub_enotimpl @386 NONAME
+    shlwapi_ord_387=shlwapi_stub_enotimpl @387 NONAME
+    ShellMessageBoxW @388
+    shlwapi_ord_389=shlwapi_stub_false @389 NONAME
+    shlwapi_ord_390=shlwapi_stub_false @390 NONAME
+    shlwapi_ord_391=shlwapi_stub_false @391 NONAME
+    shlwapi_fwd_392=user32.EndDialog @392 NONAME
+    shlwapi_fwd_393=user32.CreateDialogIndirectParamW @393 NONAME
+    shlwapi_ord_394=shlwapi_stub_false @394 NONAME
+    shlwapi_ord_395=shlwapi_stub_enotimpl @395 NONAME
+    shlwapi_ord_396=shlwapi_stub_enotimpl @396 NONAME
+    shlwapi_ord_397=shlwapi_stub_enotimpl @397 NONAME
+    shlwapi_ord_398=shlwapi_stub_enotimpl @398 NONAME
+    shlwapi_fwd_399=kernelbase.StrCpyNXA @399 NONAME
+    shlwapi_fwd_400=kernelbase.StrCpyNXW @400 NONAME
+    shlwapi_ord_401=shlwapi_stub_false @401 NONAME
+    shlwapi_ord_402=shlwapi_stub_false @402 NONAME
+    shlwapi_ord_403=shlwapi_stub_false @403 NONAME
+    shlwapi_ord_404=shlwapi_stub_enotimpl @404 NONAME
+    shlwapi_ord_405=shlwapi_stub_enotimpl @405 NONAME
+    shlwapi_ord_406=shlwapi_stub_enotimpl @406 NONAME
+    shlwapi_ord_407=shlwapi_stub_enotimpl @407 NONAME
+    shlwapi_ord_408=shlwapi_stub_enotimpl @408 NONAME
+    shlwapi_ord_409=shlwapi_stub_enotimpl @409 NONAME
+    shlwapi_ord_410=shlwapi_stub_enotimpl @410 NONAME
+    shlwapi_ord_411=shlwapi_stub_enotimpl @411 NONAME
+    shlwapi_ord_412=shlwapi_stub_enotimpl @412 NONAME
+    shlwapi_ord_413=shlwapi_stub_false @413 NONAME
+    shlwapi_ord_414=shlwapi_stub_enotimpl @414 NONAME
+    shlwapi_ord_415=shlwapi_stub_enotimpl @415 NONAME
+    shlwapi_ord_416=shlwapi_stub_false @416 NONAME
+    shlwapi_ord_417=shlwapi_stub_false @417 NONAME
+    MLFreeLibrary @418
+    shlwapi_ord_419=shlwapi_stub_false @419 NONAME
+    shlwapi_ord_420=shlwapi_stub_enotimpl @420 NONAME
+    shlwapi_ord_421=shlwapi_stub_enotimpl @421 NONAME
+    shlwapi_ord_422=shlwapi_stub_false @422 NONAME
+    shlwapi_ord_423=shlwapi_stub_false @423 NONAME
+    shlwapi_ord_424=shlwapi_stub_false @424 NONAME
+    shlwapi_fwd_425=user32.DeleteMenu @425 NONAME
+    shlwapi_fwd_426=user32.DestroyMenu @426 NONAME
+    shlwapi_fwd_427=user32.TrackPopupMenu @427 NONAME
+    shlwapi_fwd_428=user32.TrackPopupMenuEx @428 NONAME
+    shlwapi_ord_429=shlwapi_stub_false @429 NONAME
+    shlwapi_ord_430=shlwapi_stub_enotimpl @430 NONAME
+    shlwapi_ord_431=shlwapi_stub_zero @431 NONAME
+    SHSendMessageBroadcastA @432
+    SHSendMessageBroadcastW @433
+    shlwapi_fwd_434=user32.SendMessageTimeoutW @434 NONAME
+    shlwapi_fwd_435=ole32.CLSIDFromProgID @435 NONAME
+    CLSIDFromStringWrap @436 NONAME
+    IsOS=shcore.IsOS @437
+    shlwapi_ord_438=shlwapi_stub_enotimpl @438 NONAME
+    SHLoadRegUIStringW @439 NONAME
+    shlwapi_ord_440=shlwapi_stub_enotimpl @440 NONAME
+    shlwapi_ord_441=shlwapi_stub_enotimpl @441 NONAME
+    shlwapi_fwd_442=kernel32.GetEnvironmentVariableW @442 NONAME
+    shlwapi_fwd_443=kernel32.GetSystemWindowsDirectoryA @443 NONAME
+    shlwapi_fwd_444=kernel32.GetSystemWindowsDirectoryW @444 NONAME
+    PathFileExistsAndAttributesA @445 NONAME
+    PathFileExistsAndAttributesW @446 NONAME
+    shlwapi_ord_447=shlwapi_stub_enotimpl @447 NONAME
+    FixSlashesAndColonW @448 NONAME
+    shlwapi_ord_449=shlwapi_stub_enotimpl @449 NONAME
+    shlwapi_ord_450=shlwapi_stub_enotimpl @450 NONAME
+    shlwapi_ord_451=shlwapi_stub_enotimpl @451 NONAME
+    shlwapi_ord_452=shlwapi_stub_enotimpl @452 NONAME
+    shlwapi_ord_453=shlwapi_stub_enotimpl @453 NONAME
+    shlwapi_ord_454=shlwapi_stub_enotimpl @454 NONAME
+    shlwapi_fwd_455=kernelbase.PathIsValidCharA @455 NONAME
+    shlwapi_fwd_456=kernelbase.PathIsValidCharW @456 NONAME
+    shlwapi_fwd_457=kernel32.GetLongPathNameW @457 NONAME
+    shlwapi_fwd_458=kernel32.GetLongPathNameA @458 NONAME
+    shlwapi_fwd_459=kernel32.ExpandEnvironmentStringsA @459 NONAME
+    shlwapi_fwd_460=kernel32.ExpandEnvironmentStringsW @460 NONAME
+    shlwapi_ord_461=shlwapi_stub_false @461 NONAME
+    UrlFixupW=kernelbase.UrlFixupW @462
+    shlwapi_fwd_463=userenv.ExpandEnvironmentStringsForUserA @463 NONAME
+    shlwapi_fwd_464=userenv.ExpandEnvironmentStringsForUserW @464 NONAME
+    shlwapi_ord_465=shlwapi_stub_enotimpl @465 NONAME
+    shlwapi_ord_466=shlwapi_stub_enotimpl @466 NONAME
+    SHRunIndirectRegClientCommand=shlwapi_stub_enotimpl @467
+    shlwapi_ord_468=shlwapi_stub_enotimpl @468 NONAME
+    shlwapi_ord_469=shlwapi_stub_enotimpl @469 NONAME
+    shlwapi_ord_470=shlwapi_stub_enotimpl @470 NONAME
+    shlwapi_ord_471=shlwapi_stub_enotimpl @471 NONAME
+    shlwapi_ord_472=shlwapi_stub_enotimpl @472 NONAME
+    shlwapi_ord_473=shlwapi_stub_enotimpl @473 NONAME
+    shlwapi_ord_474=shlwapi_stub_enotimpl @474 NONAME
+    shlwapi_ord_475=shlwapi_stub_false @475 NONAME
+    shlwapi_ord_476=shlwapi_stub_false @476 NONAME
+    shlwapi_ord_477=shlwapi_stub_enotimpl @477 NONAME
+    shlwapi_ord_478=shlwapi_stub_enotimpl @478 NONAME
+    shlwapi_ord_479=shlwapi_stub_enotimpl @479 NONAME
+    shlwapi_fwd_480=wininet.InternetCrackUrlW @480 NONAME
+    shlwapi_ord_481=shlwapi_stub_enotimpl @481 NONAME
+    shlwapi_ord_482=shlwapi_stub_enotimpl @482 NONAME
+    shlwapi_ord_483=shlwapi_stub_enotimpl @483 NONAME
+    shlwapi_ord_484=shlwapi_stub_enotimpl @484 NONAME
+    shlwapi_ord_485=shlwapi_stub_enotimpl @485 NONAME
+    shlwapi_ord_486=shlwapi_stub_enotimpl @486 NONAME
+    SHLoadIndirectString=kernelbase.SHLoadIndirectString @487
+    shlwapi_ord_488=shlwapi_stub_enotimpl @488 NONAME
+    shlwapi_fwd_489=kernel32.GlobalAddAtomW @489 NONAME
+    shlwapi_fwd_490=kernel32.GlobalFindAtomW @490 NONAME
+    shlwapi_ord_491=shlwapi_stub_false @491 NONAME
+    shlwapi_ord_492=shlwapi_stub_enotimpl @492 NONAME
+    shlwapi_ord_493=shlwapi_stub_enotimpl @493 NONAME
+    shlwapi_ord_494=shlwapi_stub_enotimpl @494 NONAME
+    shlwapi_ord_495=shlwapi_stub_enotimpl @495 NONAME
+    shlwapi_ord_496=shlwapi_stub_enotimpl @496 NONAME
+    shlwapi_ord_497=shlwapi_stub_enotimpl @497 NONAME
+    shlwapi_ord_498=shlwapi_stub_enotimpl @498 NONAME
+    shlwapi_ord_499=shlwapi_stub_enotimpl @499 NONAME
+    AssocCreate @500
+    AssocGetPerceivedType @501
+    AssocIsDangerous @502
+    AssocQueryKeyA @503
+    AssocQueryKeyW @504
+    shlwapi_ord_505=shlwapi_stub_enotimpl @505 NONAME
+    shlwapi_ord_506=shlwapi_stub_enotimpl @506 NONAME
+    shlwapi_ord_507=shlwapi_stub_enotimpl @507 NONAME
+    shlwapi_ord_508=shlwapi_stub_enotimpl @508 NONAME
+    shlwapi_ord_509=shlwapi_stub_enotimpl @509 NONAME
+    shlwapi_ord_510=shlwapi_stub_enotimpl @510 NONAME
+    shlwapi_ord_511=shlwapi_stub_enotimpl @511 NONAME
+    IStream_ReadPidl=shlwapi_stub_enotimpl @512
+    IStream_WritePidl=shlwapi_stub_enotimpl @513
+    shlwapi_ord_514=shlwapi_stub_enotimpl @514 NONAME
+    SHGetViewStatePropertyBag @515
+    shlwapi_ord_516=shlwapi_stub_enotimpl @516 NONAME
+    shlwapi_ord_517=shlwapi_stub_enotimpl @517 NONAME
+    shlwapi_ord_518=shlwapi_stub_enotimpl @518 NONAME
+    shlwapi_ord_519=shlwapi_stub_enotimpl @519 NONAME
+    shlwapi_ord_520=shlwapi_stub_enotimpl @520 NONAME
+    shlwapi_ord_521=shlwapi_stub_enotimpl @521 NONAME
+    shlwapi_ord_522=shlwapi_stub_enotimpl @522 NONAME
+    shlwapi_ord_523=shlwapi_stub_enotimpl @523 NONAME
+    shlwapi_ord_524=shlwapi_stub_enotimpl @524 NONAME
+    shlwapi_ord_525=shlwapi_stub_enotimpl @525 NONAME
+    shlwapi_ord_526=shlwapi_stub_enotimpl @526 NONAME
+    shlwapi_ord_527=shlwapi_stub_enotimpl @527 NONAME
+    shlwapi_ord_528=shlwapi_stub_enotimpl @528 NONAME
+    shlwapi_ord_529=shlwapi_stub_enotimpl @529 NONAME
+    shlwapi_ord_530=shlwapi_stub_enotimpl @530 NONAME
+    shlwapi_ord_531=shlwapi_stub_enotimpl @531 NONAME
+    shlwapi_ord_532=shlwapi_stub_enotimpl @532 NONAME
+    shlwapi_ord_533=shlwapi_stub_enotimpl @533 NONAME
+    shlwapi_ord_534=shlwapi_stub_enotimpl @534 NONAME
+    shlwapi_ord_535=shlwapi_stub_enotimpl @535 NONAME
+    shlwapi_ord_536=shlwapi_stub_enotimpl @536 NONAME
+    shlwapi_ord_537=shlwapi_stub_enotimpl @537 NONAME
+    shlwapi_ord_538=shlwapi_stub_enotimpl @538 NONAME
+    shlwapi_ord_539=shlwapi_stub_enotimpl @539 NONAME
+    shlwapi_ord_540=shlwapi_stub_enotimpl @540 NONAME
+    shlwapi_ord_541=shlwapi_stub_enotimpl @541 NONAME
+    shlwapi_ord_542=shlwapi_stub_false @542 NONAME
+    shlwapi_fwd_543=gdi32.CreateColorSpaceW @543 NONAME
+    shlwapi_ord_544=shlwapi_stub_enotimpl @544 NONAME
+    shlwapi_ord_545=shlwapi_stub_enotimpl @545 NONAME
+    shlwapi_ord_546=shlwapi_stub_enotimpl @546 NONAME
+    AssocQueryStringA @547
+    shlwapi_ord_548=shlwapi_stub_enotimpl @548 NONAME
+    shlwapi_ord_549=shlwapi_stub_enotimpl @549 NONAME
+    shlwapi_ord_550=shlwapi_stub_enotimpl @550 NONAME
+    shlwapi_ord_551=shlwapi_stub_enotimpl @551 NONAME
+    AssocQueryStringByKeyA @552
+    AssocQueryStringByKeyW @553
+    AssocQueryStringW @554
+    ChrCmpIA=kernelbase.ChrCmpIA @555
+    ChrCmpIW=kernelbase.ChrCmpIW @556
+    ColorAdjustLuma @557
+    ColorHLSToRGB @558
+    ColorRGBToHLS @559
+    DelayLoadFailureHook=kernel32.DelayLoadFailureHook @560
+    DllGetVersion @561
+    GetMenuPosFromID @562
+    HashData=kernelbase.HashData @563
+    IntlStrEqWorkerA=kernelbase.StrIsIntlEqualA @564
+    IntlStrEqWorkerW=kernelbase.StrIsIntlEqualW @565
+    IsCharSpaceA=kernelbase.IsCharSpaceA @566
+    IsInternetESCEnabled=kernelbase.IsInternetESCEnabled @567
+    PathAddBackslashA=kernelbase.PathAddBackslashA @568
+    PathAddBackslashW=kernelbase.PathAddBackslashW @569
+    PathAddExtensionA=kernelbase.PathAddExtensionA @570
+    PathAddExtensionW=kernelbase.PathAddExtensionW @571
+    PathAppendA=kernelbase.PathAppendA @572
+    PathAppendW=kernelbase.PathAppendW @573
+    PathBuildRootA @574
+    PathBuildRootW @575
+    PathCanonicalizeA=kernelbase.PathCanonicalizeA @576
+    PathCanonicalizeW=kernelbase.PathCanonicalizeW @577
+    PathCombineA=kernelbase.PathCombineA @578
+    PathCombineW=kernelbase.PathCombineW @579
+    PathCommonPrefixA=kernelbase.PathCommonPrefixA @580
+    PathCommonPrefixW=kernelbase.PathCommonPrefixW @581
+    PathCompactPathA @582
+    PathCompactPathExA @583
+    PathCompactPathExW @584
+    PathCompactPathW @585
+    PathCreateFromUrlA=kernelbase.PathCreateFromUrlA @586
+    PathCreateFromUrlW=kernelbase.PathCreateFromUrlW @587
+    PathCreateFromUrlAlloc=kernelbase.PathCreateFromUrlAlloc @588
+    PathFileExistsA=kernelbase.PathFileExistsA @589
+    PathFileExistsW=kernelbase.PathFileExistsW @590
+    PathFindExtensionA=kernelbase.PathFindExtensionA @591
+    PathFindExtensionW=kernelbase.PathFindExtensionW @592
+    PathFindFileNameA=kernelbase.PathFindFileNameA @593
+    PathFindFileNameW=kernelbase.PathFindFileNameW @594
+    PathFindNextComponentA=kernelbase.PathFindNextComponentA @595
+    PathFindNextComponentW=kernelbase.PathFindNextComponentW @596
+    PathFindOnPathA @597
+    PathFindOnPathW @598
+    PathFindSuffixArrayA @599
+    PathFindSuffixArrayW @600
+    PathGetArgsA=kernelbase.PathGetArgsA @601
+    PathGetArgsW=kernelbase.PathGetArgsW @602
+    PathGetCharTypeA=kernelbase.PathGetCharTypeA @603
+    PathGetCharTypeW=kernelbase.PathGetCharTypeW @604
+    PathGetDriveNumberA=kernelbase.PathGetDriveNumberA @605
+    PathGetDriveNumberW=kernelbase.PathGetDriveNumberW @606
+    PathIsContentTypeA @607
+    PathIsContentTypeW @608
+    PathIsDirectoryA @609
+    PathIsDirectoryEmptyA @610
+    PathIsDirectoryEmptyW @611
+    PathIsDirectoryW @612
+    PathIsFileSpecA=kernelbase.PathIsFileSpecA @613
+    PathIsFileSpecW=kernelbase.PathIsFileSpecW @614
+    PathIsLFNFileSpecA=kernelbase.PathIsLFNFileSpecA @615
+    PathIsLFNFileSpecW=kernelbase.PathIsLFNFileSpecW @616
+    PathIsNetworkPathA @617
+    PathIsNetworkPathW @618
+    PathIsPrefixA=kernelbase.PathIsPrefixA @619
+    PathIsPrefixW=kernelbase.PathIsPrefixW @620
+    PathIsRelativeA=kernelbase.PathIsRelativeA @621
+    PathIsRelativeW=kernelbase.PathIsRelativeW @622
+    PathIsRootA=kernelbase.PathIsRootA @623
+    PathIsRootW=kernelbase.PathIsRootW @624
+    PathIsSameRootA=kernelbase.PathIsSameRootA @625
+    PathIsSameRootW=kernelbase.PathIsSameRootW @626
+    PathIsSystemFolderA @627
+    PathIsSystemFolderW @628
+    PathIsUNCA=kernelbase.PathIsUNCA @629
+    PathIsUNCServerA=kernelbase.PathIsUNCServerA @630
+    PathIsUNCServerShareA=kernelbase.PathIsUNCServerShareA @631
+    PathIsUNCServerShareW=kernelbase.PathIsUNCServerShareW @632
+    PathIsUNCServerW=kernelbase.PathIsUNCServerW @633
+    PathIsUNCW=kernelbase.PathIsUNCW @634
+    PathIsURLA=kernelbase.PathIsURLA @635
+    PathIsURLW=kernelbase.PathIsURLW @636
+    PathMakePrettyA @637
+    PathMakePrettyW @638
+    PathMakeSystemFolderA @639
+    PathMakeSystemFolderW @640
+    PathMatchSpecA=kernelbase.PathMatchSpecA @641
+    PathMatchSpecExA=kernelbase.PathMatchSpecExA @642
+    PathMatchSpecExW=kernelbase.PathMatchSpecExW @643
+    PathMatchSpecW=kernelbase.PathMatchSpecW @644
+    PathParseIconLocationA=kernelbase.PathParseIconLocationA @645
+    PathParseIconLocationW=kernelbase.PathParseIconLocationW @646
+    PathQuoteSpacesA=kernelbase.PathQuoteSpacesA @647
+    PathQuoteSpacesW=kernelbase.PathQuoteSpacesW @648
+    PathRelativePathToA=kernelbase.PathRelativePathToA @649
+    PathRelativePathToW=kernelbase.PathRelativePathToW @650
+    PathRemoveArgsA @651
+    PathRemoveArgsW @652
+    PathRemoveBackslashA=kernelbase.PathRemoveBackslashA @653
+    PathRemoveBackslashW=kernelbase.PathRemoveBackslashW @654
+    PathRemoveBlanksA=kernelbase.PathRemoveBlanksA @655
+    PathRemoveBlanksW=kernelbase.PathRemoveBlanksW @656
+    PathRemoveExtensionA=kernelbase.PathRemoveExtensionA @657
+    PathRemoveExtensionW=kernelbase.PathRemoveExtensionW @658
+    PathRemoveFileSpecA=kernelbase.PathRemoveFileSpecA @659
+    PathRemoveFileSpecW=kernelbase.PathRemoveFileSpecW @660
+    PathRenameExtensionA=kernelbase.PathRenameExtensionA @661
+    PathRenameExtensionW=kernelbase.PathRenameExtensionW @662
+    PathSearchAndQualifyA=kernelbase.PathSearchAndQualifyA @663
+    PathSearchAndQualifyW=kernelbase.PathSearchAndQualifyW @664
+    PathSetDlgItemPathA @665
+    PathSetDlgItemPathW @666
+    PathSkipRootA=kernelbase.PathSkipRootA @667
+    PathSkipRootW=kernelbase.PathSkipRootW @668
+    PathStripPathA=kernelbase.PathStripPathA @669
+    PathStripPathW=kernelbase.PathStripPathW @670
+    PathStripToRootA=kernelbase.PathStripToRootA @671
+    PathStripToRootW=kernelbase.PathStripToRootW @672
+    PathUnExpandEnvStringsA=kernelbase.PathUnExpandEnvStringsA @673
+    PathUnExpandEnvStringsW=kernelbase.PathUnExpandEnvStringsW @674
+    PathUndecorateA @675
+    PathUndecorateW @676
+    PathUnmakeSystemFolderA @677
+    PathUnmakeSystemFolderW @678
+    PathUnquoteSpacesA=kernelbase.PathUnquoteSpacesA @679
+    PathUnquoteSpacesW=kernelbase.PathUnquoteSpacesW @680
+    SHAutoComplete @681
+    SHCopyKeyA=shcore.SHCopyKeyA @682
+    SHCopyKeyW=shcore.SHCopyKeyW @683
+    SHCreateShellPalette @684
+    SHCreateStreamOnFileA=shcore.SHCreateStreamOnFileA @685
+    SHCreateStreamOnFileEx=shcore.SHCreateStreamOnFileEx @686
+    SHCreateStreamOnFileW=shcore.SHCreateStreamOnFileW @687
+    SHCreateStreamWrapper @688
+    SHCreateThreadRef=shcore.SHCreateThreadRef @689
+    SHDeleteEmptyKeyA=shcore.SHDeleteEmptyKeyA @690
+    SHDeleteEmptyKeyW=shcore.SHDeleteEmptyKeyW @691
+    SHDeleteKeyA=shcore.SHDeleteKeyA @692
+    SHDeleteKeyW=shcore.SHDeleteKeyW @693
+    SHDeleteOrphanKeyA @694
+    SHDeleteOrphanKeyW @695
+    SHDeleteValueA=shcore.SHDeleteValueA @696
+    SHDeleteValueW=shcore.SHDeleteValueW @697
+    SHEnumKeyExA=shcore.SHEnumKeyExA @698
+    SHEnumKeyExW=shcore.SHEnumKeyExW @699
+    SHEnumValueA=shcore.SHEnumValueA @700
+    SHEnumValueW=shcore.SHEnumValueW @701
+    SHGetInverseCMAP @702
+    SHGetThreadRef=shcore.SHGetThreadRef @703
+    SHGetValueA=shcore.SHGetValueA @704
+    SHGetValueW=shcore.SHGetValueW @705
+    SHIsLowMemoryMachine @706
+    SHOpenRegStream2A=shcore.SHOpenRegStream2A @707
+    SHOpenRegStream2W=shcore.SHOpenRegStream2W @708
+    SHOpenRegStreamA=shcore.SHOpenRegStreamA @709
+    SHOpenRegStreamW=shcore.SHOpenRegStreamW @710
+    SHQueryInfoKeyA=shcore.SHQueryInfoKeyA @711
+    SHQueryInfoKeyW=shcore.SHQueryInfoKeyW @712
+    SHQueryValueExA=shcore.SHQueryValueExA @713
+    SHQueryValueExW=shcore.SHQueryValueExW @714
+    SHRegCloseUSKey=kernelbase.SHRegCloseUSKey @715
+    SHRegCreateUSKeyA=kernelbase.SHRegCreateUSKeyA @716
+    SHRegCreateUSKeyW=kernelbase.SHRegCreateUSKeyW @717
+    SHRegDeleteEmptyUSKeyA=kernelbase.SHRegDeleteEmptyUSKeyA @718
+    SHRegDeleteEmptyUSKeyW=kernelbase.SHRegDeleteEmptyUSKeyW @719
+    SHRegDeleteUSValueA=kernelbase.SHRegDeleteUSValueA @720
+    SHRegDeleteUSValueW=kernelbase.SHRegDeleteUSValueW @721
+    SHRegDuplicateHKey=shcore.SHRegDuplicateHKey @722
+    SHRegEnumUSKeyA=kernelbase.SHRegEnumUSKeyA @723
+    SHRegEnumUSKeyW=kernelbase.SHRegEnumUSKeyW @724
+    SHRegEnumUSValueA=kernelbase.SHRegEnumUSValueA @725
+    SHRegEnumUSValueW=kernelbase.SHRegEnumUSValueW @726
+    SHRegGetBoolUSValueA=kernelbase.SHRegGetBoolUSValueA @727
+    SHRegGetBoolUSValueW=kernelbase.SHRegGetBoolUSValueW @728
+    SHRegGetPathA=shcore.SHRegGetPathA @729
+    SHRegGetPathW=shcore.SHRegGetPathW @730
+    SHRegGetUSValueA=kernelbase.SHRegGetUSValueA @731
+    SHRegGetUSValueW=kernelbase.SHRegGetUSValueW @732
+    SHRegGetValueA=advapi32.RegGetValueA @733
+    SHRegGetValueW=advapi32.RegGetValueW @734
+    SHRegOpenUSKeyA=kernelbase.SHRegOpenUSKeyA @735
+    SHRegOpenUSKeyW=kernelbase.SHRegOpenUSKeyW @736
+    SHRegQueryInfoUSKeyA=kernelbase.SHRegQueryInfoUSKeyA @737
+    SHRegQueryInfoUSKeyW=kernelbase.SHRegQueryInfoUSKeyW @738
+    SHRegQueryUSValueA=kernelbase.SHRegQueryUSValueA @739
+    SHRegQueryUSValueW=kernelbase.SHRegQueryUSValueW @740
+    SHRegSetPathA=shcore.SHRegSetPathA @741
+    SHRegSetPathW=shcore.SHRegSetPathW @742
+    SHRegSetUSValueA=kernelbase.SHRegSetUSValueA @743
+    SHRegSetUSValueW=kernelbase.SHRegSetUSValueW @744
+    SHRegWriteUSValueA=kernelbase.SHRegWriteUSValueA @745
+    SHRegWriteUSValueW=kernelbase.SHRegWriteUSValueW @746
+    SHRegisterValidateTemplate @747
+    SHReleaseThreadRef=shcore.SHReleaseThreadRef @748
+    SHSetThreadRef=shcore.SHSetThreadRef @749
+    SHSetValueA=shcore.SHSetValueA @750
+    SHSetValueW=shcore.SHSetValueW @751
+    SHSkipJunction @752
+    SHStrDupA=shcore.SHStrDupA @753
+    SHStrDupW=shcore.SHStrDupW @754
+    ShellMessageBoxA @755
+    StrCSpnA=kernelbase.StrCSpnA @756
+    StrCSpnIA=kernelbase.StrCSpnIA @757
+    StrCSpnIW=kernelbase.StrCSpnIW @758
+    StrCSpnW=kernelbase.StrCSpnW @759
+    StrCatBuffA=kernelbase.StrCatBuffA @760
+    StrCatBuffW=kernelbase.StrCatBuffW @761
+    StrCatChainW=kernelbase.StrCatChainW @762
+    StrCatW @763
+    StrChrA=kernelbase.StrChrA @764
+    StrChrIA=kernelbase.StrChrIA @765
+    StrChrIW=kernelbase.StrChrIW @766
+    StrChrNW=kernelbase.StrChrNW @767
+    StrChrW=kernelbase.StrChrW @768
+    StrCmpIW=kernelbase.StrCmpIW @769
+    StrCmpLogicalW=kernelbase.StrCmpLogicalW @770
+    StrCmpNA=kernelbase.StrCmpNA @771
+    StrCmpNIA=kernelbase.StrCmpNIA @772
+    StrCmpNIW=kernelbase.StrCmpNIW @773
+    StrCmpNW=kernelbase.StrCmpNW @774
+    StrCmpW=kernelbase.StrCmpW @775
+    StrCpyNW=kernelbase.StrCpyNW @776
+    StrCpyW @777
+    StrDupA=kernelbase.StrDupA @778
+    StrDupW=kernelbase.StrDupW @779
+    StrFormatByteSize64A @780
+    StrFormatByteSizeA @781
+    StrFormatByteSizeEx @782
+    StrFormatByteSizeW @783
+    StrFormatKBSizeA @784
+    StrFormatKBSizeW @785
+    StrFromTimeIntervalA @786
+    StrFromTimeIntervalW @787
+    StrIsIntlEqualA=kernelbase.StrIsIntlEqualA @788
+    StrIsIntlEqualW=kernelbase.StrIsIntlEqualW @789
+    StrNCatA @790
+    StrNCatW @791
+    StrPBrkA=kernelbase.StrPBrkA @792
+    StrPBrkW=kernelbase.StrPBrkW @793
+    StrRChrA=kernelbase.StrRChrA @794
+    StrRChrIA=kernelbase.StrRChrIA @795
+    StrRChrIW=kernelbase.StrRChrIW @796
+    StrRChrW=kernelbase.StrRChrW @797
+    StrRStrIA=kernelbase.StrRStrIA @798
+    StrRStrIW=kernelbase.StrRStrIW @799
+    StrRetToBSTR @800
+    StrRetToBufA @801
+    StrRetToBufW @802
+    StrRetToStrA @803
+    StrRetToStrW @804
+    StrSpnA=kernelbase.StrSpnA @805
+    StrSpnW=kernelbase.StrSpnW @806
+    StrStrA=kernelbase.StrStrA @807
+    StrStrIA=kernelbase.StrStrIA @808
+    StrStrIW=kernelbase.StrStrIW @809
+    StrStrNW=kernelbase.StrStrNW @810
+    StrStrNIW=kernelbase.StrStrNIW @811
+    StrStrW=kernelbase.StrStrW @812
+    StrToInt64ExA=kernelbase.StrToInt64ExA @813
+    StrToInt64ExW=kernelbase.StrToInt64ExW @814
+    StrToIntA=kernelbase.StrToIntA @815
+    StrToIntExA=kernelbase.StrToIntExA @816
+    StrToIntExW=kernelbase.StrToIntExW @817
+    StrToIntW=kernelbase.StrToIntW @818
+    StrTrimA=kernelbase.StrTrimA @819
+    StrTrimW=kernelbase.StrTrimW @820
+    UrlApplySchemeA=kernelbase.UrlApplySchemeA @821
+    UrlApplySchemeW=kernelbase.UrlApplySchemeW @822
+    UrlCanonicalizeA=kernelbase.UrlCanonicalizeA @823
+    UrlCanonicalizeW=kernelbase.UrlCanonicalizeW @824
+    UrlCombineA=kernelbase.UrlCombineA @825
+    UrlCombineW=kernelbase.UrlCombineW @826
+    UrlCompareA=kernelbase.UrlCompareA @827
+    UrlCompareW=kernelbase.UrlCompareW @828
+    UrlCreateFromPathA=kernelbase.UrlCreateFromPathA @829
+    UrlCreateFromPathW=kernelbase.UrlCreateFromPathW @830
+    UrlEscapeA=kernelbase.UrlEscapeA @831
+    UrlEscapeW=kernelbase.UrlEscapeW @832
+    UrlGetLocationA=kernelbase.UrlGetLocationA @833
+    UrlGetLocationW=kernelbase.UrlGetLocationW @834
+    UrlGetPartA=kernelbase.UrlGetPartA @835
+    UrlGetPartW=kernelbase.UrlGetPartW @836
+    UrlHashA=kernelbase.UrlHashA @837
+    UrlHashW=kernelbase.UrlHashW @838
+    UrlIsA=kernelbase.UrlIsA @839
+    UrlIsNoHistoryA=kernelbase.UrlIsNoHistoryA @840
+    UrlIsNoHistoryW=kernelbase.UrlIsNoHistoryW @841
+    UrlIsOpaqueA=kernelbase.UrlIsOpaqueA @842
+    UrlIsOpaqueW=kernelbase.UrlIsOpaqueW @843
+    UrlIsW=kernelbase.UrlIsW @844
+    UrlUnescapeA=kernelbase.UrlUnescapeA @845
+    UrlUnescapeW=kernelbase.UrlUnescapeW @846
+    _SHGetInstanceExplorer @847
+    wnsprintfA @848
+    wnsprintfW @849
+    wvnsprintfA @850
+    wvnsprintfW @851

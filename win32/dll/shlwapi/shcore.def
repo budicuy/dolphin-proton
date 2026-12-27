@@ -1,0 +1,6 @@
+LIBRARY shcore.dll
+EXPORTS
+    SHGetValueA
+    SHGetValueW
+    SHStrDupA
+    SHStrDupW

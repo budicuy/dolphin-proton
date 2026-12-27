@@ -1,0 +1,23 @@
+LIBRARY kernelbase.dll
+EXPORTS
+    PathAddBackslashW
+    PathAppendW
+    PathCombineW
+    PathFileExistsW
+    PathFindExtensionA
+    PathFindExtensionW
+    PathFindFileNameW
+    PathGetArgsA
+    PathGetArgsW
+    PathGetDriveNumberA
+    PathGetDriveNumberW
+    PathIsFileSpecA
+    PathIsFileSpecW
+    PathIsUNCServerA
+    PathIsUNCServerShareA
+    PathIsUNCServerShareW
+    PathIsUNCServerW
+    SHLoadIndirectString
+    SHRegGetBoolUSValueW
+    StrChrA
+    StrChrW

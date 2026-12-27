@@ -623,3 +623,33 @@
 
 - `actxprxy.dll`: absent from baseline `dist/`; verify manually on fresh-prefix WuWa login webview (`KRWebClient.exe` / built-in vs system browser).
 - `c_10000.nls`: absent from baseline `dist/`; verify manually on fresh-prefix HSR startup + `ZFGameBrowser`.
+
+## Post-Prune Verification Summary (Wine `v11` + Ember 2 Rust)
+
+### Test Suite Results
+- `cargo test --workspace`: **PASS**
+- `cargo clippy --workspace --all-targets -- -D warnings`: **0 warnings**
+- `python3 -m unittest discover -s tests -p "test_*.py" -v`: **PASS** (incl. `test_audit_dist_usage.py`, `test_trim_wine_share.py`, `test_rust_pe.py`)
+- `bash tests/packaging_smoke.sh`: **`ALL CHECKS PASSED`**
+- `dist/dolphin-proton-0.3.0/proton doctor`: **all `[OK]`** (`ntsync`, `x86-64-v3`, `nvapi`, `gstreamer` + bundled fallback)
+- `scripts/e2e-games-test.py --duration 30` (fresh prefix): **`14 PASS, 0 WARN, 0 FAIL`** (`hsr` `33.7s`, `wuwa` `33.0s`, `endfield` `32.7s`, `silver_palace` `32.9s`, all 14 games green)
+
+### Size & File Count Comparison vs Baseline (`f92ad4c`)
+| Metric | Baseline (`f92ad4c`) | Fase 0 (`exp/phase0-dead-weight`) | Delta |
+|---|---:|---:|---:|
+| Total unpacked | `125,069,848 B` (`119.28 MiB`) | `106,371,081 B` (`101.44 MiB`) | **`-17.84 MiB` (`-15.0%`)** |
+| Tarball `.tar.zst` | `28,709,148 B` (`27.38 MiB`) | `26,529,281 B` (`25.30 MiB`) | **`-2.08 MiB` (`-7.6%`)** |
+| `shell32.dll` | `8,929,280 B` (`8.52 MiB`) | `1,265,664 B` (`1.21 MiB`) | **`-7.31 MiB`** |
+| `seed.bin.zlib` | `420,169 B` (`410.3 KiB`) | `328,313 B` (`320.6 KiB`) | **`-89.7 KiB` (`-21.9%`)** |
+| `x86_64-windows` | `471` files (`59.69 MiB`) | `283` files (`42.05 MiB`) | **`-188` files (`-17.64 MiB`)** |
+| `share/wine/winmd` | `10` files (`108.5 KiB`) | `0` files (`0.0 KiB`) | **`-10` files (`-108.5 KiB`)** |
+
+### Ember 2 Rust `#![no_std]` Replacements (Stripped Sizes)
+- `avicap32.dll`: `36 KiB` → **`1,536 B`** (4 exact exports, 0 imports; `wuwa` static + runtime)
+- `difxapi.dll`: `32 KiB` → **`1,536 B`** (12 exact exports, 0 imports; 14/14 games runtime; `i386-windows` kept as WoW64 stub source)
+- `sensapi.dll`: `32 KiB` → **`1,536 B`** (3 exact exports, 0 imports; `nte` runtime)
+- `wevtsvc.dll`: `32 KiB` → **`2,560 B`** (`ServiceMain`, `advapi32`+`kernel32` only; 14/14 games runtime)
+
+### Pending Manual Interactive Check (Before Merge)
+- `wuwa` login webview (built-in browser for `actxprxy.dll` + system browser for `winebrowser.exe`) on fresh prefix.
+- `hsr` login / `ZFGameBrowser` (`c_10000.nls`) on fresh prefix.

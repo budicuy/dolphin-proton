@@ -10,12 +10,12 @@
 
 ---
 
-## Posisi Baseline Saat Ini (`feat/deep-trim-size-optimization` @ `f92ad4c`)
+## Posisi Baseline Saat Ini (`exp/phase0-dead-weight`, pasca Fase 0)
 
 ### Sudah 100% Native Rust / Non-Wine (Selesai)
-- [x] `proton` CLI runner (`target/release/dolphin-proton`), cold prefix bootstrapper (`seed.bin.zlib`, `410 KiB`, 0 panggilan `wineboot.exe`)
+- [x] `proton` CLI runner (`target/release/dolphin-proton`), cold prefix bootstrapper (`seed.bin.zlib`, `320.6 KiB`, 0 panggilan `wineboot.exe`)
 - [x] 3 Win32 PE64 game bridges di `files/bin/win32/` (`dolphin-endfield-bridge.exe`, `dolphin-silver-palace-bridge.exe`, `dolphin-xxmi-bridge.exe`) + `steam.exe` shim
-- [x] **19 PE64 DLL Rust `#![no_std]` (`0,10 MiB`):** `wined3d`, `opengl32`, `version`, `xinput1_3`, `xinput1_4`, `xinput9_1_0`, `xinputuap`, `msxml3`, `msxml6`, `oledb32`, `msdaps`, `msisip`, `mfh264enc`, `l3codecx`, `mfwmaaec`, `wmvdecod`, `wmadmod`, `mfasfsrcsnk` *(+ `steam.exe`)*
+- [x] **23 PE64 DLL Rust `#![no_std]` (`0,11 MiB`):** `wined3d`, `opengl32`, `version`, `xinput1_3`, `xinput1_4`, `xinput9_1_0`, `xinputuap`, `msxml3`, `msxml6`, `oledb32`, `msdaps`, `msisip`, `mfh264enc`, `l3codecx`, `mfwmaaec`, `wmvdecod`, `wmadmod`, `mfasfsrcsnk`, `avicap32`, `difxapi`, `sensapi`, `wevtsvc` *(+ `steam.exe`)*
 - [x] **3 ELF Unixlib Rust `#![no_std]` (`0,03 MiB`, `DT_NEEDED: [libc.so.6]`):** `crypt32.so`, `dnsapi.so`, `ws2_32.so`
 - [x] **32 PE32 WoW64 stubs export-exact (`0,53 MiB`)** dari generator Python murni (`scripts/shrink-wow64-stubs.py`; 0 binary C Wine 32-bit tersisa)
 - [x] **`dolphin-wineserver` Fondasi + Wave 2 (`561 KiB`, opt-in `DOLPHIN_PROTON_RUST_WINESERVER=1`):** codegen 312 opcode / proto v932, wrapper `/dev/ntsync`, proxy `poll()`, engine Registry penuh (13 Registry + 8 handle opcodes), fix Yama `-f` foreground child — **14/14 E2E PASS**
@@ -25,8 +25,8 @@
 |---|---:|---:|---|
 | `files/bin/` | 2 | `0,93 MiB` | `wineserver` (`939,2 KiB`), `wine` (`9,9 KiB`) |
 | `files/lib/wine/x86_64-unix/` | 24 | `5,06 MiB` | 20 `.so` + 4 loader (`wine`, `wine64`, `wine-preloader`, `wine64-preloader`) |
-| `files/lib/wine/x86_64-windows/` | 452 | `59,59 MiB` | 373 `.dll` (`54,58 MiB`), 47 `.exe` (`3,46 MiB`), 20 `.sys` (`1,00 MiB`), 4 `.drv` (`0,24 MiB`), 3 `.tlb`, 2 `.ocx`, 1 `.cpl`, 1 `.ax`, 1 `.com` |
-| `files/share/wine/` | 91 | `6,77 MiB` | 24 NLS (`5,81 MiB`), 56 fonts (`791,9 KiB`), 10 winmd (`108,5 KiB`), `wine.inf` (`85,9 KiB`) |
+| `files/lib/wine/x86_64-windows/` | 260 *(283 total incl. 23 Rust)* | `42,05 MiB` | 215 `.dll` (+22 Rust), 17 `.exe` (+`steam.exe`), 20 `.sys`, 4 `.drv`, 2 `.tlb`, 1 `.cpl` (+Rust `l3codecx.ax`), 0 `.ocx`, 0 `.com` |
+| `files/share/wine/` | 81 | `6,66 MiB` | 24 NLS (`5,81 MiB`), 56 fonts (`791,9 KiB`), 0 winmd, `wine.inf` (tersinkronisasi) |
 
 *(Komponen non-Wine terpisah yang tidak termasuk target penghapusan Wine: DXVK `7,82 MiB`, VKD3D-Proton `5,47 MiB`, NVAPI `1,66 MiB`, ICU 68.2 `14,50 MiB`, GStreamer fallback `15,60 MiB` — opsi pengurangan GStreamer tercatat di Fase 4B.)*
 
@@ -36,17 +36,20 @@
 
 > Buang dulu file Wine yang tidak pernah dipakai game sebelum menulis kode pengganti apa pun.
 
-- [ ] **Shrink ikon `shell32.dll` (`8,6 MiB → ~1,1 MiB`, hemat `~7,5 MiB`):** jalankan ulang `scripts/build-wine.sh` agar `shrink-shell32-icons.py` aktif kembali di `build/stage/wine` dan `dist/` kembali ke `~111 MiB` (bukan `121M`).
-- [ ] **Audit & buang permanen `.exe` admin/CLI Wine zero-hit (~30 dari 47 `.exe`, `~2,5 MiB`):**
-  - Kandidat utama: `winecfg.exe` (`508K`), `dllhost.exe` (`200K`), `taskmgr.exe` (`188K`), `regedit.exe` (`176K`), `wineconsole.exe` (`40K`), `winebrowser.exe` (`40K`), `tasklist.exe` (`40K`), `msidb.exe` (`40K`), `belauncher.exe` (`36K`), `winepath.exe` (`36K`), `wuauserv.exe` (`32K`), `winmgmt.exe` (`32K`), `taskkill.exe` (`32K`), `runas.exe` (`32K`), `winver.exe` (`28K`), `setx.exe` (`28K`), `ngen.exe` (`28K`), `dpvsetup.exe` (`28K`), `dpnsvr.exe` (`28K`), `dplaysvr.exe` (`28K`), `control.exe` (`28K`), `attrib.exe` (`28K`), `chcp.com` (`28K`), `unlodctr.exe` (`24K`), `servicemodelreg.exe` (`24K`), `regini.exe` (`24K`), `icinfo.exe` (`24K`), `getminidump.exe` (`24K`), `dotnetfx35.exe` (`24K`), `certutil.exe` (`24K`), `aspnet_regiis.exe` (`24K`), `arp.exe` (`24K`).
-  - Pertahankan sementara yang masih dibutuhkan runtime/debugging: `services.exe`, `winedevice.exe`, `plugplay.exe`, `svchost.exe`, `rpcss.exe`, `lsass.exe`, `explorer.exe`, `tabtip.exe`, `conhost.exe`, `start.exe`, `cmd.exe`, `reg.exe`, `regsvr32.exe`, `rundll32.exe`, `wineboot.exe`, `ntoskrnl.exe`.
-- [ ] **Audit & buang permanen `.ocx`, `.tlb`, `.ax`, & `.dll` mati (`~1,5–3 MiB`):**
-  - `msisys.ocx` (`32K`), `msscript.ocx` (`92K`), `activeds.tlb` (`52K`), `ksproxy.ax` (`40K`).
-  - Tiny DLL zero-hit: `cdosys.dll` (`32K`), `difxapi.dll` (`32K`), `inkobj.dll` (`32K`), `wing32.dll` (`32K`), `vga.dll` (`28K`), `fntcache.dll` (`32K`), `sensapi.dll` (`32K`), `amsi.dll` (`36K`), `acledit.dll` (`36K`), `avicap32.dll` (`36K`), `msimsg.dll` (`8K`), `igd10iumd64.dll` (`24K`), `nvcuda.dll` (`24K`), `rsabase.dll` (`28K`), `srvsvc.dll` (`32K`), `wevtsvc.dll` (`32K`), `comcat.dll` (`36K`), `connect.dll` (`36K`), `authz.dll` (`36K`).
-  - Catat hasil `strace`/PE import scan dari 14 game + webview CEF (`KRWebClient`/`ZFGameBrowser`).
-- [ ] **Validasi fresh-prefix untuk temuan lapangan:**
-  - `actxprxy.dll`: terpantau dimuat `KRWebClient.exe` dari prefix lama `wuwa` — uji fresh-prefix login webview WuWa untuk memastikan apakah harus dipulihkan atau aman tanpa itu.
-  - `c_10000.nls`: terpantau dimuat dari prefix lama `hsr` (tabel codepage Mac Roman) — pastikan fresh-prefix HSR 100% aman tanpa `c_10000.nls`.
+- [x] **Shrink ikon `shell32.dll` (`8,52 MiB → 1,21 MiB`, hemat `-7,31 MiB`):** Wine `v11` di-rebuild dengan `shrink-shell32-icons.py` aktif + konflik `c7a7165` diperbaiki (`riched20`, `msftedit`, `avifil32` tetap aktif).
+- [x] **Audit & buang permanen `.exe`/`.com` admin/CLI Wine zero-hit (48 → 18 `.exe`, `chcp.com` dihapus = `-31` file):**
+  - 30 `.exe` + `chcp.com` dinonaktifkan permanen di `scripts/build-wine.sh` (`winecfg`, `dllhost`, `taskmgr`, `regedit`, `wineconsole`, `tasklist`, `msidb`, `belauncher`, `winepath`, `wuauserv`, `winmgmt`, `taskkill`, `runas`, `winver`, `setx`, `ngen`, `dpvsetup`, `dpnsvr`, `dplaysvr`, `control`, `attrib`, `unlodctr`, `servicemodelreg`, `regini`, `icinfo`, `getminidump`, `dotnetfx35`, `certutil`, `aspnet_regiis`, `arp`, `chcp.com`).
+  - `winebrowser.exe` dipertahankan sementara di Ember 3 untuk opsi *Login with system browser* (dirujuk `wine.inf` `[Classes]` untuk `http`/`https`/`mailto`).
+  - Runtime core dipertahankan sementara: `services.exe`, `winedevice.exe`, `plugplay.exe`, `svchost.exe`, `rpcss.exe`, `lsass.exe`, `explorer.exe`, `tabtip.exe`, `conhost.exe`, `start.exe`, `cmd.exe`, `reg.exe`, `regsvr32.exe`, `rundll32.exe`, `wineboot.exe`, `ntoskrnl.exe`.
+- [x] **Audit & buang permanen `.ocx`, `.tlb`, `.ax`, `.dll` mati + 10 `.winmd` (`188` file di `x86_64-windows` + `10` `.winmd`, total unpacked `119,28 MiB → 101,44 MiB`, `.tar.zst` `27,38 MiB → 25,30 MiB`):**
+  - `.ocx`: `2 → 0` (`msisys.ocx`, `msscript.ocx`); `.tlb`: `3 → 2` (`activeds.tlb` dihapus); `.ax`: `2 → 1` (`ksproxy.ax` dihapus, tersisa Rust `l3codecx.ax`).
+  - 153 DLL zero-hit (termasuk WinRT/UWP/smartcard/print/WSD/DPlay/ADSI/MAPI/legacy) dinonaktifkan permanen di `scripts/build-wine.sh`.
+  - 10 file `files/share/wine/winmd/*.winmd` + 52 baris mati `wine.inf` disinkronkan via `scripts/trim-wine-share.py` (32 DLL late-load/crypto/forwarder Fase 1A, AMD GPU, `icuin.dll`, `.sys`, 24 NLS, dan 56 fonts dijaga konservatif di Ember 3).
+  - **Ember 2 — 4 kandidat Fase 0 yang ternyata aktif langsung ditulis ulang ke Rust `#![no_std]` (`132 KiB → 7 KiB` stripped):** `avicap32.dll` (`wuwa`, 4 exports), `difxapi.dll` (14/14 game, 12 exports — `i386` tetap untuk stub WoW64), `sensapi.dll` (`nte`, 3 exports), `wevtsvc.dll` (14/14 game, `ServiceMain`).
+  - Laporan lengkap: `docs/phase0-full-audit.md`; E2E 14 game fresh-prefix: **14/14 PASS, 0 WARN, 0 FAIL**.
+- [ ] **Validasi interaktif fresh-prefix (menunggu uji manual user):**
+  - `actxprxy.dll` & `winebrowser.exe`: login webview *built-in* & *system browser* pada `wuwa` (`KRWebClient.exe`).
+  - `c_10000.nls`: login/gameplay & `ZFGameBrowser` pada `hsr`.
 
 ---
 

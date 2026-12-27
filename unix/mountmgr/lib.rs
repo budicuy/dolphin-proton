@@ -428,9 +428,7 @@ unsafe fn queue_device_op(
 }
 
 unsafe fn enumerate_proc_mounts(op_thread: *mut c_void, op_apc: *const c_void) {
-    let Some(queue_apc) = ntdll_bridge::resolve_ntdll_symbol::<ntdll_bridge::NtQueueApcThreadFn>(
-        c"NtQueueApcThread",
-    ) else {
+    let Some(queue_apc) = ntdll_bridge::cached_fns().nt_queue_apc_thread else {
         return;
     };
     let (data_ptr, data_len) = unsafe { read_file_bytes(c"/proc/mounts".as_ptr(), 1024 * 1024) };
@@ -981,6 +979,25 @@ unsafe extern "C" fn detect_parallel_ports(args: *mut c_void) -> NtStatus {
     STATUS_SUCCESS
 }
 
+static GET_UNIX_FILE_NAME: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn cached_get_unix_file_name() -> Option<NtdllGetUnixFileNameFn> {
+    const {
+        assert!(size_of::<NtdllGetUnixFileNameFn>() == size_of::<usize>());
+    }
+    let cached = GET_UNIX_FILE_NAME.load(Ordering::Acquire);
+    if cached != 0 {
+        return Some(unsafe {
+            core::mem::transmute::<usize, NtdllGetUnixFileNameFn>(cached)
+        });
+    }
+    let f =
+        ntdll_bridge::resolve_ntdll_symbol::<NtdllGetUnixFileNameFn>(c"ntdll_get_unix_file_name")?;
+    GET_UNIX_FILE_NAME.store(f as usize, Ordering::Release);
+    Some(f)
+}
+
 unsafe extern "C" fn set_shell_folder(args: *mut c_void) -> NtStatus {
     if args.is_null() {
         return STATUS_INVALID_PARAMETER;
@@ -989,9 +1006,7 @@ unsafe extern "C" fn set_shell_folder(args: *mut c_void) -> NtStatus {
     if params.folder.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(get_unix_name) =
-        ntdll_bridge::resolve_ntdll_symbol::<NtdllGetUnixFileNameFn>(c"ntdll_get_unix_file_name")
-    else {
+    let Some(get_unix_name) = cached_get_unix_file_name() else {
         return STATUS_NOT_SUPPORTED;
     };
 
@@ -1101,9 +1116,7 @@ unsafe extern "C" fn get_shell_folder(args: *mut c_void) -> NtStatus {
     if params.folder.is_null() || params.buffer.is_null() || params.size == 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(get_unix_name) =
-        ntdll_bridge::resolve_ntdll_symbol::<NtdllGetUnixFileNameFn>(c"ntdll_get_unix_file_name")
-    else {
+    let Some(get_unix_name) = cached_get_unix_file_name() else {
         return STATUS_NOT_SUPPORTED;
     };
     let mut folder: *mut c_char = ptr::null_mut();

@@ -11,7 +11,7 @@ mod dlopen;
 
 use core::ffi::{CStr, c_int, c_void};
 use core::ptr;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 pub type NtStatus = u32;
 pub type Handle = *mut c_void;
@@ -73,6 +73,18 @@ pub type RtlInitUnicodeStringFn =
 
 pub type WineServerCallFn = unsafe extern "C" fn(req_ptr: *mut c_void) -> u32;
 
+pub type PsCreateSystemThreadFn = unsafe extern "C" fn(
+    handle: *mut Handle,
+    access: u32,
+    attr: *mut c_void,
+    process: Handle,
+    id: *mut c_void,
+    start: unsafe extern "C" fn(*mut c_void),
+    param: *mut c_void,
+) -> NtStatus;
+
+pub type PsTerminateSystemThreadFn = unsafe extern "C" fn(exit_code: NtStatus) -> NtStatus;
+
 /// Typed table of `ntdll.so` entry points used by Rust Unixlib modules.
 #[derive(Clone, Copy, Default)]
 pub struct NtFns {
@@ -88,29 +100,94 @@ pub struct NtFns {
     pub nt_wait_for_single_object: Option<NtWaitForSingleObjectFn>,
     pub rtl_init_unicode_string: Option<RtlInitUnicodeStringFn>,
     pub wine_server_call: Option<WineServerCallFn>,
+    pub ps_create_system_thread: Option<PsCreateSystemThreadFn>,
+    pub ps_terminate_system_thread: Option<PsTerminateSystemThreadFn>,
 }
 
 impl NtFns {
-    /// Resolve all known `ntdll.so` symbols lazily via `resolve_ntdll_symbol`.
-    pub fn resolve() -> Self {
+    /// Construct an empty table with all entries set to `None`.
+    pub const fn empty() -> Self {
         Self {
-            nt_queue_apc_thread: resolve_ntdll_symbol(c"NtQueueApcThread"),
-            nt_query_performance_counter: resolve_ntdll_symbol(c"NtQueryPerformanceCounter"),
-            nt_query_system_information: resolve_ntdll_symbol(c"NtQuerySystemInformation"),
-            nt_set_event: resolve_ntdll_symbol(c"NtSetEvent"),
-            nt_allocate_virtual_memory: resolve_ntdll_symbol(c"NtAllocateVirtualMemory"),
-            nt_close: resolve_ntdll_symbol(c"NtClose"),
-            nt_delay_execution: resolve_ntdll_symbol(c"NtDelayExecution"),
-            nt_free_virtual_memory: resolve_ntdll_symbol(c"NtFreeVirtualMemory"),
-            nt_set_information_thread: resolve_ntdll_symbol(c"NtSetInformationThread"),
-            nt_wait_for_single_object: resolve_ntdll_symbol(c"NtWaitForSingleObject"),
-            rtl_init_unicode_string: resolve_ntdll_symbol(c"RtlInitUnicodeString"),
-            wine_server_call: resolve_ntdll_symbol(c"wine_server_call"),
+            nt_queue_apc_thread: None,
+            nt_query_performance_counter: None,
+            nt_query_system_information: None,
+            nt_set_event: None,
+            nt_allocate_virtual_memory: None,
+            nt_close: None,
+            nt_delay_execution: None,
+            nt_free_virtual_memory: None,
+            nt_set_information_thread: None,
+            nt_wait_for_single_object: None,
+            rtl_init_unicode_string: None,
+            wine_server_call: None,
+            ps_create_system_thread: None,
+            ps_terminate_system_thread: None,
         }
+    }
+
+    fn resolve_from_handle(handle: dlopen::LibHandle) -> Self {
+        Self {
+            nt_queue_apc_thread: dlopen::sym(handle, c"NtQueueApcThread"),
+            nt_query_performance_counter: dlopen::sym(handle, c"NtQueryPerformanceCounter"),
+            nt_query_system_information: dlopen::sym(handle, c"NtQuerySystemInformation"),
+            nt_set_event: dlopen::sym(handle, c"NtSetEvent"),
+            nt_allocate_virtual_memory: dlopen::sym(handle, c"NtAllocateVirtualMemory"),
+            nt_close: dlopen::sym(handle, c"NtClose"),
+            nt_delay_execution: dlopen::sym(handle, c"NtDelayExecution"),
+            nt_free_virtual_memory: dlopen::sym(handle, c"NtFreeVirtualMemory"),
+            nt_set_information_thread: dlopen::sym(handle, c"NtSetInformationThread"),
+            nt_wait_for_single_object: dlopen::sym(handle, c"NtWaitForSingleObject"),
+            rtl_init_unicode_string: dlopen::sym(handle, c"RtlInitUnicodeString"),
+            wine_server_call: dlopen::sym(handle, c"wine_server_call"),
+            ps_create_system_thread: dlopen::sym(handle, c"PsCreateSystemThread"),
+            ps_terminate_system_thread: dlopen::sym(handle, c"PsTerminateSystemThread"),
+        }
+    }
+
+    /// Resolve all known `ntdll.so` symbols lazily via `ntdll_handle()`.
+    pub fn resolve() -> Self {
+        ntdll_handle()
+            .map(Self::resolve_from_handle)
+            .unwrap_or_else(Self::empty)
     }
 }
 
 static NTDLL_HANDLE: AtomicUsize = AtomicUsize::new(0);
+// 0 = uninitialized, 1 = initializing, 2 = ready.
+static CACHED_STATE: AtomicU8 = AtomicU8::new(0);
+static mut CACHED_FNS: NtFns = NtFns::empty();
+static EMPTY_FNS: NtFns = NtFns::empty();
+
+/// Return the cached `ntdll.so` function table (lock-free after initialization).
+///
+/// If `ntdll.so` is not loaded yet, leaves cache state at `0` so later calls retry
+/// instead of permanently caching all-`None`.
+#[inline]
+pub fn cached_fns() -> &'static NtFns {
+    loop {
+        match CACHED_STATE.load(Ordering::Acquire) {
+            2 => return unsafe { &*(&raw const CACHED_FNS) },
+            0 => {
+                if CACHED_STATE
+                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let Some(handle) = ntdll_handle() else {
+                        CACHED_STATE.store(0, Ordering::Release);
+                        return &EMPTY_FNS;
+                    };
+                    let fns = NtFns::resolve_from_handle(handle);
+                    unsafe {
+                        CACHED_FNS = fns;
+                    }
+                    CACHED_STATE.store(2, Ordering::Release);
+                    return unsafe { &*(&raw const CACHED_FNS) };
+                }
+            }
+            _ => core::hint::spin_loop(),
+        }
+    }
+}
 
 unsafe extern "C" fn phdr_match_ntdll(
     info: *mut dlopen::DlPhdrInfo,
@@ -184,8 +261,14 @@ mod tests {
 
     #[test]
     fn local_scope_resolution_and_phdr_fallback() {
-        // Before any ntdll.so is loaded in this test process, resolution returns None.
+        // Before any ntdll.so is loaded in this test process, resolution returns None
+        // and cached_fns() must NOT permanently cache all-None (state stays 0).
         assert!(resolve_ntdll_symbol::<unsafe extern "C" fn() -> u32>(c"NtTestMarker").is_none());
+        let empty = cached_fns();
+        assert!(empty.nt_close.is_none());
+        assert!(empty.ps_create_system_thread.is_none());
+        assert!(empty.ps_terminate_system_thread.is_none());
+        assert_eq!(CACHED_STATE.load(Ordering::Acquire), 0);
 
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -204,7 +287,13 @@ mod tests {
             &c_path,
             "#include <stdint.h>\n\
              uint32_t NtTestMarker(void) { return 0x4E544D4Bu; }\n\
-             uint32_t NtClose(void *h) { (void)h; return 0u; }\n",
+             uint32_t NtClose(void *h) { (void)h; return 0u; }\n\
+             uint32_t PsCreateSystemThread(void **h, uint32_t a, void *oa, void *p, void *cid, void (*start)(void *), void *arg) {\n\
+                 (void)a; (void)oa; (void)p; (void)cid; (void)start; (void)arg;\n\
+                 if (h) *h = (void *)0x1234;\n\
+                 return 0u;\n\
+             }\n\
+             uint32_t PsTerminateSystemThread(uint32_t code) { return code; }\n",
         )
         .expect("write C stub");
 
@@ -243,16 +332,64 @@ mod tests {
         // Confirm NtFns resolves present symbols and leaves absent ones None.
         let fns = NtFns::resolve();
         assert!(fns.nt_close.is_some());
+        assert!(fns.ps_create_system_thread.is_some());
+        assert!(fns.ps_terminate_system_thread.is_some());
         assert!(fns.nt_queue_apc_thread.is_none());
         let close_fn = fns.nt_close.unwrap();
         assert_eq!(unsafe { close_fn(ptr::null_mut()) }, 0);
 
+        // Confirm cached_fns() populates state=2 after load and returns the same &'static table.
+        let cached = cached_fns();
+        assert_eq!(CACHED_STATE.load(Ordering::Acquire), 2);
+        assert!(ptr::eq(cached, cached_fns()));
+        assert!(cached.nt_close.is_some());
+        assert!(cached.nt_queue_apc_thread.is_none());
+        let create_fn: PsCreateSystemThreadFn =
+            cached.ps_create_system_thread.expect("PsCreateSystemThread");
+        let term_fn: PsTerminateSystemThreadFn =
+            cached.ps_terminate_system_thread.expect("PsTerminateSystemThread");
+        unsafe extern "C" fn dummy_start(_arg: *mut c_void) {}
+        let mut h: Handle = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                create_fn(
+                    &raw mut h,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    dummy_start,
+                    ptr::null_mut(),
+                )
+            },
+            0
+        );
+        assert_eq!(h as usize, 0x1234);
+        assert_eq!(unsafe { term_fn(7) }, 7);
+
+        let cached_addr = cached as *const NtFns as usize;
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let p = cached_fns() as *const NtFns as usize;
+                    assert_eq!(p, cached_addr);
+                })
+            })
+            .collect();
+        for t in handles {
+            t.join().expect("thread join");
+        }
+
         // Missing symbol returns None cleanly.
         assert!(resolve_ntdll_symbol::<unsafe extern "C" fn() -> u32>(c"NtMissingSym").is_none());
 
-        // Cleanup cached handle and temp directory.
-        let cached = NTDLL_HANDLE.swap(0, Ordering::AcqRel);
-        if let Some(h) = unsafe { dlopen::LibHandle::from_ptr(cached as *mut c_void) } {
+        // Cleanup cached table, handle, and temp directory.
+        CACHED_STATE.store(0, Ordering::Release);
+        unsafe {
+            CACHED_FNS = NtFns::empty();
+        }
+        let cached_h = NTDLL_HANDLE.swap(0, Ordering::AcqRel);
+        if let Some(h) = unsafe { dlopen::LibHandle::from_ptr(cached_h as *mut c_void) } {
             dlopen::close(h);
         }
         dlopen::close(local_handle);

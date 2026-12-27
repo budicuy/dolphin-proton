@@ -4219,7 +4219,7 @@ int test_get_counts(int idx) {
                 check=True,
             )
             nt_child = f"""
-import ctypes
+import ctypes, signal
 nt = ctypes.CDLL({str(fake_so)!r})
 lib = ctypes.CDLL({str(so_path)!r})
 ENTRY = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
@@ -4239,6 +4239,10 @@ class WFX(ctypes.Structure):
     _fields_ = [("tag", ctypes.c_uint16), ("ch", ctypes.c_uint16), ("rate", ctypes.c_uint32), ("avg", ctypes.c_uint32), ("align", ctypes.c_uint16), ("bits", ctypes.c_uint16), ("cb", ctypes.c_uint16)]
 class CS(ctypes.Structure):
     _fields_ = [("name", ctypes.c_void_p), ("dev", ctypes.c_char_p), ("flow", ctypes.c_uint32), ("share", ctypes.c_uint32), ("flags", ctypes.c_uint32), ("dur", ctypes.c_int64), ("per", ctypes.c_int64), ("fmt", ctypes.c_void_p), ("res", ctypes.c_uint32), ("ch", ctypes.POINTER(ctypes.c_uint32)), ("st", ctypes.POINTER(ctypes.c_uint64)), ("cat", ctypes.c_uint32)]
+class GRB(ctypes.Structure):
+    _fields_ = [("st", ctypes.c_uint64), ("frames", ctypes.c_uint32), ("res", ctypes.c_uint32), ("data", ctypes.POINTER(ctypes.c_void_p))]
+class RRB(ctypes.Structure):
+    _fields_ = [("st", ctypes.c_uint64), ("frames", ctypes.c_uint32), ("flags", ctypes.c_uint32), ("res", ctypes.c_uint32)]
 class GP(ctypes.Structure):
     _fields_ = [("st", ctypes.c_uint64), ("dev", ctypes.c_int32), ("res", ctypes.c_uint32), ("pos", ctypes.POINTER(ctypes.c_uint64)), ("qpc", ctypes.POINTER(ctypes.c_uint64))]
 class RS(ctypes.Structure):
@@ -4246,15 +4250,26 @@ class RS(ctypes.Structure):
 wfx = WFX(3, 2, 48000, 48000*8, 8, 32, 0)
 ch, st = ctypes.c_uint32(0), ctypes.c_uint64(0)
 assert funcs[2](None) == 0
+assert signal.SIGQUIT not in signal.pthread_sigmask(signal.SIG_BLOCK, set())
 cs = CS(None, b"", 0, 0, 0, 500000, 0, ctypes.cast(ctypes.byref(wfx), ctypes.c_void_p), 1, ctypes.pointer(ch), ctypes.pointer(st), 0)
 assert funcs[5](ctypes.byref(cs)) == 0 and cs.res == 0
-assert nt.test_get_counts(0) >= 1
+assert nt.test_get_counts(0) == 2
+bp = ctypes.c_void_p(0)
+seen_ptrs = set()
+for nframes in (256, 512, 1024):
+    grb = GRB(st.value, nframes, 1, ctypes.pointer(bp))
+    assert funcs[10](ctypes.byref(grb)) == 0 and grb.res == 0 and bp.value
+    seen_ptrs.add(bp.value)
+    assert funcs[11](ctypes.byref(RRB(st.value, nframes, 2, 1))) == 0
+assert len(seen_ptrs) == 1
+assert nt.test_get_counts(0) == 2
+assert nt.test_get_counts(1) == 0
 pos, qpc = ctypes.c_uint64(0), ctypes.c_uint64(0)
 gp = GP(st.value, 0, 1, ctypes.pointer(pos), ctypes.pointer(qpc))
 assert funcs[23](ctypes.byref(gp)) == 0 and gp.res == 0 and qpc.value == 123456789
 assert nt.test_get_counts(2) == 1
 assert funcs[6](ctypes.byref(RS(st.value, 1))) == 0
-assert nt.test_get_counts(1) >= 1
+assert nt.test_get_counts(1) == 2
 assert funcs[3](None) == 0
 assert funcs[1](None) == 0
 """

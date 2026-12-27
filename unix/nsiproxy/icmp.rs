@@ -171,9 +171,7 @@ fn ensure_pipe() {
 }
 
 fn query_qpc() -> i64 {
-    let Some(f) = ntdll_bridge::resolve_ntdll_symbol::<ntdll_bridge::NtQueryPerformanceCounterFn>(
-        c"NtQueryPerformanceCounter",
-    ) else {
+    let Some(f) = ntdll_bridge::cached_fns().nt_query_performance_counter else {
         return 0;
     };
     let mut counter = 0i64;
@@ -185,9 +183,7 @@ fn set_nt_event(ev: *mut c_void) {
     if ev.is_null() {
         return;
     }
-    if let Some(f) =
-        ntdll_bridge::resolve_ntdll_symbol::<ntdll_bridge::NtSetEventFn>(c"NtSetEvent")
-    {
+    if let Some(f) = ntdll_bridge::cached_fns().nt_set_event {
         let _ = unsafe { f(ev, ptr::null_mut()) };
     }
 }

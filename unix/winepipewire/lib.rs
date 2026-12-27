@@ -34,17 +34,6 @@ struct Timespec {
     tv_nsec: i64,
 }
 
-type PsCreateSystemThreadFn = unsafe extern "C" fn(
-    *mut *mut c_void,
-    u32,
-    *mut c_void,
-    *mut c_void,
-    *mut c_void,
-    unsafe extern "C" fn(*mut c_void),
-    *mut c_void,
-) -> NtStatus;
-type PsTerminateSystemThreadFn = unsafe extern "C" fn(NtStatus) -> NtStatus;
-
 unsafe extern "C" {
     fn calloc(nmemb: usize, size: usize) -> *mut c_void;
     fn free(ptr: *mut c_void);
@@ -105,9 +94,7 @@ fn alloc_mem(size: usize) -> (*mut u8, bool) {
     if size == 0 {
         return (ptr::null_mut(), false);
     }
-    if let Some(nt_alloc) = ntdll_bridge::resolve_ntdll_symbol::<ntdll_bridge::NtAllocateVirtualMemoryFn>(
-        c"NtAllocateVirtualMemory",
-    ) {
+    if let Some(nt_alloc) = ntdll_bridge::cached_fns().nt_allocate_virtual_memory {
         let mut base: *mut c_void = ptr::null_mut();
         let mut region = size;
         let zb = ZERO_BITS.load(Ordering::Acquire);
@@ -124,9 +111,7 @@ fn free_mem(ptr_val: *mut u8, from_nt: bool) {
         return;
     }
     if from_nt {
-        if let Some(nt_free) = ntdll_bridge::resolve_ntdll_symbol::<ntdll_bridge::NtFreeVirtualMemoryFn>(
-            c"NtFreeVirtualMemory",
-        ) {
+        if let Some(nt_free) = ntdll_bridge::cached_fns().nt_free_virtual_memory {
             let mut base = ptr_val.cast::<c_void>();
             let mut region = 0usize;
             let _ = unsafe { nt_free(CURRENT_PROCESS, &raw mut base, &raw mut region, MEM_RELEASE) };
@@ -137,9 +122,7 @@ fn free_mem(ptr_val: *mut u8, from_nt: bool) {
 }
 
 fn query_qpc() -> u64 {
-    if let Some(qpc_fn) = ntdll_bridge::resolve_ntdll_symbol::<ntdll_bridge::NtQueryPerformanceCounterFn>(
-        c"NtQueryPerformanceCounter",
-    ) {
+    if let Some(qpc_fn) = ntdll_bridge::cached_fns().nt_query_performance_counter {
         let mut ctr = 0i64;
         let mut freq = 0i64;
         if unsafe { qpc_fn(&raw mut ctr, &raw mut freq) } == STATUS_SUCCESS {
@@ -203,14 +186,10 @@ struct Stream {
 
 unsafe extern "C" fn timer_thread_entry(arg: *mut c_void) {
     let s = unsafe { &*(arg as *const Stream) };
-    let delay_fn = ntdll_bridge::resolve_ntdll_symbol::<ntdll_bridge::NtDelayExecutionFn>(
-        c"NtDelayExecution",
-    );
-    let set_ev_fn =
-        ntdll_bridge::resolve_ntdll_symbol::<ntdll_bridge::NtSetEventFn>(c"NtSetEvent");
-    let term_fn = ntdll_bridge::resolve_ntdll_symbol::<PsTerminateSystemThreadFn>(
-        c"PsTerminateSystemThread",
-    );
+    let fns = ntdll_bridge::cached_fns();
+    let delay_fn = fns.nt_delay_execution;
+    let set_ev_fn = fns.nt_set_event;
+    let term_fn = fns.ps_terminate_system_thread;
     let delay_100ns = -((s.period_usec.max(1000) as i64) * 10);
 
     while !s.timer_quit.load(Ordering::Acquire) {
@@ -243,9 +222,8 @@ fn maybe_start_timer_thread(s: &mut Stream) {
     if s.flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK == 0 {
         return;
     }
-    let Some(create_thread) =
-        ntdll_bridge::resolve_ntdll_symbol::<PsCreateSystemThreadFn>(c"PsCreateSystemThread")
-    else {
+    let fns = ntdll_bridge::cached_fns();
+    let Some(create_thread) = fns.ps_create_system_thread else {
         return;
     };
     s.timer_quit.store(false, Ordering::Release);
@@ -263,12 +241,8 @@ fn maybe_start_timer_thread(s: &mut Stream) {
     };
     if st == STATUS_SUCCESS && !handle.is_null() {
         s.timer_thread = handle;
-        if let Some(set_info) = ntdll_bridge::resolve_ntdll_symbol::<ntdll_bridge::NtSetInformationThreadFn>(
-            c"NtSetInformationThread",
-        ) {
-            if let Some(rtl_init) = ntdll_bridge::resolve_ntdll_symbol::<ntdll_bridge::RtlInitUnicodeStringFn>(
-                c"RtlInitUnicodeString",
-            ) {
+        if let Some(set_info) = fns.nt_set_information_thread {
+            if let Some(rtl_init) = fns.rtl_init_unicode_string {
                 const NAME: [u16; 19] = [
                     b'w' as u16, b'i' as u16, b'n' as u16, b'e' as u16, b'p' as u16, b'i' as u16,
                     b'p' as u16, b'e' as u16, b'w' as u16, b'i' as u16, b'r' as u16, b'e' as u16,
@@ -310,14 +284,11 @@ fn stop_timer_thread(s: &mut Stream) {
         return;
     }
     s.timer_quit.store(true, Ordering::Release);
-    if let Some(wait) = ntdll_bridge::resolve_ntdll_symbol::<ntdll_bridge::NtWaitForSingleObjectFn>(
-        c"NtWaitForSingleObject",
-    ) {
+    let fns = ntdll_bridge::cached_fns();
+    if let Some(wait) = fns.nt_wait_for_single_object {
         let _ = unsafe { wait(s.timer_thread, 0, ptr::null()) };
     }
-    if let Some(close) =
-        ntdll_bridge::resolve_ntdll_symbol::<ntdll_bridge::NtCloseFn>(c"NtClose")
-    {
+    if let Some(close) = fns.nt_close {
         let _ = unsafe { close(s.timer_thread) };
     }
     s.timer_thread = ptr::null_mut();
@@ -374,13 +345,13 @@ fn populate_simple_render_cache(label: &[u8]) {
 // ---------- Unixlib entries ----------
 
 unsafe extern "C" fn pw_process_attach(_args: *mut c_void) -> NtStatus {
+    // Pre-resolve and cache all ntdll.so pointers once outside audio/timer hot paths.
+    let _ = ntdll_bridge::cached_fns();
     STATUS_SUCCESS
 }
 
 unsafe extern "C" fn pw_wow64_process_attach(args: *mut c_void) -> NtStatus {
-    if let Some(qsi) = ntdll_bridge::resolve_ntdll_symbol::<ntdll_bridge::NtQuerySystemInformationFn>(
-        c"NtQuerySystemInformation",
-    ) {
+    if let Some(qsi) = ntdll_bridge::cached_fns().nt_query_system_information {
         let mut info = SystemBasicInformation {
             _pad0: [0; 40],
             highest_user_address: ptr::null_mut(),
@@ -619,9 +590,16 @@ unsafe extern "C" fn pw_create_stream(args: *mut c_void) -> NtStatus {
         params.result = E_OUTOFMEMORY;
         return STATUS_SUCCESS;
     }
+    let (staging_buf, staging_from_nt) = alloc_mem(bufsize_bytes);
+    if staging_buf.is_null() {
+        free_mem(ring_buf, ring_from_nt);
+        params.result = E_OUTOFMEMORY;
+        return STATUS_SUCCESS;
+    }
 
     let raw = unsafe { calloc(1, size_of::<Stream>()) as *mut Stream };
     if raw.is_null() {
+        free_mem(staging_buf, staging_from_nt);
         free_mem(ring_buf, ring_from_nt);
         params.result = E_OUTOFMEMORY;
         return STATUS_SUCCESS;
@@ -643,9 +621,9 @@ unsafe extern "C" fn pw_create_stream(args: *mut c_void) -> NtStatus {
                 ring: SpscRing::new(ring_cap),
                 ring_buf,
                 ring_from_nt,
-                staging_buf: ptr::null_mut(),
-                staging_cap: 0,
-                staging_from_nt: false,
+                staging_buf,
+                staging_cap: bufsize_bytes,
+                staging_from_nt,
                 locked_bytes: 0,
                 clock_written: AtomicU64::new(0),
                 clock_lastpos: AtomicU64::new(0),
@@ -716,6 +694,7 @@ unsafe extern "C" fn pw_create_stream(args: *mut c_void) -> NtStatus {
             params.result = S_OK;
         },
         Err(hr) => {
+            free_mem(staging_buf, staging_from_nt);
             free_mem(ring_buf, ring_from_nt);
             unsafe { free(raw.cast()) };
             params.result = hr;
@@ -877,26 +856,45 @@ unsafe extern "C" fn pw_get_render_buffer(args: *mut c_void) -> NtStatus {
         params.result = E_OUTOFMEMORY;
         return STATUS_SUCCESS;
     };
+    let mut to_free: (*mut u8, bool) = (ptr::null_mut(), false);
     if s.staging_cap < bytes {
-        free_mem(s.staging_buf, s.staging_from_nt);
-        let (nb, from_nt) = alloc_mem(bytes);
+        // Never allocate or free memory while holding s.lock.
+        s.lock.unlock();
+        let (nb, nb_from_nt) = alloc_mem(bytes);
         if nb.is_null() {
-            s.staging_buf = ptr::null_mut();
-            s.staging_cap = 0;
-            s.staging_from_nt = false;
-            s.lock.unlock();
             params.result = E_OUTOFMEMORY;
             return STATUS_SUCCESS;
         }
-        s.staging_buf = nb;
-        s.staging_cap = bytes;
-        s.staging_from_nt = from_nt;
+        s.lock.lock();
+        if s.locked_bytes != 0 {
+            s.lock.unlock();
+            free_mem(nb, nb_from_nt);
+            params.result = AUDCLNT_E_OUT_OF_ORDER;
+            return STATUS_SUCCESS;
+        }
+        let padding_frames = s.ring.len() / s.frame_size;
+        if (padding_frames as u64) + (params.frames as u64) > s.bufsize_frames as u64 {
+            s.lock.unlock();
+            free_mem(nb, nb_from_nt);
+            params.result = AUDCLNT_E_BUFFER_TOO_LARGE;
+            return STATUS_SUCCESS;
+        }
+        if s.staging_cap < bytes {
+            to_free = (s.staging_buf, s.staging_from_nt);
+            s.staging_buf = nb;
+            s.staging_cap = bytes;
+            s.staging_from_nt = nb_from_nt;
+        } else {
+            to_free = (nb, nb_from_nt);
+        }
     }
     let dst = unsafe { core::slice::from_raw_parts_mut(s.staging_buf, bytes) };
     silence_pcm(s.info.format, dst);
     s.locked_bytes = bytes;
-    unsafe { *params.data = s.staging_buf };
+    let buf_ptr = s.staging_buf;
     s.lock.unlock();
+    free_mem(to_free.0, to_free.1);
+    unsafe { *params.data = buf_ptr };
     params.result = S_OK;
     STATUS_SUCCESS
 }
@@ -959,41 +957,63 @@ unsafe extern "C" fn pw_get_capture_buffer(args: *mut c_void) -> NtStatus {
         params.result = AUDCLNT_E_OUT_OF_ORDER;
         return STATUS_SUCCESS;
     }
-    let avail = s.ring.len();
-    if avail < s.period_bytes {
-        unsafe { *params.frames = 0 };
-        s.lock.unlock();
-        params.result = AUDCLNT_S_BUFFER_EMPTY;
-        return STATUS_SUCCESS;
-    }
-    if s.staging_cap < s.period_bytes {
-        free_mem(s.staging_buf, s.staging_from_nt);
-        let (nb, from_nt) = alloc_mem(s.period_bytes);
-        if nb.is_null() {
+    let mut to_free: (*mut u8, bool) = (ptr::null_mut(), false);
+    let need = loop {
+        let avail = s.ring.len();
+        let req = s.period_bytes;
+        if avail < req {
             s.lock.unlock();
+            free_mem(to_free.0, to_free.1);
+            unsafe { *params.frames = 0 };
+            params.result = AUDCLNT_S_BUFFER_EMPTY;
+            return STATUS_SUCCESS;
+        }
+        if s.staging_cap >= req {
+            break req;
+        }
+        // Never allocate or free memory while holding s.lock.
+        s.lock.unlock();
+        free_mem(to_free.0, to_free.1);
+        let (nb, nb_from_nt) = alloc_mem(req);
+        if nb.is_null() {
             params.result = E_OUTOFMEMORY;
             return STATUS_SUCCESS;
         }
-        s.staging_buf = nb;
-        s.staging_cap = s.period_bytes;
-        s.staging_from_nt = from_nt;
-    }
-    let dst = unsafe { core::slice::from_raw_parts_mut(s.staging_buf, s.period_bytes) };
+        s.lock.lock();
+        if s.locked_bytes != 0 {
+            s.lock.unlock();
+            free_mem(nb, nb_from_nt);
+            params.result = AUDCLNT_E_OUT_OF_ORDER;
+            return STATUS_SUCCESS;
+        }
+        if s.staging_cap < req {
+            to_free = (s.staging_buf, s.staging_from_nt);
+            s.staging_buf = nb;
+            s.staging_cap = req;
+            s.staging_from_nt = nb_from_nt;
+        } else {
+            to_free = (nb, nb_from_nt);
+        }
+    };
+    let dst = unsafe { core::slice::from_raw_parts_mut(s.staging_buf, need) };
     let read = unsafe { s.ring.pop(s.ring_buf, dst) };
     let frames = (read / s.frame_size) as u32;
+    let buf_ptr = s.staging_buf;
+    let devpos_val = s.clock_written.load(Ordering::Acquire) / s.frame_size as u64;
     s.locked_bytes = read;
+    s.lock.unlock();
+    free_mem(to_free.0, to_free.1);
     unsafe {
-        *params.data = s.staging_buf;
+        *params.data = buf_ptr;
         *params.frames = frames;
         *params.flags = 0;
         if !params.devpos.is_null() {
-            *params.devpos = s.clock_written.load(Ordering::Acquire) / s.frame_size as u64;
+            *params.devpos = devpos_val;
         }
         if !params.qpcpos.is_null() {
             *params.qpcpos = query_qpc();
         }
     }
-    s.lock.unlock();
     params.result = if frames > 0 { S_OK } else { AUDCLNT_S_BUFFER_EMPTY };
     STATUS_SUCCESS
 }

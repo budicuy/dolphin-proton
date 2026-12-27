@@ -104,8 +104,34 @@ const WATCH_MAX_NODES: usize = 64;
 const SPA_ID_INVALID: u32 = u32::MAX;
 const DISCONNECT_REASON_SERVER_SHUTDOWN: u32 = 1;
 
+// Linux x86_64 glibc/kernel signal constants verified via clang _Static_assert.
+const SYS_RT_SIGPROCMASK: isize = 14;
+const SIGQUIT: u32 = 3;
+const SIG_BLOCK: c_int = 0;
+const SIG_SETMASK: c_int = 2;
+const SIGSET_SIZE: usize = 8;
+
+#[inline]
+unsafe fn rt_sigprocmask(how: c_int, set: *const u64, oset: *mut u64) -> isize {
+    let ret: isize;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") SYS_RT_SIGPROCMASK => ret,
+            in("rdi") how as isize,
+            in("rsi") set,
+            in("rdx") oset,
+            in("r10") SIGSET_SIZE,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
 static PW_GLOBAL_LOCK: SpinLock = SpinLock::new();
-static mut PW_LOOP_GLOBAL: *mut c_void = ptr::null_mut();
+static PW_LOOP_GLOBAL: AtomicUsize = AtomicUsize::new(0);
 static mut PW_CTX_GLOBAL: *mut c_void = ptr::null_mut();
 static mut PW_CORE_GLOBAL: *mut c_void = ptr::null_mut();
 static mut PW_CORE_HOOK: SpaHook = SpaHook::zeroed();
@@ -123,7 +149,7 @@ static mut PW_WATCH_NODE_IDS: [u32; WATCH_MAX_NODES] = [0; WATCH_MAX_NODES];
 static mut PW_WATCH_NODE_COUNT: usize = 0;
 static mut PW_WATCH_OVERFLOW: bool = false;
 static mut PW_WATCH_READY: bool = false;
-static mut PW_WATCH_SYNC_SEQ: c_int = 0;
+static mut PW_WATCH_SYNC_SEQ: c_int = -1;
 
 static WATCH_GEN: AtomicU64 = AtomicU64::new(0);
 static WATCH_DEFAULT_GEN: AtomicU64 = AtomicU64::new(0);
@@ -802,7 +828,8 @@ pub fn probe(out: &mut ProbeOutput) -> bool {
 // ---------- Global main loop ----------
 
 unsafe extern "C" fn on_global_core_done(_data: *mut c_void, id: u32, seq: c_int) {
-    if id == PW_ID_CORE && seq == unsafe { PW_WATCH_SYNC_SEQ } {
+    let sync_seq = unsafe { PW_WATCH_SYNC_SEQ };
+    if id == PW_ID_CORE && sync_seq >= 0 && seq == sync_seq {
         unsafe { PW_WATCH_READY = true };
     }
 }
@@ -981,7 +1008,7 @@ unsafe fn watch_teardown_locked(api: &PwApi) {
         PW_WATCH_NODE_COUNT = 0;
         PW_WATCH_OVERFLOW = false;
         PW_WATCH_READY = false;
-        PW_WATCH_SYNC_SEQ = 0;
+        PW_WATCH_SYNC_SEQ = -1;
     }
 }
 
@@ -1000,6 +1027,7 @@ unsafe fn watch_attach_locked(api: &PwApi) {
         PW_WATCH_NODE_COUNT = 0;
         PW_WATCH_OVERFLOW = false;
         PW_WATCH_READY = false;
+        PW_WATCH_SYNC_SEQ = -1;
         registry_add_listener(
             reg,
             &raw mut PW_WATCH_REG_HOOK,
@@ -1090,7 +1118,7 @@ pub fn watch_start() -> bool {
     main_loop_start();
     PW_GLOBAL_LOCK.lock();
     let ok = unsafe {
-        let tl = PW_LOOP_GLOBAL;
+        let tl = PW_LOOP_GLOBAL.load(Ordering::Acquire) as *mut c_void;
         if tl.is_null() {
             false
         } else {
@@ -1115,15 +1143,22 @@ pub fn main_loop_start() {
         return;
     };
     ensure_init(api);
+
+    // Block SIGQUIT while creating/starting the PipeWire loop (matches pipewire.c:1118-1155).
+    // A thread killed inside dlopen() keeps glibc's loader lock and exit() hangs forever.
+    let block_mask: u64 = 1u64 << (SIGQUIT - 1);
+    let mut old_mask: u64 = 0;
+    let masked = unsafe { rt_sigprocmask(SIG_BLOCK, &raw const block_mask, &raw mut old_mask) } == 0;
+
     PW_GLOBAL_LOCK.lock();
     unsafe {
-        if PW_LOOP_GLOBAL.is_null() {
+        if PW_LOOP_GLOBAL.load(Ordering::Acquire) == 0 {
             let tl = (api.tl_new)(c"winepipewire".as_ptr(), ptr::null());
             if !tl.is_null() {
                 let ctx = (api.ctx_new)((api.tl_get_loop)(tl), ptr::null_mut(), 0);
                 if !ctx.is_null() && (api.tl_start)(tl) >= 0 {
-                    PW_LOOP_GLOBAL = tl;
                     PW_CTX_GLOBAL = ctx;
+                    PW_LOOP_GLOBAL.store(tl as usize, Ordering::Release);
                     WATCH_QUIT.store(false, Ordering::Release);
                 } else {
                     if !ctx.is_null() {
@@ -1135,6 +1170,12 @@ pub fn main_loop_start() {
         }
     }
     PW_GLOBAL_LOCK.unlock();
+
+    if masked {
+        unsafe {
+            let _ = rt_sigprocmask(SIG_SETMASK, &raw const old_mask, ptr::null_mut());
+        }
+    }
 }
 
 pub fn main_loop_stop() {
@@ -1145,7 +1186,7 @@ pub fn main_loop_stop() {
     unsafe {
         WATCH_WANTED.store(false, Ordering::Release);
         WATCH_QUIT.store(true, Ordering::Release);
-        let tl = PW_LOOP_GLOBAL;
+        let tl = PW_LOOP_GLOBAL.load(Ordering::Acquire) as *mut c_void;
         if !tl.is_null() {
             (api.tl_lock)(tl);
             invalidate_all_streams_locked(api);
@@ -1158,7 +1199,7 @@ pub fn main_loop_stop() {
                 (api.core_disconnect)(PW_CORE_GLOBAL);
                 PW_CORE_GLOBAL = ptr::null_mut();
             }
-            PW_LOOP_GLOBAL = ptr::null_mut();
+            PW_LOOP_GLOBAL.store(0, Ordering::Release);
             (api.tl_unlock)(tl);
             (api.tl_stop)(tl);
             if !PW_CTX_GLOBAL.is_null() {
@@ -1253,7 +1294,8 @@ unsafe extern "C" fn on_stream_state_changed(
             bump_disconnect_generation();
         }
     }
-    let tl = unsafe { PW_LOOP_GLOBAL };
+    // Runs on the loop thread with tl_lock held; never acquire PW_GLOBAL_LOCK here.
+    let tl = PW_LOOP_GLOBAL.load(Ordering::Acquire) as *mut c_void;
     if !tl.is_null() {
         unsafe { ((*s.api).tl_signal)(tl, false) };
     }
@@ -1388,10 +1430,6 @@ pub fn create_stream(
     }
     main_loop_start();
 
-    let tl = unsafe { PW_LOOP_GLOBAL };
-    if tl.is_null() {
-        return Err(AUDCLNT_E_SERVICE_NOT_RUNNING);
-    }
     let frame_size = spa_format_bytes(info.format) * info.channels as usize;
     if frame_size == 0 {
         return Err(AUDCLNT_E_UNSUPPORTED_FORMAT);
@@ -1418,10 +1456,20 @@ pub fn create_stream(
         (*raw).state = AtomicI32::new(PW_STREAM_STATE_UNCONNECTED);
     }
 
+    // Lock order is strictly PW_GLOBAL_LOCK -> tl_lock.
+    PW_GLOBAL_LOCK.lock();
+    let tl = PW_LOOP_GLOBAL.load(Ordering::Acquire) as *mut c_void;
+    if tl.is_null() {
+        PW_GLOBAL_LOCK.unlock();
+        unsafe { free(raw.cast()) };
+        return Err(AUDCLNT_E_SERVICE_NOT_RUNNING);
+    }
+
     unsafe { (api.tl_lock)(tl) };
     if !unsafe { ensure_core_connected(api) } {
         unsafe {
             (api.tl_unlock)(tl);
+            PW_GLOBAL_LOCK.unlock();
             free(raw.cast());
         }
         return Err(AUDCLNT_E_SERVICE_NOT_RUNNING);
@@ -1437,6 +1485,7 @@ pub fn create_stream(
     if props.is_null() {
         unsafe {
             (api.tl_unlock)(tl);
+            PW_GLOBAL_LOCK.unlock();
             free(raw.cast());
         }
         return Err(AUDCLNT_E_ENDPOINT_CREATE_FAILED);
@@ -1500,6 +1549,7 @@ pub fn create_stream(
         // pw_stream_new always takes ownership of props, even when returning NULL.
         unsafe {
             (api.tl_unlock)(tl);
+            PW_GLOBAL_LOCK.unlock();
             free(raw.cast());
         }
         return Err(AUDCLNT_E_ENDPOINT_CREATE_FAILED);
@@ -1519,6 +1569,7 @@ pub fn create_stream(
             (*raw).hook.remove();
             (api.stream_destroy)(stream);
             (api.tl_unlock)(tl);
+            PW_GLOBAL_LOCK.unlock();
             free(raw.cast());
         }
         return Err(AUDCLNT_E_ENDPOINT_CREATE_FAILED);
@@ -1538,6 +1589,7 @@ pub fn create_stream(
             (*raw).hook.remove();
             (api.stream_destroy)(stream);
             (api.tl_unlock)(tl);
+            PW_GLOBAL_LOCK.unlock();
             free(raw.cast());
         }
         return Err(AUDCLNT_E_ENDPOINT_CREATE_FAILED);
@@ -1566,6 +1618,7 @@ pub fn create_stream(
         ok = false;
     }
     unsafe { (api.tl_unlock)(tl) };
+    PW_GLOBAL_LOCK.unlock();
 
     if !ok {
         destroy_stream(raw);
@@ -1584,13 +1637,16 @@ pub fn set_active(stream: *mut PwStream, active: bool) -> HResult {
     }
     let s = unsafe { &*stream };
     let api = unsafe { &*s.api };
-    let tl = unsafe { PW_LOOP_GLOBAL };
+    PW_GLOBAL_LOCK.lock();
+    let tl = PW_LOOP_GLOBAL.load(Ordering::Acquire) as *mut c_void;
     if tl.is_null() {
+        PW_GLOBAL_LOCK.unlock();
         return AUDCLNT_E_DEVICE_INVALIDATED;
     }
     unsafe { (api.tl_lock)(tl) };
     if s.pw.is_null() {
         unsafe { (api.tl_unlock)(tl) };
+        PW_GLOBAL_LOCK.unlock();
         return AUDCLNT_E_DEVICE_INVALIDATED;
     }
     if active {
@@ -1601,6 +1657,7 @@ pub fn set_active(stream: *mut PwStream, active: bool) -> HResult {
         s.started.store(false, Ordering::Release);
     }
     unsafe { (api.tl_unlock)(tl) };
+    PW_GLOBAL_LOCK.unlock();
     if rc < 0 { E_FAIL } else { S_OK }
 }
 
@@ -1610,13 +1667,16 @@ pub fn reset_stream(stream: *mut PwStream) -> HResult {
     }
     let s = unsafe { &*stream };
     let api = unsafe { &*s.api };
-    let tl = unsafe { PW_LOOP_GLOBAL };
+    PW_GLOBAL_LOCK.lock();
+    let tl = PW_LOOP_GLOBAL.load(Ordering::Acquire) as *mut c_void;
     if tl.is_null() {
+        PW_GLOBAL_LOCK.unlock();
         return AUDCLNT_E_DEVICE_INVALIDATED;
     }
     unsafe { (api.tl_lock)(tl) };
     if s.pw.is_null() {
         unsafe { (api.tl_unlock)(tl) };
+        PW_GLOBAL_LOCK.unlock();
         return AUDCLNT_E_DEVICE_INVALIDATED;
     }
     let _ = unsafe { (api.stream_flush)(s.pw, false) };
@@ -1632,6 +1692,7 @@ pub fn reset_stream(stream: *mut PwStream) -> HResult {
         unsafe { do_reset_ring(ptr::null_mut(), false, 0, ptr::null(), 0, stream.cast()) };
     }
     unsafe { (api.tl_unlock)(tl) };
+    PW_GLOBAL_LOCK.unlock();
     S_OK
 }
 
@@ -1644,19 +1705,23 @@ pub fn set_sample_rate(stream: *mut PwStream, rate: f32) -> HResult {
         return E_OUTOFMEMORY;
     }
     let api = unsafe { &*s.api };
-    let tl = unsafe { PW_LOOP_GLOBAL };
+    let mut ratio = rate / s.rate_connected as f32;
+    PW_GLOBAL_LOCK.lock();
+    let tl = PW_LOOP_GLOBAL.load(Ordering::Acquire) as *mut c_void;
     if tl.is_null() {
+        PW_GLOBAL_LOCK.unlock();
         return AUDCLNT_E_DEVICE_INVALIDATED;
     }
-    let mut ratio = rate / s.rate_connected as f32;
     unsafe { (api.tl_lock)(tl) };
     if s.pw.is_null() {
         unsafe { (api.tl_unlock)(tl) };
+        PW_GLOBAL_LOCK.unlock();
         return AUDCLNT_E_DEVICE_INVALIDATED;
     }
     let rc = unsafe { (api.stream_set_control)(s.pw, SPA_PROP_RATE, 1, &raw mut ratio, 0) };
     let _ = unsafe { (api.stream_flush)(s.pw, false) };
     unsafe { (api.tl_unlock)(tl) };
+    PW_GLOBAL_LOCK.unlock();
     if rc < 0 { E_NOTIMPL } else { S_OK }
 }
 
@@ -1674,7 +1739,8 @@ pub fn destroy_stream(stream: *mut PwStream) {
     }
     let s = unsafe { &mut *stream };
     let api = unsafe { &*s.api };
-    let tl = unsafe { PW_LOOP_GLOBAL };
+    PW_GLOBAL_LOCK.lock();
+    let tl = PW_LOOP_GLOBAL.load(Ordering::Acquire) as *mut c_void;
     if !tl.is_null() {
         unsafe { (api.tl_lock)(tl) };
         s.started.store(false, Ordering::Release);
@@ -1690,6 +1756,7 @@ pub fn destroy_stream(stream: *mut PwStream) {
             (api.tl_unlock)(tl);
         }
     }
+    PW_GLOBAL_LOCK.unlock();
     unsafe { free(stream.cast()) };
 }
 

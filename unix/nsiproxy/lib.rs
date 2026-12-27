@@ -464,9 +464,7 @@ fn finish_enum(
 }
 
 fn get_boot_time() -> u64 {
-    let Some(f) = ntdll_bridge::resolve_ntdll_symbol::<ntdll_bridge::NtQuerySystemInformationFn>(
-        c"NtQuerySystemInformation",
-    ) else {
+    let Some(f) = ntdll_bridge::cached_fns().nt_query_system_information else {
         return 0;
     };
     let mut ti: SystemTimeOfDayInformation = unsafe { zeroed() };
@@ -1718,9 +1716,7 @@ fn tcp_conns_enum(
 ) -> NtStatus {
     let want_data = ks != 0 || ds != 0 || ss != 0;
 
-    if let Some(server_call) =
-        ntdll_bridge::resolve_ntdll_symbol::<ntdll_bridge::WineServerCallFn>(c"wine_server_call")
-    {
+    if let Some(server_call) = ntdll_bridge::cached_fns().wine_server_call {
         let reply_bytes = if want_data {
             match (*count).checked_mul(size_of::<TcpConnectionRaw>()) {
                 Some(b) if b <= u32::MAX as usize => b,
@@ -1938,9 +1934,7 @@ fn udp_endpoints_enum(
 ) -> NtStatus {
     let want_data = ks != 0 || ss != 0;
 
-    if let Some(server_call) =
-        ntdll_bridge::resolve_ntdll_symbol::<ntdll_bridge::WineServerCallFn>(c"wine_server_call")
-    {
+    if let Some(server_call) = ntdll_bridge::cached_fns().wine_server_call {
         let reply_bytes = if want_data {
             match (*count).checked_mul(size_of::<UdpEndpointRaw>()) {
                 Some(b) if b <= u32::MAX as usize => b,

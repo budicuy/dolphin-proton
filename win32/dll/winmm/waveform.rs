@@ -10,7 +10,7 @@ use core::mem::size_of;
 #[cfg(not(test))]
 use core::ptr;
 #[cfg(not(test))]
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(not(test))]
 use crate::{
@@ -117,6 +117,100 @@ pub fn decompose_hwave(h: usize) -> Option<(u8, bool, u8)> {
     let is_out = ((h >> 14) & 1) != 0;
     let slot = (h & 0xFF) as u8;
     Some((dev, is_out, slot))
+}
+
+/// Checks whether `cur_hdr_off` has reached the aligned frame boundary of `buf_len`,
+/// preventing a stall when `dwBufferLength % nBlockAlign != 0`.
+#[inline]
+pub fn wave_out_header_complete(cur_hdr_off: u32, buf_len: u32, block_align: u32) -> bool {
+    if block_align == 0 {
+        return true;
+    }
+    let total_frames = buf_len.checked_div(block_align).unwrap_or(0);
+    let aligned_bytes = total_frames.saturating_mul(block_align);
+    cur_hdr_off >= aligned_bytes || aligned_bytes == 0
+}
+
+/// Pops the head node of an intrusive `WAVEHDR` queue while holding `WAVE_LOCK`,
+/// reading `lpNext` fresh so a concurrent `enqueue_hdr_common` link is never lost.
+/// Optionally updates `dwBytesRecorded` (for capture) and always marks `WHDR_DONE`.
+///
+/// # Safety
+/// Caller must hold the queue lock and ensure `head_slot` / `tail_slot` point to valid
+/// queue pointers containing live, aligned-or-packed `WAVEHDR` nodes.
+pub unsafe fn pop_wavehdr_locked(
+    head_slot: &mut *mut crate::WAVEHDR,
+    tail_slot: &mut *mut crate::WAVEHDR,
+    recorded_bytes: Option<u32>,
+) -> *mut crate::WAVEHDR {
+    let head = *head_slot;
+    if head.is_null() {
+        return core::ptr::null_mut();
+    }
+    let mut fresh = unsafe { core::ptr::read_unaligned(head) };
+    let next = fresh.lpNext;
+    fresh.lpNext = core::ptr::null_mut();
+    if let Some(rec) = recorded_bytes {
+        fresh.dwBytesRecorded = rec;
+    }
+    fresh.dwFlags &= !WHDR_INQUEUE;
+    fresh.dwFlags |= WHDR_DONE;
+    unsafe { core::ptr::write_unaligned(head, fresh) };
+    *head_slot = next;
+    if next.is_null() {
+        *tail_slot = core::ptr::null_mut();
+    }
+    head
+}
+
+/// Linearizable generation tracker for `PlaySound` so `active_gen` is always minted
+/// atomically with `gen` before spawning an async thread, and an older thread exiting
+/// can never clear a newer playback's active token.
+pub struct PlaySoundTracker {
+    pub gen_id: u64,
+    pub active_gen: u64,
+}
+
+impl PlaySoundTracker {
+    pub const fn new() -> Self {
+        Self {
+            gen_id: 0,
+            active_gen: 0,
+        }
+    }
+
+    fn next_nonzero(&mut self) -> u64 {
+        let mut n = self.gen_id.wrapping_add(1);
+        if n == 0 {
+            n = 1;
+        }
+        self.gen_id = n;
+        n
+    }
+
+    pub fn stop(&mut self) {
+        let _ = self.next_nonzero();
+        self.active_gen = 0;
+    }
+
+    pub fn begin(&mut self, no_stop: bool) -> Option<u64> {
+        if no_stop && self.active_gen != 0 {
+            return None;
+        }
+        let id = self.next_nonzero();
+        self.active_gen = id;
+        Some(id)
+    }
+
+    pub fn finish(&mut self, token: u64) {
+        if self.active_gen == token {
+            self.active_gen = 0;
+        }
+    }
+
+    pub fn is_current(&self, token: u64) -> bool {
+        self.gen_id == token
+    }
 }
 
 #[cfg(not(test))]
@@ -1328,17 +1422,13 @@ fn pump_service_streams() -> bool {
             slot += 1;
             continue;
         }
-        let mut hdr = unsafe { ptr::read_unaligned(head) };
+        let hdr = unsafe { ptr::read_unaligned(head) };
         if hdr.lpData.is_null() {
             WAVE_LOCK.lock();
             let s = unsafe { &mut *(*WAVE_STATE.get()).streams.add(slot) };
             if s.in_use && s.handle == handle && s.queue_head == head {
-                s.queue_head = hdr.lpNext;
-                if s.queue_head.is_null() {
-                    s.queue_tail = ptr::null_mut();
-                }
                 s.cur_hdr_off = 0;
-                done_hdr = head;
+                done_hdr = unsafe { pop_wavehdr_locked(&mut s.queue_head, &mut s.queue_tail, None) };
             }
             WAVE_LOCK.unlock();
         } else if is_out {
@@ -1372,13 +1462,10 @@ fn pump_service_streams() -> bool {
                 s.cur_hdr_off = s.cur_hdr_off.saturating_add(adv_bytes);
                 s.frames_done = s.frames_done.wrapping_add(adv_frames as u64);
                 s.bytes_done = s.bytes_done.wrapping_add(adv_bytes as u64);
-                if s.cur_hdr_off >= hdr.dwBufferLength || total_frames == 0 {
-                    s.queue_head = hdr.lpNext;
-                    if s.queue_head.is_null() {
-                        s.queue_tail = ptr::null_mut();
-                    }
+                if wave_out_header_complete(s.cur_hdr_off, hdr.dwBufferLength, align) {
                     s.cur_hdr_off = 0;
-                    done_hdr = head;
+                    done_hdr =
+                        unsafe { pop_wavehdr_locked(&mut s.queue_head, &mut s.queue_tail, None) };
                 }
             }
             WAVE_LOCK.unlock();
@@ -1412,26 +1499,21 @@ fn pump_service_streams() -> bool {
                 s.cur_hdr_off = s.cur_hdr_off.saturating_add(adv_bytes);
                 s.frames_done = s.frames_done.wrapping_add(adv_frames as u64);
                 s.bytes_done = s.bytes_done.wrapping_add(adv_bytes as u64);
-                if got_pkt && (s.cur_hdr_off >= hdr.dwBufferLength || adv_bytes == 0) {
-                    hdr.dwBytesRecorded = s.cur_hdr_off;
-                    unsafe { ptr::write_unaligned(head, hdr) };
-                    s.queue_head = hdr.lpNext;
-                    if s.queue_head.is_null() {
-                        s.queue_tail = ptr::null_mut();
-                    }
+                if got_pkt
+                    && (wave_out_header_complete(s.cur_hdr_off, hdr.dwBufferLength, align)
+                        || adv_bytes == 0)
+                {
+                    let recorded = s.cur_hdr_off;
                     s.cur_hdr_off = 0;
-                    done_hdr = head;
+                    done_hdr = unsafe {
+                        pop_wavehdr_locked(&mut s.queue_head, &mut s.queue_tail, Some(recorded))
+                    };
                 }
             }
             WAVE_LOCK.unlock();
         }
 
         if !done_hdr.is_null() {
-            let mut h = unsafe { ptr::read_unaligned(done_hdr) };
-            h.lpNext = ptr::null_mut();
-            h.dwFlags &= !WHDR_INQUEUE;
-            h.dwFlags |= WHDR_DONE;
-            unsafe { ptr::write_unaligned(done_hdr, h) };
             let msg = if is_out { WOM_DONE } else { WIM_DATA };
             unsafe {
                 DriverCallback(
@@ -3035,9 +3117,24 @@ pub extern "system" fn mixerMessage(_hmix: usize, _msg: u32, _p1: usize, _p2: us
 // ---------------------------------------------------------------------------
 
 #[cfg(not(test))]
-static PS_GEN: AtomicU64 = AtomicU64::new(0);
+static PS_LOCK: SrwLock = SrwLock::new();
 #[cfg(not(test))]
-static PS_ACTIVE_GEN: AtomicU64 = AtomicU64::new(0);
+static PS_TRACKER: SyncCell<PlaySoundTracker> = SyncCell::new(PlaySoundTracker::new());
+
+#[cfg(not(test))]
+fn ps_is_current(token: u64) -> bool {
+    PS_LOCK.lock();
+    let cur = unsafe { (*PS_TRACKER.get()).is_current(token) };
+    PS_LOCK.unlock();
+    cur
+}
+
+#[cfg(not(test))]
+fn ps_finish(token: u64) {
+    PS_LOCK.lock();
+    unsafe { (*PS_TRACKER.get()).finish(token) };
+    PS_LOCK.unlock();
+}
 
 #[cfg(not(test))]
 struct PlaySoundReq {
@@ -3246,7 +3343,7 @@ unsafe fn play_sound_sync(req: &PlaySoundReq) -> bool {
                             if read_n > 0 {
                                 ok = true;
                                 loop {
-                                    if PS_GEN.load(Ordering::Acquire) != req.generation {
+                                    if !ps_is_current(req.generation) {
                                         break;
                                     }
                                     let mut hdr = WAVEHDR {
@@ -3272,7 +3369,7 @@ unsafe fn play_sound_sync(req: &PlaySoundReq) -> bool {
                                                 if (cur.dwFlags & WHDR_DONE) != 0 {
                                                     break;
                                                 }
-                                                if PS_GEN.load(Ordering::Acquire) != req.generation {
+                                                if !ps_is_current(req.generation) {
                                                     waveOutReset(hwave);
                                                     break;
                                                 }
@@ -3340,7 +3437,7 @@ unsafe extern "system" fn play_sound_thread(param: *mut c_void) -> u32 {
     if !owned_buf.is_null() {
         unsafe { heap_free(owned_buf) };
     }
-    let _ = PS_ACTIVE_GEN.compare_exchange(my_gen, 0, Ordering::SeqCst, Ordering::Acquire);
+    ps_finish(my_gen);
     if !self_mod.is_null() {
         unsafe { FreeLibraryAndExitThread(self_mod, 0) };
     }
@@ -3355,19 +3452,18 @@ pub unsafe extern "system" fn PlaySoundW(
     flags: u32,
 ) -> i32 {
     if psz_sound.is_null() {
-        PS_GEN.fetch_add(1, Ordering::SeqCst);
-        PS_ACTIVE_GEN.store(0, Ordering::Release);
+        PS_LOCK.lock();
+        unsafe { (*PS_TRACKER.get()).stop() };
+        PS_LOCK.unlock();
         return 1;
     }
-    if (flags & SND_NOSTOP) != 0 && PS_ACTIVE_GEN.load(Ordering::Acquire) != 0 {
+
+    PS_LOCK.lock();
+    let Some(my_gen) = (unsafe { (*PS_TRACKER.get()).begin((flags & SND_NOSTOP) != 0) }) else {
+        PS_LOCK.unlock();
         return 0;
-    }
-    let my_gen = PS_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-    let my_gen = if my_gen == 0 {
-        PS_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
-    } else {
-        my_gen
     };
+    PS_LOCK.unlock();
 
     if (flags & SND_ASYNC) != 0 {
         let mut self_mod: *mut c_void = ptr::null_mut();
@@ -3379,6 +3475,7 @@ pub unsafe extern "system" fn PlaySoundW(
             )
         } == 0
         {
+            ps_finish(my_gen);
             return 0;
         }
         let is_str = play_sound_is_string(flags, psz_sound as usize);
@@ -3389,6 +3486,7 @@ pub unsafe extern "system" fn PlaySoundW(
             owned_buf = unsafe { heap_alloc_zero(n * 2) };
             if owned_buf.is_null() {
                 unsafe { FreeLibrary(self_mod) };
+                ps_finish(my_gen);
                 return 0;
             }
             unsafe { copy_bytes(owned_buf, psz_sound as *const u8, n * 2) };
@@ -3400,6 +3498,7 @@ pub unsafe extern "system" fn PlaySoundW(
                 heap_free(owned_buf);
                 FreeLibrary(self_mod);
             }
+            ps_finish(my_gen);
             return 0;
         }
         unsafe {
@@ -3413,16 +3512,6 @@ pub unsafe extern "system" fn PlaySoundW(
                 generation: my_gen,
             };
         }
-        if PS_GEN.load(Ordering::SeqCst) == my_gen {
-            PS_ACTIVE_GEN.store(my_gen, Ordering::Release);
-        } else {
-            unsafe {
-                heap_free(owned_buf);
-                heap_free(ctx as *mut u8);
-                FreeLibrary(self_mod);
-            }
-            return 1;
-        }
         let h = unsafe {
             CreateThread(
                 ptr::null_mut(),
@@ -3434,7 +3523,7 @@ pub unsafe extern "system" fn PlaySoundW(
             )
         };
         if h.is_null() {
-            let _ = PS_ACTIVE_GEN.compare_exchange(my_gen, 0, Ordering::SeqCst, Ordering::Acquire);
+            ps_finish(my_gen);
             unsafe {
                 heap_free(owned_buf);
                 heap_free(ctx as *mut u8);
@@ -3446,11 +3535,6 @@ pub unsafe extern "system" fn PlaySoundW(
         return 1;
     }
 
-    if PS_GEN.load(Ordering::SeqCst) == my_gen {
-        PS_ACTIVE_GEN.store(my_gen, Ordering::Release);
-    } else {
-        return 1;
-    }
     let req = PlaySoundReq {
         sound: psz_sound,
         owned_buf: ptr::null_mut(),
@@ -3460,7 +3544,7 @@ pub unsafe extern "system" fn PlaySoundW(
         generation: my_gen,
     };
     let ok = unsafe { play_sound_sync(&req) };
-    let _ = PS_ACTIVE_GEN.compare_exchange(my_gen, 0, Ordering::SeqCst, Ordering::Acquire);
+    ps_finish(my_gen);
     if ok { 1 } else { 0 }
 }
 

@@ -1446,4 +1446,104 @@ mod tests {
         bad.pchNext = base.wrapping_add(65);
         assert_eq!(mmio::apply_mmio_set_info(&mut cur, &bad), Err(MMSYSERR_INVALPARAM));
     }
+
+    #[test]
+    fn wave_out_aligned_byte_completion() {
+        // Exact multiple: 16 bytes with block_align = 4 -> complete at 16.
+        assert!(!waveform::wave_out_header_complete(12, 16, 4));
+        assert!(waveform::wave_out_header_complete(16, 16, 4));
+        // Unaligned trailing bytes: 18 bytes with block_align = 4 -> 4 frames = 16 aligned bytes.
+        assert!(!waveform::wave_out_header_complete(12, 18, 4));
+        assert!(waveform::wave_out_header_complete(16, 18, 4));
+        // Smaller than one frame or zero block_align -> completes immediately (no 5 ms spin).
+        assert!(waveform::wave_out_header_complete(0, 3, 4));
+        assert!(waveform::wave_out_header_complete(0, 0, 4));
+        assert!(waveform::wave_out_header_complete(0, 16, 0));
+    }
+
+    #[test]
+    fn wave_queue_pop_preserves_concurrent_lpnext() {
+        let mut hdr1 = WAVEHDR {
+            lpData: ptr::null_mut(),
+            dwBufferLength: 16,
+            dwBytesRecorded: 0,
+            dwUser: 1,
+            dwFlags: waveform::WHDR_PREPARED | waveform::WHDR_INQUEUE,
+            dwLoops: 0,
+            lpNext: ptr::null_mut(),
+            reserved: 0,
+        };
+        let mut hdr2 = WAVEHDR {
+            lpData: ptr::null_mut(),
+            dwBufferLength: 32,
+            dwBytesRecorded: 0,
+            dwUser: 2,
+            dwFlags: waveform::WHDR_PREPARED | waveform::WHDR_INQUEUE,
+            dwLoops: 0,
+            lpNext: ptr::null_mut(),
+            reserved: 0,
+        };
+        let p1: *mut WAVEHDR = &mut hdr1;
+        let p2: *mut WAVEHDR = &mut hdr2;
+        let mut head = p1;
+        // Simulate concurrent enqueue_hdr_common linking hdr2 onto hdr1.lpNext while unlocked.
+        let mut h1_tmp = unsafe { ptr::read_unaligned(p1) };
+        h1_tmp.lpNext = p2;
+        unsafe { ptr::write_unaligned(p1, h1_tmp) };
+        let mut tail = p2;
+
+        // Popping hdr1 must read fresh lpNext inside the lock and preserve hdr2.
+        let popped = unsafe { waveform::pop_wavehdr_locked(&mut head, &mut tail, Some(16)) };
+        assert_eq!(popped, p1);
+        assert_eq!(head, p2);
+        assert_eq!(tail, p2);
+        let h1_after = unsafe { ptr::read_unaligned(p1) };
+        let lp_next = h1_after.lpNext;
+        let recorded = h1_after.dwBytesRecorded;
+        let flags = h1_after.dwFlags;
+        assert_eq!(lp_next, ptr::null_mut());
+        assert_eq!(recorded, 16);
+        assert_eq!(flags & waveform::WHDR_INQUEUE, 0);
+        assert_ne!(flags & waveform::WHDR_DONE, 0);
+
+        // Popping final node hdr2 clears both head and tail.
+        let popped2 = unsafe { waveform::pop_wavehdr_locked(&mut head, &mut tail, None) };
+        assert_eq!(popped2, p2);
+        assert_eq!(head, ptr::null_mut());
+        assert_eq!(tail, ptr::null_mut());
+    }
+
+    #[test]
+    fn play_sound_tracker_mint_before_spawn() {
+        let mut tr = waveform::PlaySoundTracker::new();
+        assert_eq!(tr.active_gen, 0);
+
+        let t1 = tr.begin(false).unwrap();
+        assert_eq!(tr.active_gen, t1);
+        assert!(tr.is_current(t1));
+        assert_eq!(tr.begin(true), None); // SND_NOSTOP rejects while active
+
+        // Superseding playback atomically advances both gen_id and active_gen.
+        let t2 = tr.begin(false).unwrap();
+        assert_ne!(t1, t2);
+        assert!(!tr.is_current(t1));
+        assert!(tr.is_current(t2));
+        assert_eq!(tr.active_gen, t2);
+
+        // Old thread finishing must NOT clear t2.
+        tr.finish(t1);
+        assert_eq!(tr.active_gen, t2);
+        assert!(tr.is_current(t2));
+
+        // Stop invalidates t2 immediately.
+        tr.stop();
+        assert_eq!(tr.active_gen, 0);
+        assert!(!tr.is_current(t2));
+
+        // New playback after stop works and clears cleanly on finish.
+        let t3 = tr.begin(true).unwrap();
+        assert_eq!(tr.active_gen, t3);
+        tr.finish(t3);
+        assert_eq!(tr.active_gen, 0);
+    }
 }

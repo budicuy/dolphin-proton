@@ -32,7 +32,8 @@ mkdir -p \
     "$STAGE_DIR/nvapi/x86_64-windows" \
     "$STAGE_DIR/icu/x86_64-windows" \
     "$STAGE_DIR/shim/x86_64-windows" \
-    "$STAGE_DIR/rust-pe/x86_64-windows"
+    "$STAGE_DIR/rust-pe/x86_64-windows" \
+    "$STAGE_DIR/bridges/x86_64-windows"
 
 printf '#!/usr/bin/env bash\nexit 0\n' > "$STAGE_DIR/wine/usr/bin/wine"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$STAGE_DIR/wine/usr/bin/wineserver"
@@ -55,6 +56,13 @@ touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/msisip.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/opengl32.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/mfh264enc.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/l3codecx.ax"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/version.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/xinput9_1_0.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/mfwmaaec.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/wmvdecod.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/wmadmod.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/mfasfsrcsnk.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/dsdmo.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/glu32.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/avifil32.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/dx8vb.dll"
@@ -122,6 +130,15 @@ printf 'rust-msisip' > "$STAGE_DIR/rust-pe/x86_64-windows/msisip.dll"
 printf 'rust-opengl32' > "$STAGE_DIR/rust-pe/x86_64-windows/opengl32.dll"
 printf 'rust-mfh264enc' > "$STAGE_DIR/rust-pe/x86_64-windows/mfh264enc.dll"
 printf 'rust-l3codecx' > "$STAGE_DIR/rust-pe/x86_64-windows/l3codecx.ax"
+printf 'rust-version' > "$STAGE_DIR/rust-pe/x86_64-windows/version.dll"
+printf 'rust-xinput9_1_0' > "$STAGE_DIR/rust-pe/x86_64-windows/xinput9_1_0.dll"
+printf 'rust-mfwmaaec' > "$STAGE_DIR/rust-pe/x86_64-windows/mfwmaaec.dll"
+printf 'rust-wmvdecod' > "$STAGE_DIR/rust-pe/x86_64-windows/wmvdecod.dll"
+printf 'rust-wmadmod' > "$STAGE_DIR/rust-pe/x86_64-windows/wmadmod.dll"
+printf 'rust-mfasfsrcsnk' > "$STAGE_DIR/rust-pe/x86_64-windows/mfasfsrcsnk.dll"
+for exe in dolphin-endfield-bridge.exe dolphin-silver-palace-bridge.exe dolphin-xxmi-bridge.exe; do
+    printf '%s' "$exe" > "$STAGE_DIR/bridges/x86_64-windows/$exe"
+done
 
 bash "$REPO_ROOT/scripts/package-runner.sh" \
     --stage-dir "$STAGE_DIR" \
@@ -190,8 +207,17 @@ fi
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/opengl32.dll")" == "rust-opengl32" ]] || { echo "ERROR: opengl32.dll was not overridden by rust-pe"; exit 1; }
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/mfh264enc.dll")" == "rust-mfh264enc" ]] || { echo "ERROR: mfh264enc.dll was not overridden by rust-pe"; exit 1; }
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/l3codecx.ax")" == "rust-l3codecx" ]] || { echo "ERROR: l3codecx.ax was not overridden by rust-pe"; exit 1; }
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/version.dll")" == "rust-version" ]] || { echo "ERROR: version.dll was not overridden by rust-pe"; exit 1; }
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/xinput9_1_0.dll")" == "rust-xinput9_1_0" ]] || { echo "ERROR: xinput9_1_0.dll was not overridden by rust-pe"; exit 1; }
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/mfwmaaec.dll")" == "rust-mfwmaaec" ]] || { echo "ERROR: mfwmaaec.dll was not overridden by rust-pe"; exit 1; }
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/wmvdecod.dll")" == "rust-wmvdecod" ]] || { echo "ERROR: wmvdecod.dll was not overridden by rust-pe"; exit 1; }
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/wmadmod.dll")" == "rust-wmadmod" ]] || { echo "ERROR: wmadmod.dll was not overridden by rust-pe"; exit 1; }
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/mfasfsrcsnk.dll")" == "rust-mfasfsrcsnk" ]] || { echo "ERROR: mfasfsrcsnk.dll was not overridden by rust-pe"; exit 1; }
+for exe in dolphin-endfield-bridge.exe dolphin-silver-palace-bridge.exe dolphin-xxmi-bridge.exe; do
+    [[ -x "$RUNNER_DIR/files/bin/win32/$exe" ]] || { echo "ERROR: missing packaged bridge $exe"; exit 1; }
+done
 [[ ! -e "$RUNNER_DIR/files/lib/wine/x86_64-unix/opengl32.so" ]] || { echo "ERROR: x86_64-unix/opengl32.so should be pruned"; exit 1; }
-for pruned in msi.dll riched20.dll d3d11.dll d3d12.dll mscoree.dll winsqlite3.dll glu32.dll avifil32.dll dx8vb.dll wuapi.dll; do
+for pruned in msi.dll riched20.dll d3d11.dll d3d12.dll mscoree.dll winsqlite3.dll glu32.dll avifil32.dll dx8vb.dll wuapi.dll dsdmo.dll; do
     if [[ -e "$RUNNER_DIR/files/lib/wine/x86_64-windows/$pruned" ]]; then
         echo "ERROR: pruned Wine module still present: files/lib/wine/x86_64-windows/$pruned"
         exit 1

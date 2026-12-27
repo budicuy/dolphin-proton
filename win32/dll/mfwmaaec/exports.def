@@ -1,0 +1,6 @@
+LIBRARY mfwmaaec.dll
+EXPORTS
+    DllCanUnloadNow
+    DllGetClassObject
+    DllRegisterServer
+    DllUnregisterServer

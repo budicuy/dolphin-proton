@@ -141,6 +141,97 @@ TARGETS: dict[str, PeTarget] = {
         wine_builtin=True,
         default_stage_subdir="rust-pe/x86_64-windows",
     ),
+    "version": PeTarget(
+        name="version",
+        kind="dll",
+        source="win32/dll/version/lib.rs",
+        output_name="version.dll",
+        entry="_DllMainCRTStartup",
+        export_def="win32/dll/version/exports.def",
+        wine_builtin=True,
+        default_stage_subdir="rust-pe/x86_64-windows",
+    ),
+    "xinput9_1_0": PeTarget(
+        name="xinput9_1_0",
+        kind="dll",
+        source="win32/dll/xinput9_1_0/lib.rs",
+        output_name="xinput9_1_0.dll",
+        entry="_DllMainCRTStartup",
+        import_defs=("win32/dll/xinput9_1_0/kernel32.def",),
+        export_def="win32/dll/xinput9_1_0/exports.def",
+        wine_builtin=True,
+        default_stage_subdir="rust-pe/x86_64-windows",
+    ),
+    "endfield": PeTarget(
+        name="endfield",
+        kind="exe",
+        source="win32/exe/endfield/main.rs",
+        output_name="dolphin-endfield-bridge.exe",
+        subsystem="WINDOWS",
+        entry="mainCRTStartup",
+        import_defs=("win32/exe/endfield/kernel32.def",),
+        default_stage_subdir="bridges/x86_64-windows",
+    ),
+    "silver_palace": PeTarget(
+        name="silver_palace",
+        kind="exe",
+        source="win32/exe/silver_palace/main.rs",
+        output_name="dolphin-silver-palace-bridge.exe",
+        subsystem="WINDOWS",
+        entry="mainCRTStartup",
+        import_defs=("win32/exe/silver_palace/kernel32.def",),
+        default_stage_subdir="bridges/x86_64-windows",
+    ),
+    "xxmi": PeTarget(
+        name="xxmi",
+        kind="exe",
+        source="win32/exe/xxmi/main.rs",
+        output_name="dolphin-xxmi-bridge.exe",
+        subsystem="CONSOLE",
+        entry="mainCRTStartup",
+        import_defs=("win32/exe/xxmi/kernel32.def", "win32/exe/xxmi/user32.def"),
+        default_stage_subdir="bridges/x86_64-windows",
+    ),
+    "mfwmaaec": PeTarget(
+        name="mfwmaaec",
+        kind="dll",
+        source="win32/dll/com_stub/lib.rs",
+        output_name="mfwmaaec.dll",
+        entry="_DllMainCRTStartup",
+        export_def="win32/dll/mfwmaaec/exports.def",
+        wine_builtin=True,
+        default_stage_subdir="rust-pe/x86_64-windows",
+    ),
+    "wmvdecod": PeTarget(
+        name="wmvdecod",
+        kind="dll",
+        source="win32/dll/com_stub/lib.rs",
+        output_name="wmvdecod.dll",
+        entry="_DllMainCRTStartup",
+        export_def="win32/dll/wmvdecod/exports.def",
+        wine_builtin=True,
+        default_stage_subdir="rust-pe/x86_64-windows",
+    ),
+    "wmadmod": PeTarget(
+        name="wmadmod",
+        kind="dll",
+        source="win32/dll/com_stub/lib.rs",
+        output_name="wmadmod.dll",
+        entry="_DllMainCRTStartup",
+        export_def="win32/dll/wmadmod/exports.def",
+        wine_builtin=True,
+        default_stage_subdir="rust-pe/x86_64-windows",
+    ),
+    "mfasfsrcsnk": PeTarget(
+        name="mfasfsrcsnk",
+        kind="dll",
+        source="win32/dll/com_stub/lib.rs",
+        output_name="mfasfsrcsnk.dll",
+        entry="_DllMainCRTStartup",
+        export_def="win32/dll/mfasfsrcsnk/exports.def",
+        wine_builtin=True,
+        default_stage_subdir="rust-pe/x86_64-windows",
+    ),
 }
 
 
@@ -197,6 +288,7 @@ def compile_target(
         lib_dir = tmp_dir / "libs"
         lib_dir.mkdir()
 
+        import_libs: list[Path] = []
         for rel_def in spec.import_defs:
             def_path = repo_root / rel_def
             if not def_path.is_file():
@@ -214,6 +306,7 @@ def compile_target(
                 ],
                 check=True,
             )
+            import_libs.append(out_lib)
 
         out_artifact = tmp_dir / spec.output_name
         if spec.kind == "dll":
@@ -261,6 +354,8 @@ def compile_target(
                     raise FileNotFoundError(f"Missing export def: {exp_def}")
                 link_cmd.append(f"/DEF:{exp_def}")
             link_cmd.append(str(obj_path))
+            for imp_lib in import_libs:
+                link_cmd.append(str(imp_lib))
 
             link_res = subprocess.run(link_cmd, env=env, capture_output=True, text=True)
             if link_res.returncode != 0:
@@ -309,6 +404,8 @@ def compile_target(
                     cdylib_cmd.extend(["-C", f"link-arg=/INCLUDE:{sym}"])
                 if spec.export_def:
                     cdylib_cmd.extend(["-C", f"link-arg=/DEF:{repo_root / spec.export_def}"])
+                if import_libs:
+                    cdylib_cmd.extend(["-L", f"native={lib_dir}"])
                 subprocess.run(cdylib_cmd, env=env, check=True)
         else:
             cmd = [

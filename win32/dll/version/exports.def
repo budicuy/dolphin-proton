@@ -1,0 +1,18 @@
+LIBRARY version.dll
+EXPORTS
+    GetFileVersionInfoA=kernelbase.GetFileVersionInfoA @1
+    GetFileVersionInfoExA=kernelbase.GetFileVersionInfoExA @2
+    GetFileVersionInfoExW=kernelbase.GetFileVersionInfoExW @3
+    GetFileVersionInfoSizeA=kernelbase.GetFileVersionInfoSizeA @4
+    GetFileVersionInfoSizeExA=kernelbase.GetFileVersionInfoSizeExA @5
+    GetFileVersionInfoSizeExW=kernelbase.GetFileVersionInfoSizeExW @6
+    GetFileVersionInfoSizeW=kernelbase.GetFileVersionInfoSizeW @7
+    GetFileVersionInfoW=kernelbase.GetFileVersionInfoW @8
+    VerFindFileA=kernelbase.VerFindFileA @9
+    VerFindFileW=kernelbase.VerFindFileW @10
+    VerInstallFileA @11
+    VerInstallFileW @12
+    VerLanguageNameA=kernel32.VerLanguageNameA @13
+    VerLanguageNameW=kernel32.VerLanguageNameW @14
+    VerQueryValueA=kernelbase.VerQueryValueA @15
+    VerQueryValueW=kernelbase.VerQueryValueW @16

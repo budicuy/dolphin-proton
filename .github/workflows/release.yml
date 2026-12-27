@@ -364,7 +364,7 @@ jobs:
       - name: Pack Windows DLLs stage archive
         if: steps.win-dlls-cache.outputs.cache-hit != 'true'
         run: |
-          tar --zstd -cf build/stage-windows-dlls.tar.zst -C build/stage dxvk vkd3d nvapi icu shim rust-pe
+          tar --zstd -cf build/stage-windows-dlls.tar.zst -C build/stage dxvk vkd3d nvapi icu shim rust-pe bridges
 
       - name: Publish prebuilt Windows DLLs stage to build-cache release
         if: steps.win-dlls-cache.outputs.cache-hit != 'true'

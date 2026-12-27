@@ -5,7 +5,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 FULL_ICONS="${DOLPHIN_PROTON_FULL_ICONS:-0}"
 PATCH_HASH="$(hash_patches "$REPO_ROOT/patches/wine")"
-STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-ultra-slim-icons${FULL_ICONS}-v8:${PATCH_HASH}"
+STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-ultra-slim-icons${FULL_ICONS}-v9:${PATCH_HASH}"
 
 if stamp_matches "wine" "$STAMP_KEY" && [[ -x "$STAGE_DIR/wine/usr/bin/wine" ]]; then
     echo "[wine] stamp matches ($STAMP_KEY), skipping build"
@@ -175,6 +175,8 @@ WINE_DISABLED_MODULES=(
     enable_diasymreader=no enable_xolehlp=no enable_msftedit=no enable_mmcndmgr=no
     enable_objsel=no enable_infosoft=no enable_mtxdm=no enable_windows_media_speech=no
     enable_taskschd=no enable_unicows=no enable_appxdeploymentclient=no
+    # Ring-2C legacy DirectSound DMO effects (0 importers, 0 wine.inf)
+    enable_dsdmo=no
 )
 
 cd "$WINE_OBJ"

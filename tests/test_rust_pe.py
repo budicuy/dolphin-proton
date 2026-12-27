@@ -76,9 +76,13 @@ def _parse_exports(readobj: str, path: Path) -> list[tuple[int, str, str]]:
             cur_name = None
         elif s.startswith("Name: "):
             cur_name = s.split("Name: ", 1)[1].strip()
-        elif s.startswith("RVA: ") and cur_ord is not None and cur_name is not None:
-            rva = s.split("RVA: ", 1)[1].strip()
-            exports.append((cur_ord, cur_name, rva))
+        elif (
+            (s.startswith("RVA: ") or s.startswith("ForwardedTo: "))
+            and cur_ord is not None
+            and cur_name is not None
+        ):
+            target = s.split(": ", 1)[1].strip()
+            exports.append((cur_ord, cur_name, target))
             cur_ord = None
             cur_name = None
     return exports
@@ -126,7 +130,16 @@ class RustPeTests(unittest.TestCase):
             "DllRegisterServer",
             "DllUnregisterServer",
         }
-        for dll_name in ("msxml3.dll", "msxml6.dll", "oledb32.dll", "msdaps.dll", "mfh264enc.dll"):
+        for dll_name in (
+            "msxml3.dll",
+            "msxml6.dll",
+            "oledb32.dll",
+            "msdaps.dll",
+            "mfh264enc.dll",
+            "mfwmaaec.dll",
+            "wmvdecod.dll",
+            "wmadmod.dll",
+        ):
             path = self.out_dir / dll_name
             self.assertTrue(path.is_file(), f"missing {dll_name}")
             self.assertLess(path.stat().st_size, 12 * 1024)
@@ -139,19 +152,20 @@ class RustPeTests(unittest.TestCase):
             exports = _parse_exports(self.readobj, path)
             self.assertEqual({name for _, name, _ in exports}, expected_exports)
 
-        l3_path = self.out_dir / "l3codecx.ax"
-        self.assertTrue(l3_path.is_file())
-        self.assertLess(l3_path.stat().st_size, 12 * 1024)
-        machine, opt_magic, pe_off, sig = _parse_pe_header(l3_path)
-        self.assertEqual(machine, 0x8664)
-        self.assertEqual(opt_magic, 0x020B)
-        self.assertGreaterEqual(pe_off, 0x60)
-        self.assertEqual(sig, WINE_BUILTIN_SIG)
-        self.assertEqual(_parse_imports(self.readobj, l3_path), {})
-        self.assertEqual(
-            {name for _, name, _ in _parse_exports(self.readobj, l3_path)},
-            {"DllGetClassObject", "DllRegisterServer", "DllUnregisterServer"},
-        )
+        for ax_name in ("l3codecx.ax", "mfasfsrcsnk.dll"):
+            l3_path = self.out_dir / ax_name
+            self.assertTrue(l3_path.is_file())
+            self.assertLess(l3_path.stat().st_size, 12 * 1024)
+            machine, opt_magic, pe_off, sig = _parse_pe_header(l3_path)
+            self.assertEqual(machine, 0x8664)
+            self.assertEqual(opt_magic, 0x020B)
+            self.assertGreaterEqual(pe_off, 0x60)
+            self.assertEqual(sig, WINE_BUILTIN_SIG)
+            self.assertEqual(_parse_imports(self.readobj, l3_path), {})
+            self.assertEqual(
+                {name for _, name, _ in _parse_exports(self.readobj, l3_path)},
+                {"DllGetClassObject", "DllRegisterServer", "DllUnregisterServer"},
+            )
 
     def test_opengl32_dll_exports_all_361_ordinals_and_zero_imports(self) -> None:
         path = self.out_dir / "opengl32.dll"
@@ -244,6 +258,57 @@ class RustPeTests(unittest.TestCase):
                 f"{importer} imports missing wined3d.dll symbols: {sorted(missing)}",
             )
 
+    def test_version_dll_forwarders_and_rust_impls(self) -> None:
+        path = self.out_dir / "version.dll"
+        self.assertTrue(path.is_file())
+        self.assertLess(path.stat().st_size, 12 * 1024)
+        machine, opt_magic, pe_off, sig = _parse_pe_header(path)
+        self.assertEqual((machine, opt_magic, sig), (0x8664, 0x020B, WINE_BUILTIN_SIG))
+        self.assertGreaterEqual(pe_off, 0x60)
+        self.assertEqual(_parse_imports(self.readobj, path), {})
+        exports = _parse_exports(self.readobj, path)
+        by_ord = {ord_num: (name, tgt) for ord_num, name, tgt in exports}
+        self.assertEqual(set(by_ord.keys()), set(range(1, 17)))
+        self.assertEqual(by_ord[8], ("GetFileVersionInfoW", "kernelbase.GetFileVersionInfoW"))
+        self.assertEqual(by_ord[14], ("VerLanguageNameW", "kernel32.VerLanguageNameW"))
+        self.assertTrue(by_ord[11][1].startswith("0x"))  # VerInstallFileA
+        self.assertTrue(by_ord[12][1].startswith("0x"))  # VerInstallFileW
+
+    def test_xinput9_1_0_dll_exports_and_minimal_imports(self) -> None:
+        path = self.out_dir / "xinput9_1_0.dll"
+        self.assertTrue(path.is_file())
+        self.assertLess(path.stat().st_size, 12 * 1024)
+        machine, opt_magic, pe_off, sig = _parse_pe_header(path)
+        self.assertEqual((machine, opt_magic, sig), (0x8664, 0x020B, WINE_BUILTIN_SIG))
+        self.assertGreaterEqual(pe_off, 0x60)
+        imports = _parse_imports(self.readobj, path)
+        self.assertEqual(set(imports.keys()), {"kernel32.dll"})
+        self.assertIn("InitOnceExecuteOnce", imports["kernel32.dll"])
+        exports = _parse_exports(self.readobj, path)
+        self.assertEqual(
+            {o: n for o, n, _ in exports},
+            {
+                1: "XInputGetCapabilities",
+                2: "XInputGetDSoundAudioDeviceGuids",
+                3: "XInputSetState",
+                4: "XInputGetState",
+            },
+        )
+
+    def test_migrated_win32_bridges(self) -> None:
+        for exe, expected_dlls in (
+            ("dolphin-endfield-bridge.exe", {"kernel32.dll"}),
+            ("dolphin-silver-palace-bridge.exe", {"kernel32.dll"}),
+            ("dolphin-xxmi-bridge.exe", {"kernel32.dll", "user32.dll"}),
+        ):
+            path = self.out_dir / exe
+            self.assertTrue(path.is_file(), f"missing {exe}")
+            self.assertLess(path.stat().st_size, 20 * 1024)
+            machine, opt_magic, _pe_off, sig = _parse_pe_header(path)
+            self.assertEqual((machine, opt_magic), (0x8664, 0x020B))
+            self.assertNotEqual(sig, WINE_BUILTIN_SIG)
+            self.assertEqual(set(_parse_imports(self.readobj, path).keys()), expected_dlls)
+
     def test_builtin_signature_and_exports_survive_llvm_strip(self) -> None:
         strip_bin = _find_llvm_tool("llvm-strip")
         if not strip_bin:
@@ -257,6 +322,12 @@ class RustPeTests(unittest.TestCase):
                 ("msisip.dll", 8),
                 ("mfh264enc.dll", 4),
                 ("l3codecx.ax", 3),
+                ("version.dll", 16),
+                ("xinput9_1_0.dll", 4),
+                ("mfwmaaec.dll", 4),
+                ("wmvdecod.dll", 4),
+                ("wmadmod.dll", 4),
+                ("mfasfsrcsnk.dll", 3),
                 ("opengl32.dll", 361),
                 ("wined3d.dll", 371),
             ):

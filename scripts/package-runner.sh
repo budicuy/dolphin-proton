@@ -170,7 +170,9 @@ if [[ "${DOLPHIN_PROTON_NO_RUST_PE:-0}" != "1" ]]; then
     RUST_PE_DIR="$ARG_STAGE_DIR/rust-pe/x86_64-windows"
     for dll in \
         wined3d.dll msxml3.dll msxml6.dll oledb32.dll msdaps.dll msisip.dll \
-        opengl32.dll mfh264enc.dll l3codecx.ax; do
+        opengl32.dll mfh264enc.dll l3codecx.ax \
+        version.dll xinput9_1_0.dll \
+        mfwmaaec.dll wmvdecod.dll wmadmod.dll mfasfsrcsnk.dll; do
         src="$RUST_PE_DIR/$dll"
         [[ -f "$src" ]] || { echo "Missing staged Rust PE DLL: $src" >&2; exit 1; }
         cp -f "$src" "$RUNNER_DIR/files/lib/wine/x86_64-windows/$dll"
@@ -194,11 +196,23 @@ if [[ "${DOLPHIN_PROTON_NO_RUST_PE:-0}" != "1" ]]; then
         inseng.dll dsuiext.dll dsquery.dll dispex.dll \
         diasymreader.dll xolehlp.dll msftedit.dll mmcndmgr.dll \
         objsel.dll infosoft.dll mtxdm.dll windows.media.speech.dll \
-        taskschd.dll unicows.dll appxdeploymentclient.dll; do
+        taskschd.dll unicows.dll appxdeploymentclient.dll \
+        dsdmo.dll; do
         rm -f "$RUNNER_DIR/files/lib/wine/x86_64-windows/$pruned"
     done
 else
     echo "[package] DOLPHIN_PROTON_NO_RUST_PE=1 set; keeping Wine PE64 DLLs intact"
+fi
+
+# Bundle migrated `#![no_std]` Win32 PE64 game bridges when staged
+BRIDGES_DIR="$ARG_STAGE_DIR/bridges/x86_64-windows"
+if [[ -d "$BRIDGES_DIR" ]]; then
+    mkdir -p "$RUNNER_DIR/files/bin/win32"
+    for exe in dolphin-endfield-bridge.exe dolphin-silver-palace-bridge.exe dolphin-xxmi-bridge.exe; do
+        if [[ -f "$BRIDGES_DIR/$exe" ]]; then
+            install -Dm755 "$BRIDGES_DIR/$exe" "$RUNNER_DIR/files/bin/win32/$exe"
+        fi
+    done
 fi
 
 # Optional bundled minimal decode-only GStreamer fallback (with static libav)
@@ -261,6 +275,7 @@ if [[ "${DOLPHIN_PROTON_NO_STRIP:-0}" != "1" ]]; then
             "$RUNNER_DIR/files/lib/dxvk" \
             "$RUNNER_DIR/files/lib/vkd3d-proton" \
             "$RUNNER_DIR/files/lib/nvapi" \
+            $( [[ -d "$RUNNER_DIR/files/bin/win32" ]] && printf '%s' "$RUNNER_DIR/files/bin/win32" ) \
             -type f -print0 \
             | xargs -0 -r -n 32 -P "$(nproc)" bash -c '
                 strip_bin="$1"
@@ -277,6 +292,12 @@ if [[ "${DOLPHIN_PROTON_NO_STRIP:-0}" != "1" ]]; then
     else
         echo "[package] WARNING: neither x86_64-w64-mingw32-strip nor llvm-strip found; skipping PE stripping" >&2
     fi
+fi
+
+if [[ "${DOLPHIN_PROTON_GENERATE_SEED:-0}" == "1" ]]; then
+    python3 "$SCRIPTS_DIR/generate-prefix-seed.py" \
+        --runner "$RUNNER_DIR" \
+        --out "$RUNNER_DIR/files/share/dolphin-prefix-seed/seed.bin.zlib"
 fi
 
 TARBALL="$ARG_OUT_DIR/${DOLPHIN_PROTON_TARBALL_NAME}"

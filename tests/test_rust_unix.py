@@ -55,6 +55,12 @@ def is_elf64_dyn(so_path: Path) -> bool:
     return "ELF64" in out and re.search(r"Type:\s+DYN\b", out) is not None
 
 
+def read_max_glibc_version(so_path: Path) -> tuple[int, int] | None:
+    out = subprocess.check_output(["readelf", "--version-info", str(so_path)], text=True, env=_c_env())
+    versions = [(int(maj), int(min_)) for maj, min_ in re.findall(r"GLIBC_(\d+)\.(\d+)", out)]
+    return max(versions) if versions else None
+
+
 class _EnumRootCertsParams(ctypes.Structure):
     _fields_ = [
         ("buffer", ctypes.c_void_p),
@@ -421,6 +427,114 @@ class TestRustUnixBuildAndAbi(unittest.TestCase):
         self.assertEqual(wow_funcs[2](None), 10014)
         self.assertEqual(wow_funcs[3](None), 10014)
         self.assertEqual(wow_funcs[4](None), 11003)
+
+    def test_existing_rust_unix_glibc_floor_le_235(self) -> None:
+        for name in self.driver.TARGETS:
+            so_path = self.built[name]
+            with self.subTest(target=name):
+                max_ver = read_max_glibc_version(so_path)
+                self.assertTrue(
+                    max_ver is None or max_ver <= (2, 35),
+                    f"{name}.so requires GLIBC_{max_ver}, exceeding (2, 35)",
+                )
+
+    def test_common_dlopen_ntdll_bridge_and_zeroize(self) -> None:
+        ntdll_bridge_rs = REPO_ROOT / "unix" / "common" / "ntdll_bridge.rs"
+        self.assertTrue(ntdll_bridge_rs.is_file(), f"Missing {ntdll_bridge_rs}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            test_bin = tmp_path / "test_ntdll_bridge"
+            subprocess.run(
+                [
+                    self.driver.resolve_rustc(),
+                    "--edition",
+                    "2024",
+                    "--test",
+                    "--crate-type",
+                    "lib",
+                    "-D",
+                    "warnings",
+                    str(ntdll_bridge_rs),
+                    "-o",
+                    str(test_bin),
+                ],
+                check=True,
+            )
+            subprocess.run([str(test_bin)], check=True)
+
+            # Verify `#![no_std]` cdylib inclusion works with 0 warnings and GLIBC <= 2.35
+            probe_rs = tmp_path / "probe_common.rs"
+            probe_so = tmp_path / "libprobe_common.so"
+            runtime_rs = REPO_ROOT / "unix" / "common" / "runtime.rs"
+            dlopen_rs = REPO_ROOT / "unix" / "common" / "dlopen.rs"
+            probe_rs.write_text(
+                f"""#![no_std]
+#[path = "{runtime_rs}"]
+mod runtime;
+#[path = "{dlopen_rs}"]
+mod dlopen;
+#[path = "{ntdll_bridge_rs}"]
+mod ntdll_bridge;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn probe_zeroize(ptr: *mut u8, len: usize) {{
+    let buf = unsafe {{ core::slice::from_raw_parts_mut(ptr, len) }};
+    runtime::zeroize_bytes(buf);
+}}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn probe_nt_fns_present() -> usize {{
+    let fns = ntdll_bridge::NtFns::resolve();
+    fns.nt_queue_apc_thread.is_some() as usize + core::mem::size_of::<ntdll_bridge::NtFns>()
+}}
+""",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [
+                    self.driver.resolve_rustc(),
+                    "--edition",
+                    "2024",
+                    "--crate-type",
+                    "cdylib",
+                    "--target",
+                    self.driver.TARGET_TRIPLE,
+                    "-C",
+                    "opt-level=z",
+                    "-C",
+                    "lto=fat",
+                    "-C",
+                    "panic=abort",
+                    "-C",
+                    "strip=symbols",
+                    "-C",
+                    "link-arg=-Wl,--as-needed",
+                    "-C",
+                    "link-arg=-Wl,--gc-sections",
+                    "-C",
+                    "link-arg=-nodefaultlibs",
+                    "-C",
+                    "link-arg=-lc",
+                    "-D",
+                    "warnings",
+                    str(probe_rs),
+                    "-o",
+                    str(probe_so),
+                ],
+                check=True,
+            )
+            self.assertEqual(read_elf_needed(probe_so), {"libc.so.6"})
+            max_ver = read_max_glibc_version(probe_so)
+            self.assertTrue(
+                max_ver is None or max_ver <= (2, 35),
+                f"probe_common.so requires GLIBC_{max_ver}, exceeding (2, 35)",
+            )
+            lib = ctypes.CDLL(str(probe_so))
+            buf = (ctypes.c_ubyte * 8)(1, 2, 3, 4, 5, 6, 7, 8)
+            lib.probe_zeroize(buf, 8)
+            self.assertEqual(list(buf), [0] * 8)
+            self.assertGreater(lib.probe_nt_fns_present(), 0)
 
 
 if __name__ == "__main__":

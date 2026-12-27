@@ -92,6 +92,17 @@ pub unsafe fn c_streq(a: *const u8, b: *const u8) -> bool {
     }
 }
 
+/// Securely zeroize a byte slice in place using volatile writes.
+#[inline]
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    for byte in buf.iter_mut() {
+        unsafe {
+            core::ptr::write_volatile(byte as *mut u8, 0);
+        }
+    }
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
     unsafe {

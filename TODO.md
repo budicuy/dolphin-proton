@@ -10,12 +10,12 @@
 
 ---
 
-## Posisi Baseline Saat Ini (`exp/phase1bc-rust-pe`, pasca Fase 1B + 1C Combined Wave)
+## Posisi Baseline Saat Ini (`feat/deep-trim-size-optimization` @ `572cac5`, pasca Fase 1 Selesai)
 
 ### Sudah 100% Native Rust / Non-Wine (Selesai)
-- [x] `proton` CLI runner (`target/release/dolphin-proton`), cold prefix bootstrapper (`seed.bin.zlib`, `320.6 KiB`, 0 panggilan `wineboot.exe`)
+- [x] `proton` CLI runner (`target/release/dolphin-proton`), cold prefix bootstrapper (`seed.bin.zlib`, `317.8 KiB` / `325,477 B`, default `DOLPHIN_PROTON_GENERATE_SEED=1`, 0 panggilan `wineboot.exe`)
 - [x] 3 Win32 PE64 game bridges di `files/bin/win32/` (`dolphin-endfield-bridge.exe`, `dolphin-silver-palace-bridge.exe`, `dolphin-xxmi-bridge.exe`) + `steam.exe` shim
-- [x] **59 PE64 Rust `#![no_std]` (`0,51 MiB` / `537,088 B` stripped; `58` `.dll`/`.ax` + `steam.exe`):** `wined3d`, `opengl32`, `version`, `xinput1_3`, `xinput1_4`, `xinput9_1_0`, `xinputuap`, `msxml3`, `msxml6`, `oledb32`, `msdaps`, `msisip`, `mfh264enc`, `l3codecx`, `mfwmaaec`, `wmvdecod`, `wmadmod`, `mfasfsrcsnk`, `avicap32`, `difxapi`, `sensapi`, `wevtsvc`, `icmp`, `normaliz`, `security`, `sfc`, `wmi`, `usp10`, `lz32`, `shfolder`, `iprop`, `psapi`, `audioses`, `mferror`, `bcryptprimitives`, `msimg32`, `avrt`, `atlthunk`, `nsi`, `dwmapi`, `powrprof`, `cryptbase`, `userenv`, `wtsapi32`, `hid`, `pdh`, `d2d1`, `evr`, `cryptui`, `wldap32`, `mscms`, `dsound`, `cfgmgr32`, `propsys`, `bcrypt`, `iphlpapi`, `winmm`, `shlwapi` *(+ `steam.exe`)*
+- [x] **59 PE64 Rust `#![no_std]` (`0,49 MiB` / `516,096 B` stripped; `58` `.dll`/`.ax` + `steam.exe`):** `wined3d`, `opengl32`, `version`, `xinput1_3`, `xinput1_4`, `xinput9_1_0`, `xinputuap`, `msxml3`, `msxml6`, `oledb32`, `msdaps`, `msisip`, `mfh264enc`, `l3codecx`, `mfwmaaec`, `wmvdecod`, `wmadmod`, `mfasfsrcsnk`, `avicap32`, `difxapi`, `sensapi`, `wevtsvc`, `icmp`, `normaliz`, `security`, `sfc`, `wmi`, `usp10`, `lz32`, `shfolder`, `iprop`, `psapi`, `audioses`, `mferror`, `bcryptprimitives`, `msimg32`, `avrt`, `atlthunk`, `nsi`, `dwmapi`, `powrprof`, `cryptbase`, `userenv`, `wtsapi32`, `hid`, `pdh`, `d2d1`, `evr`, `cryptui`, `wldap32`, `mscms`, `dsound`, `cfgmgr32`, `propsys`, `bcrypt`, `iphlpapi`, `winmm`, `shlwapi` *(+ `steam.exe`)*
 - [x] **3 ELF Unixlib Rust `#![no_std]` (`0,03 MiB`, `DT_NEEDED: [libc.so.6]`):** `crypt32.so`, `dnsapi.so`, `ws2_32.so`
 - [x] **32 PE32 WoW64 stubs export-exact (`0,53 MiB`)** dari generator Python murni (`scripts/shrink-wow64-stubs.py`; 0 binary C Wine 32-bit tersisa)
 - [x] **`dolphin-wineserver` Fondasi + Wave 2 (`561 KiB`, opt-in `DOLPHIN_PROTON_RUST_WINESERVER=1`):** codegen 312 opcode / proto v932, wrapper `/dev/ntsync`, proxy `poll()`, engine Registry penuh (13 Registry + 8 handle opcodes), fix Yama `-f` foreground child — **14/14 E2E PASS**
@@ -28,7 +28,7 @@
 | `files/lib/wine/x86_64-windows/` | 224 *(283 total incl. 59 Rust)* | `38,30 MiB` | 179 `.dll` (+58 Rust incl. `l3codecx.ax`), 17 `.exe` (+`steam.exe`), 20 `.sys`, 4 `.drv`, 2 `.tlb`, 1 `.cpl`, 0 `.ocx`, 0 `.com` |
 | `files/share/wine/` | 81 | `6,66 MiB` | 24 NLS (`5,81 MiB`), 56 fonts (`791,9 KiB`), 0 winmd, `wine.inf` (tersinkronisasi) |
 
-*(Total runner unpacked terukur: **`102,108,728 B` / `97,38 MiB`**, turun `-3,50 MiB` dari `100,88 MiB`; arsip `.tar.zst`: **`25,710,441 B` / `24,52 MiB`**, turun `-0,87 MiB` dari `25,39 MiB`; `shell32.dll`: `1,265,664 B`; `i386-windows`: `32` stubs / `557,568 B`.)*
+*(Total runner unpacked terukur: **`102,434,727 B` / `97,69 MiB`**, termasuk `seed.bin.zlib` `325,477 B` — turun `-21,59 MiB` dari baseline `f92ad4c`; arsip `.tar.zst`: **`26,000,702 B` / `24,80 MiB`**; `shell32.dll`: `1,265,664 B`; `i386-windows`: `32` stubs / `557,568 B`; laporan lengkap: `docs/phase1-full-report.md`.)*
 
 *(Komponen non-Wine terpisah yang tidak termasuk target penghapusan Wine: DXVK `7,82 MiB`, VKD3D-Proton `5,47 MiB`, NVAPI `1,66 MiB`, ICU 68.2 `14,50 MiB`, GStreamer fallback `15,60 MiB` — opsi pengurangan GStreamer tercatat di Fase 4B.)*
 
@@ -82,6 +82,7 @@
 ### 1C — Audit & Penggantian/Prune DLL Berat Sekunder (`300 KiB – 1,8 MiB`)
 - [x] **`cryptui.dll` (`356K → 3,5 KiB`), `evr.dll` (`360K → 3,5 KiB`), `wldap32.dll` (`352K → 8,5 KiB`, 245 aktif / 324 slot), `mscms.dll` (`316K → 6,0 KiB`)**
 - [x] **`d2d1.dll` (`464K → 5,5 KiB`) & `dsound.dll` (`352K → 1,5 KiB`)** — 14/14 E2E PASS (rollback guard `dsound` lolos bersih)
+- [x] **Laporan lengkap Fase 1:** `docs/phase1-full-report.md` (`36` DLL, `4,14 MiB → 0,39 MiB`, `-90,6%`, E2E `14/14` + WuWa 5 menit `303.4s PASS`)
 
 ---
 

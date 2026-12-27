@@ -89,11 +89,11 @@ struct FtBitmap {
 
 #[repr(C)]
 struct FtOutline {
-    n_contours: i16,
-    n_points: i16,
+    n_contours: u16,
+    n_points: u16,
     points: *mut FtVector,
     tags: *mut u8,
-    contours: *mut i16,
+    contours: *mut u16,
     flags: c_int,
 }
 
@@ -787,8 +787,8 @@ pub unsafe extern "C" fn get_glyph_outline(args: *mut c_void) -> NtStatus {
                     }
                 }
             } else {
-                let n_points = unsafe { (*ft_outline).n_points.max(0) as usize };
-                let n_contours = unsafe { (*ft_outline).n_contours.max(0) as usize };
+                let n_points = usize::from(unsafe { (*ft_outline).n_points });
+                let n_contours = usize::from(unsafe { (*ft_outline).n_contours });
                 ol.points.count = n_points.saturating_mul(3);
                 ol.tags.count = n_points.saturating_add(n_contours.saturating_mul(2));
                 STATUS_SUCCESS
@@ -970,9 +970,6 @@ unsafe fn render_outline_bitmap(
 
     let outline_glyph = glyph as *const FtOutlineGlyphRec;
     let src = unsafe { &(*outline_glyph).outline };
-    if src.n_points < 0 || src.n_contours < 0 {
-        return STATUS_UNSUCCESSFUL;
-    }
 
     let ft_bitmap = FtBitmap {
         width: width as u32,
@@ -986,8 +983,14 @@ unsafe fn render_outline_bitmap(
     };
 
     let mut copy = FtOutline::default();
-    if unsafe { (fns.outline_new)(lib, src.n_points as u32, src.n_contours as c_int, &raw mut copy) }
-        != 0
+    if unsafe {
+        (fns.outline_new)(
+            lib,
+            u32::from(src.n_points),
+            c_int::from(src.n_contours),
+            &raw mut copy,
+        )
+    } != 0
     {
         return STATUS_UNSUCCESSFUL;
     }

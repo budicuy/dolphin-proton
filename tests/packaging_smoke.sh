@@ -107,9 +107,19 @@ def load(name, filename):
     return mod
 
 wow64 = load("prune_wow64", "prune-wow64.py")
+wow64_stubs = load("shrink_wow64_stubs", "shrink-wow64-stubs.py")
 i386_dir = stage_dir / "wine/usr/lib/wine/i386-windows"
 for entry in wow64.WOW64_ALLOWLIST:
-    (i386_dir / entry).touch()
+    (i386_dir / entry).write_bytes(
+        wow64_stubs.build_pe32_stub(
+            {
+                "dll_name": entry,
+                "base": 1,
+                "eat": [("fn", None)],
+                "named": [("SmokeExport", 0)],
+            }
+        )
+    )
 
 nls_mod = load("trim_wine_nls", "trim-wine-nls.py")
 nls_dir = stage_dir / "wine/usr/share/wine/nls"
@@ -263,10 +273,22 @@ for pruned in msi.dll d3d11.dll d3d12.dll mscoree.dll winsqlite3.dll glu32.dll d
 done
 
 WOW64_COUNT="$(find "$RUNNER_DIR/files/lib/wine/i386-windows" -maxdepth 1 -type f | wc -l)"
-if [[ "$WOW64_COUNT" -ne 68 ]]; then
-    echo "ERROR: expected exactly 68 files in i386-windows, got $WOW64_COUNT"
+if [[ "$WOW64_COUNT" -ne 32 ]]; then
+    echo "ERROR: expected exactly 32 ACE PE32 stub files in i386-windows, got $WOW64_COUNT"
     exit 1
 fi
+python3 - "$RUNNER_DIR/files/lib/wine/i386-windows" <<'PY'
+import sys
+from pathlib import Path
+
+d = Path(sys.argv[1])
+for kept in ("ntdll.dll", "kernel32.dll"):
+    data = (d / kept).read_bytes()
+    assert data[:2] == b"MZ", kept
+    assert data[0x40:0x51] == b"Wine builtin DLL\x00", kept
+for dropped in ("windowscodecs.dll", "rundll32.exe", "atl100.dll"):
+    assert not (d / dropped).exists(), dropped
+PY
 
 [[ -f "$RUNNER_DIR/files/share/wine/nls/c_1252.nls" ]] || { echo "Missing kept c_1252.nls"; exit 1; }
 if grep -qF 'c_037.nls' "$RUNNER_DIR/files/share/wine/wine.inf"; then

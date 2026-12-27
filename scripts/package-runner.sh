@@ -341,6 +341,19 @@ if [[ "${DOLPHIN_PROTON_GENERATE_SEED:-0}" == "1" ]]; then
         --out "$RUNNER_DIR/files/share/dolphin-prefix-seed/seed.bin.zlib"
 fi
 
+# Replace Micro-WoW64 with 32 verified export-exact PE32 stubs for WuWa ACE
+# (opt-out: DOLPHIN_PROTON_FULL_WOW64=1 or DOLPHIN_PROTON_NO_WOW64_STUBS=1)
+if [[ "${DOLPHIN_PROTON_FULL_WOW64:-0}" != "1" && "${DOLPHIN_PROTON_NO_WOW64_STUBS:-0}" != "1" && -d "$RUNNER_DIR/files/lib/wine/i386-windows" ]]; then
+    STUB_ARGS=("$RUNNER_DIR/files/lib/wine/i386-windows")
+    SEED_FILE="$RUNNER_DIR/files/share/dolphin-prefix-seed/seed.bin.zlib"
+    if [[ -f "$SEED_FILE" ]]; then
+        STUB_ARGS+=(--seed "$SEED_FILE")
+    fi
+    python3 "$SCRIPTS_DIR/shrink-wow64-stubs.py" "${STUB_ARGS[@]}"
+elif [[ "${DOLPHIN_PROTON_NO_WOW64_STUBS:-0}" == "1" ]]; then
+    echo "[package] DOLPHIN_PROTON_NO_WOW64_STUBS=1 set; keeping full 68-file Micro-WoW64 DLLs"
+fi
+
 TARBALL="$ARG_OUT_DIR/${DOLPHIN_PROTON_TARBALL_NAME}"
 if command -v zstd >/dev/null 2>&1; then
     tar -C "$ARG_OUT_DIR" -cf - "$DOLPHIN_PROTON_VERSION" | zstd -T0 -19 -f -o "$TARBALL"

@@ -67,8 +67,12 @@ Dokumen ini mencatat rencana bertahap untuk mengurangi, mem-reverse, dan menggan
 ## Cincin 4 — Inti OS Wine (Jangka Panjang / Riset)
 
 - [ ] **`wineserver` daemon di Rust:** implementasi protokol `server/protocol.def` + integrasi langsung kernel `ntsync`
-- [ ] **Reverse-engineering 68 DLL `i386-windows` (`18,29 MiB`) untuk AntiCheatExpert (WuWa):**
-  - Cari export/header persis mana di 32 DLL `syswow64` yang dicek ACE agar tidak memicu `rc=5` saat masuk `AkiWorld_WP`, lalu ganti dengan implementasi `#![no_std]` minimal bila aman
+- [x] **Reverse-engineering 68 DLL `i386-windows` (`18,29 MiB`) untuk AntiCheatExpert (WuWa) — Cincin 4A:**
+  - `inotify` kernel trace membuktikan `i386-windows/` = 0 file disentuh runtime dan `syswow64/` = tepat **32 DLL (`12,62 MiB`)** dibaca sebagai data oleh ACE 64-bit; 36 file lainnya (`5,66 MiB`, termasuk `windowscodecs.dll`, `rundll32.exe`, `atl100.dll`, `crypt32.dll`, dll.) tidak pernah diakses
+  - `scripts/shrink-wow64-stubs.py` (pure Python stdlib, zero external toolchain, otomatis di `scripts/package-runner.sh` setelah `generate-prefix-seed.py`, opt-out `DOLPHIN_PROTON_NO_WOW64_STUBS=1`): mengganti 32 DLL dengan PE32 stubs export-exact (`Wine builtin DLL\0`, EAT gaps + forwarders + sorted NPT/OT exact match via `llvm-readobj --coff-exports`), menghapus 36 file lain, dan memfilter `seed.bin.zlib` (`dropped_seed_i386=36`)
+  - `i386-windows/`: **`19.173.376 B` (`18,29 MiB`, 68 file) → `557.568 B` (`544,5 KiB`, 32 stubs, `-97,1%`)**
+  - Total runner Cincin 4A: **`116.413.160 B` (`111,02 MiB`)** unpacked (`-18.616.089 B` / `-17,75 MiB` vs Wave 2B+3B) / **`27.674.349 B` (`26,39 MiB`)** `.tar.zst` (`-4.025.489 B` / `-3,84 MiB`, `-12,7%`)
+  - Terverifikasi: 45/45 unittest Python (termasuk validasi eksak export 32 DLL Wine asli & `strip`), `cargo test`, `clippy -D warnings`, `packaging_smoke.sh`, `proton doctor`, cold-start fresh prefix **`895 ms`** (`ntsync`), **4/4 smoke test PASS** (`genshin,arknights,endfield,nte`), dan **WuWa 3 menit (184,1s) PASS** masuk `AkiWorld_WP` (`0 WARN, 0 FAIL, 0 ACE kick/rc=5`)
 - [ ] **Inti NT/Win32 (multi-tahun):**
   - `ntdll.dll` / `ntdll.so` (PE loader, NT syscalls, SEH unwind, `GS:` TEB/PEB)
   - `kernelbase.dll` / `kernel32.dll`

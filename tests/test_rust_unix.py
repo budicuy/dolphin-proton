@@ -3605,6 +3605,55 @@ assert int.from_bytes(us2.raw[0:4], "little") == 5151
             else:
                 os.environ["PROTON_DISABLE_HIDRAW"] = old_dis
 
+        # Verify uevent_fd POLLNVAL is disabled cleanly instead of spinning at 100% CPU
+        nl_child = f"""
+import ctypes, os, threading, time
+lib = ctypes.CDLL({str(so_path)!r})
+funcs = (ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p) * 17).in_dll(lib, "__wine_unix_call_funcs")
+class ListEntry(ctypes.Structure):
+    _fields_ = [("next", ctypes.c_void_p), ("prev", ctypes.c_void_p)]
+class BusOptions(ctypes.Structure):
+    _fields_ = [
+        ("disable_sdl", ctypes.c_int32),
+        ("disable_hidraw", ctypes.c_int32),
+        ("disable_input", ctypes.c_int32),
+        ("disable_udevd", ctypes.c_int32),
+        ("split_controllers", ctypes.c_int32),
+        ("map_controllers", ctypes.c_int32),
+        ("mappings_count", ctypes.c_uint32),
+        ("devices", ListEntry),
+        ("mappings", ctypes.c_void_p),
+    ]
+before = set(os.listdir("/proc/self/fd"))
+opts = BusOptions(disable_sdl=1, disable_hidraw=1, disable_input=1, disable_udevd=0)
+assert funcs[3](ctypes.byref(opts)) == 0
+after = set(os.listdir("/proc/self/fd"))
+nl_fds = []
+for name in sorted(after - before):
+    try:
+        if os.readlink(f"/proc/self/fd/{{name}}").startswith("socket:["):
+            nl_fds.append(int(name))
+    except OSError:
+        pass
+ev_buf = ctypes.create_string_buffer(65554)
+if nl_fds:
+    os.close(nl_fds[0])
+    res = []
+    t = threading.Thread(target=lambda: res.append(funcs[4](ctypes.cast(ev_buf, ctypes.c_void_p))), daemon=True)
+    cpu0 = time.process_time()
+    t.start()
+    time.sleep(0.15)
+    cpu_delta = time.process_time() - cpu0
+    assert funcs[5](None) == 0
+    t.join(timeout=2.0)
+    assert not t.is_alive() and res == [0], f"udev_wait failed to exit cleanly: alive={{t.is_alive()}} res={{res}}"
+    assert cpu_delta < 0.05, f"udev_wait spun on POLLNVAL: cpu_delta={{cpu_delta:.4f}}s"
+else:
+    assert funcs[5](None) == 0
+    assert funcs[4](ctypes.cast(ev_buf, ctypes.c_void_p)) == 0
+"""
+        subprocess.run([sys.executable, "-c", nl_child], check=True, timeout=5)
+
         # Run host Rust unit tests in unix/winebus/mappings.rs
         with tempfile.TemporaryDirectory() as tmp:
             test_bin = Path(tmp) / "test_winebus"

@@ -39,6 +39,7 @@ pub const EINTR: c_int = 4;
 pub const EAGAIN: c_int = 11;
 pub const EACCES: c_int = 13;
 pub const ENODEV: c_int = 19;
+pub const ENOBUFS: c_int = 105;
 
 pub const POLLIN: i16 = 0x0001;
 pub const POLLERR: i16 = 0x0008;

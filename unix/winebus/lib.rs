@@ -28,9 +28,9 @@ use abi::{
     BUS_EVENT_INPUT_REPORT_BUF_OFFSET, BUS_EVENT_MAX_REPORT_BYTES, BUS_EVENT_TYPE_DEVICE_CREATED,
     BUS_EVENT_TYPE_DEVICE_REMOVED, BUS_EVENT_TYPE_INPUT_REPORT, BUS_EVENT_TYPE_NONE, BusEvent,
     BusOptions, DeviceCreateParams, DeviceDesc, DeviceDescriptorParams, DeviceRemoveParams,
-    DeviceReportParams, DeviceStartParams, IoStatusBlock, MAX_PATH, NtStatus, O_CLOEXEC,
-    O_NONBLOCK, POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, STATUS_PENDING, STATUS_UNSUCCESSFUL,
-    calloc, close, free, getenv, pipe2, poll, recv, write,
+    DeviceReportParams, DeviceStartParams, EAGAIN, EINTR, ENOBUFS, IoStatusBlock, MAX_PATH,
+    NtStatus, O_CLOEXEC, O_NONBLOCK, POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, STATUS_PENDING,
+    STATUS_UNSUCCESSFUL, calloc, close, free, getenv, last_errno, pipe2, poll, recv, write,
 };
 use evdev::EvdevState;
 use mappings::{
@@ -570,13 +570,48 @@ unsafe fn try_add_device(bus: &mut BusState, sub: Subsystem, base: &[u8]) {
     }
 }
 
-unsafe fn process_uevent_fd(bus: &mut BusState) {
+unsafe fn disable_uevent_fd(bus: &mut BusState) {
+    if bus.uevent_fd >= 0 {
+        unsafe { close(bus.uevent_fd) };
+        bus.uevent_fd = -1;
+    }
+    bus.poll_fds[0].fd = -1;
+    bus.poll_fds[0].events = 0;
+    bus.poll_fds[0].revents = 0;
+}
+
+/// Drain pending kernel uevent datagrams. Returns `false` if `uevent_fd`
+/// hit an unrecoverable error (non-`ENOBUFS`/`EAGAIN`/`EINTR` or EOF) and
+/// must be disabled to prevent `poll()` busy loops.
+unsafe fn process_uevent_fd(bus: &mut BusState) -> bool {
+    if bus.uevent_fd < 0 {
+        return false;
+    }
     let mut buf = [0u8; 4096];
+    let mut enobufs_count = 0usize;
     loop {
         let n = unsafe { recv(bus.uevent_fd, buf.as_mut_ptr() as *mut c_void, buf.len(), 0) };
-        if n <= 0 {
-            break;
+        if n < 0 {
+            let err = last_errno();
+            if err == EINTR {
+                continue;
+            }
+            if err == EAGAIN {
+                return true;
+            }
+            if err == ENOBUFS {
+                enobufs_count += 1;
+                if enobufs_count < 8 {
+                    continue;
+                }
+                return true;
+            }
+            return false;
         }
+        if n == 0 {
+            return false;
+        }
+        enobufs_count = 0;
         let Some(msg) = parse_uevent_message(&buf[..n as usize]) else {
             continue;
         };
@@ -746,8 +781,28 @@ unsafe extern "C" fn udev_wait(args: *mut c_void) -> NtStatus {
             return STATUS_SUCCESS;
         }
 
-        if pfd[0].fd >= 0 && (pfd[0].revents & POLLIN) != 0 {
-            unsafe { process_uevent_fd(bus) };
+        if pfd[0].fd >= 0 && bus.uevent_fd == pfd[0].fd {
+            let rev = pfd[0].revents;
+            if (rev & (POLLHUP | POLLNVAL)) != 0 {
+                unsafe { disable_uevent_fd(bus) };
+            } else if (rev & (POLLIN | POLLERR)) != 0 {
+                let ok = unsafe { process_uevent_fd(bus) };
+                if !ok {
+                    unsafe { disable_uevent_fd(bus) };
+                } else if (rev & POLLERR) != 0 {
+                    let mut check = PollFd {
+                        fd: bus.uevent_fd,
+                        events: POLLIN,
+                        revents: 0,
+                    };
+                    let rc = unsafe { poll(&raw mut check, 1, 0) };
+                    if (rc < 0 && last_errno() != EINTR)
+                        || (rc > 0 && (check.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+                    {
+                        unsafe { disable_uevent_fd(bus) };
+                    }
+                }
+            }
         }
         if (pfd[1].revents & POLLIN) != 0 {
             let mut ctrl = [0u8; 16];
@@ -784,6 +839,10 @@ unsafe extern "C" fn udev_wait(args: *mut c_void) -> NtStatus {
                 if (entry.revents & POLLIN) == 0 {
                     continue;
                 }
+                let fd = unsafe { (*dev).fd };
+                if fd < 0 {
+                    continue;
+                }
                 match unsafe { (*dev).kind } {
                     DeviceKind::Hidraw => {
                         if !filled && unsafe { dev_incref(dev) } > 1 {
@@ -791,7 +850,7 @@ unsafe extern "C" fn udev_wait(args: *mut c_void) -> NtStatus {
                             let dst = unsafe {
                                 (result as *mut u8).add(BUS_EVENT_INPUT_REPORT_BUF_OFFSET)
                             };
-                            let n = hidraw::read_report_into(entry.fd, dst, BUS_EVENT_MAX_REPORT_BYTES);
+                            let n = hidraw::read_report_into(fd, dst, BUS_EVENT_MAX_REPORT_BYTES);
                             if n > 0 {
                                 unsafe {
                                     (*result).event_type = BUS_EVENT_TYPE_INPUT_REPORT;
@@ -808,7 +867,7 @@ unsafe extern "C" fn udev_wait(args: *mut c_void) -> NtStatus {
                         } else if filled {
                             let mut scratch = [0u8; BUS_EVENT_MAX_REPORT_BYTES];
                             let n = hidraw::read_report_into(
-                                entry.fd,
+                                fd,
                                 scratch.as_mut_ptr(),
                                 scratch.len(),
                             );
@@ -821,7 +880,7 @@ unsafe extern "C" fn udev_wait(args: *mut c_void) -> NtStatus {
                         let st_ptr = unsafe { (*dev).evdev_state };
                         if !st_ptr.is_null() {
                             let st = unsafe { &mut *st_ptr };
-                            evdev::read_evdev_events(entry.fd, st, |rep| {
+                            evdev::read_evdev_events(fd, st, |rep| {
                                 if !filled
                                     && rep.len() <= BUS_EVENT_MAX_REPORT_BYTES
                                     && unsafe { dev_incref(dev) } > 1
@@ -890,10 +949,7 @@ unsafe extern "C" fn udev_wait(args: *mut c_void) -> NtStatus {
             cur = next;
         }
     }
-    if bus.uevent_fd >= 0 {
-        unsafe { close(bus.uevent_fd) };
-        bus.uevent_fd = -1;
-    }
+    unsafe { disable_uevent_fd(bus) };
     for fd in &mut bus.ctrl_pipe {
         if *fd >= 0 {
             unsafe { close(*fd) };
@@ -985,38 +1041,49 @@ unsafe extern "C" fn device_get_report_descriptor(args: *mut c_void) -> NtStatus
     }
     let params = unsafe { &*(args as *const DeviceDescriptorParams) };
     let dev = params.device as usize as *mut UnixDevice;
-    if dev.is_null() {
+    if dev.is_null() || params.out_length.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    unsafe {
+    // Serialize with `udev_wait` (`&mut EvdevState`) and `stop_polling_device` (`(*dev).fd`).
+    BUS_LOCK.lock();
+    let status = unsafe {
         match (*dev).kind {
             DeviceKind::Hidraw => {
-                hidraw::get_report_descriptor((*dev).fd, params.buffer, params.length, params.out_length)
+                let fd = (*dev).fd;
+                if fd < 0 {
+                    STATUS_UNSUCCESSFUL
+                } else {
+                    hidraw::get_report_descriptor(fd, params.buffer, params.length, params.out_length)
+                }
             }
             DeviceKind::Evdev => {
                 if (*dev).evdev_state.is_null() {
-                    return STATUS_INVALID_PARAMETER;
+                    STATUS_INVALID_PARAMETER
+                } else {
+                    evdev::get_report_descriptor(
+                        &(*(*dev).evdev_state).descriptor,
+                        params.buffer,
+                        params.length,
+                        params.out_length,
+                    )
                 }
-                evdev::get_report_descriptor(
-                    &(*(*dev).evdev_state).descriptor,
-                    params.buffer,
-                    params.length,
-                    params.out_length,
-                )
             }
             DeviceKind::Synthetic => {
                 if (*dev).synthetic_desc.is_null() {
-                    return STATUS_INVALID_PARAMETER;
+                    STATUS_INVALID_PARAMETER
+                } else {
+                    evdev::get_report_descriptor(
+                        &*(*dev).synthetic_desc,
+                        params.buffer,
+                        params.length,
+                        params.out_length,
+                    )
                 }
-                evdev::get_report_descriptor(
-                    &*(*dev).synthetic_desc,
-                    params.buffer,
-                    params.length,
-                    params.out_length,
-                )
             }
         }
-    }
+    };
+    BUS_LOCK.unlock();
+    status
 }
 
 unsafe fn with_report_params(
@@ -1033,20 +1100,35 @@ unsafe fn with_report_params(
     }
     let packet = unsafe { &*params.packet };
     let io = unsafe { &mut *params.io };
+    // Serialize with `udev_wait` (`&mut EvdevState`, `close_fds`) and `stop_polling_device` (`(*dev).fd`).
+    BUS_LOCK.lock();
     f(dev, packet, io);
+    BUS_LOCK.unlock();
     STATUS_SUCCESS
 }
 
 unsafe extern "C" fn device_set_output_report(args: *mut c_void) -> NtStatus {
     unsafe {
         with_report_params(args, |dev, packet, io| match (*dev).kind {
-            DeviceKind::Hidraw => hidraw::set_output_report((*dev).fd, packet, io),
+            DeviceKind::Hidraw => {
+                let fd = (*dev).fd;
+                if fd < 0 {
+                    io.information = 0;
+                    io.status = STATUS_UNSUCCESSFUL as u64;
+                } else {
+                    hidraw::set_output_report(fd, packet, io);
+                }
+            }
             DeviceKind::Evdev => {
+                let fd = (*dev).fd;
                 if (*dev).evdev_state.is_null() {
                     io.information = 0;
                     io.status = STATUS_NOT_IMPLEMENTED as u64;
+                } else if fd < 0 {
+                    io.information = 0;
+                    io.status = STATUS_UNSUCCESSFUL as u64;
                 } else {
-                    evdev::handle_set_output_report((*dev).fd, &mut *(*dev).evdev_state, packet, io);
+                    evdev::handle_set_output_report(fd, &mut *(*dev).evdev_state, packet, io);
                 }
             }
             DeviceKind::Synthetic => {
@@ -1060,7 +1142,15 @@ unsafe extern "C" fn device_set_output_report(args: *mut c_void) -> NtStatus {
 unsafe extern "C" fn device_get_feature_report(args: *mut c_void) -> NtStatus {
     unsafe {
         with_report_params(args, |dev, packet, io| match (*dev).kind {
-            DeviceKind::Hidraw => hidraw::get_feature_report((*dev).fd, packet, io),
+            DeviceKind::Hidraw => {
+                let fd = (*dev).fd;
+                if fd < 0 {
+                    io.information = 0;
+                    io.status = STATUS_UNSUCCESSFUL as u64;
+                } else {
+                    hidraw::get_feature_report(fd, packet, io);
+                }
+            }
             DeviceKind::Evdev => {
                 if (*dev).evdev_state.is_null() {
                     io.information = 0;
@@ -1080,7 +1170,15 @@ unsafe extern "C" fn device_get_feature_report(args: *mut c_void) -> NtStatus {
 unsafe extern "C" fn device_set_feature_report(args: *mut c_void) -> NtStatus {
     unsafe {
         with_report_params(args, |dev, packet, io| match (*dev).kind {
-            DeviceKind::Hidraw => hidraw::set_feature_report((*dev).fd, packet, io),
+            DeviceKind::Hidraw => {
+                let fd = (*dev).fd;
+                if fd < 0 {
+                    io.information = 0;
+                    io.status = STATUS_UNSUCCESSFUL as u64;
+                } else {
+                    hidraw::set_feature_report(fd, packet, io);
+                }
+            }
             DeviceKind::Evdev => {
                 if (*dev).evdev_state.is_null() {
                     io.information = 0;

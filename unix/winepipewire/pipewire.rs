@@ -1545,8 +1545,12 @@ pub fn create_stream(
 
     let mut ok = false;
     for _ in 0..8 {
+        let pw = unsafe { (*raw).pw };
+        if pw.is_null() {
+            break;
+        }
         let mut err: *const c_char = ptr::null();
-        let st = unsafe { (api.stream_get_state)(stream, &raw mut err) };
+        let st = unsafe { (api.stream_get_state)(pw, &raw mut err) };
         if st == PW_STREAM_STATE_PAUSED || st == PW_STREAM_STATE_STREAMING {
             ok = true;
             break;
@@ -1557,6 +1561,9 @@ pub fn create_stream(
         if unsafe { (api.tl_timed_wait)(tl, 1) } != 0 {
             break;
         }
+    }
+    if unsafe { (*raw).pw }.is_null() {
+        ok = false;
     }
     unsafe { (api.tl_unlock)(tl) };
 

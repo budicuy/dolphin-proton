@@ -3261,6 +3261,34 @@ assert funcs[1](None) == 0
         # IPv6 module smoke check (stats/interfaces may be empty on IPv4-only hosts, must not fail)
         p_v6_uni = _NsiEnumAllEx(module=ctypes.pointer(mod_ipv6), table=10, first_arg=1)
         self.assertEqual(funcs[3](ctypes.byref(p_v6_uni)), 0)
+        if p_v6_uni.count > 0:
+            luid_to_idx = {
+                luid_buf[i]: int.from_bytes(stat_buf.raw[i * 600 : i * 600 + 4], "little")
+                for i in range(p_ndis_fill.count)
+            }
+            v6k = ctypes.create_string_buffer(p_v6_uni.count * 24)
+            v6d = ctypes.create_string_buffer(p_v6_uni.count * 8)
+            p_v6_fill = _NsiEnumAllEx(
+                module=ctypes.pointer(mod_ipv6),
+                table=10,
+                first_arg=1,
+                key_data=ctypes.cast(v6k, ctypes.c_void_p),
+                key_size=24,
+                dynamic_data=ctypes.cast(v6d, ctypes.c_void_p),
+                dynamic_size=8,
+                count=p_v6_uni.count,
+            )
+            self.assertEqual(funcs[3](ctypes.byref(p_v6_fill)), 0)
+            for i in range(p_v6_fill.count):
+                luid_i = int.from_bytes(v6k.raw[i * 24 : i * 24 + 8], "little")
+                addr_i = v6k.raw[i * 24 + 8 : i * 24 + 24]
+                scope_i = int.from_bytes(v6d.raw[i * 8 : i * 8 + 4], "little")
+                expected_scope = (
+                    luid_to_idx[luid_i]
+                    if addr_i[0] == 0xFE and (addr_i[1] & 0xC0) == 0x80
+                    else 0
+                )
+                self.assertEqual(scope_i, expected_scope)
 
         # 5. Isolated subprocess test verifying local-scope ntdll.so bridge (wine_server_call + NtQuerySystemInformation)
         with tempfile.TemporaryDirectory() as tmp:
@@ -3292,9 +3320,11 @@ uint32_t wine_server_call(void *req_ptr) {
     struct req_info *r = (struct req_info *)req_ptr;
     if (r->req_code == 239) { /* REQ_get_tcp_connections */
         uint32_t rsize = r->reply_size;
+        uint32_t filter = 0;
+        memcpy(&filter, ((uint8_t *)r) + 12, 4);
         uint32_t cnt = 1;
         memcpy(((uint8_t *)r) + 8, &cnt, 4);
-        if (rsize == 0) return 0xC0000023; /* STATUS_BUFFER_TOO_SMALL */
+        if (rsize == 0) return filter == 2 ? 0 : 0xC0000023; /* 2=LISTEN probe tests null guard */
         if (r->reply_data && rsize >= 60) {
             uint8_t conn[60];
             memset(conn, 0, sizeof(conn));
@@ -3373,6 +3403,10 @@ us = ctypes.create_string_buffer(p_u.cnt * 8)
 p_u2 = EnumEx(mod=ctypes.pointer(m_v4), tbl=10, fa=1, sd=ctypes.cast(us, ctypes.c_void_p), ss=8, cnt=p_u.cnt)
 assert funcs[3](ctypes.byref(p_u2)) == 0
 assert int.from_bytes(us.raw[0:8], "little") == 0x1122334455667788
+
+# Verify wine_server_call returning STATUS_SUCCESS with reply_count > 0 on non-zero count probe does not null-deref
+p_t_probe = EnumEx(mod=ctypes.pointer(m_tcp), tbl=5, fa=1, cnt=1)
+assert funcs[3](ctypes.byref(p_t_probe)) == 0 and p_t_probe.cnt == 1
 
 # Verify wine_server_call flows into TCP & UDP tables
 p_t = EnumEx(mod=ctypes.pointer(m_tcp), tbl=3, fa=1)

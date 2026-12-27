@@ -1174,6 +1174,13 @@ fn fill_unicast_entry(
     }
 }
 
+fn unicast_ipv6_scope_id(addr: &[u8; 16], if_index: u32, scopes: &[proc_net::ProcIpv6Scope]) -> u32 {
+    let sc = find_ipv6_scope(addr, scopes);
+    let is_link_local =
+        sc == (0x0020u16).to_be() as u32 || (addr[0] == 0xFE && (addr[1] & 0xC0) == 0x80);
+    if is_link_local { if_index } else { 0 }
+}
+
 fn ip_unicast_enum(
     family: u8,
     key: *mut u8,
@@ -1202,8 +1209,7 @@ fn ip_unicast_enum(
         };
         if num < *count {
             let scope_id = if family == AF_INET6 as u8 {
-                let sc = find_ipv6_scope(&a.addr, scopes.as_slice());
-                if sc == u32::MAX { 0 } else { sc }
+                unicast_ipv6_scope_id(&a.addr, a.if_index, scopes.as_slice())
             } else {
                 0
             };
@@ -1264,8 +1270,7 @@ fn ip_unicast_get_all(
         };
         if matched {
             let scope_id = if family == AF_INET6 as u8 {
-                let sc = find_ipv6_scope(&a.addr, scopes.as_slice());
-                if sc == u32::MAX { 0 } else { sc }
+                unicast_ipv6_scope_id(&a.addr, a.if_index, scopes.as_slice())
             } else {
                 0
             };
@@ -1761,7 +1766,7 @@ fn tcp_conns_enum(
         }
 
         let scopes = load_ipv6_scopes();
-        let n = reply_count.min(*count);
+        let n = if conns_ptr.is_null() { 0 } else { reply_count.min(*count) };
         for i in 0..n {
             let raw = unsafe { (*conns_ptr.add(i)).bytes };
             let fam = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]) as u16;
@@ -1980,7 +1985,7 @@ fn udp_endpoints_enum(
         }
 
         let scopes = load_ipv6_scopes();
-        let n = reply_count.min(*count);
+        let n = if eps_ptr.is_null() { 0 } else { reply_count.min(*count) };
         for i in 0..n {
             let raw = unsafe { (*eps_ptr.add(i)).bytes };
             let fam = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]) as u16;

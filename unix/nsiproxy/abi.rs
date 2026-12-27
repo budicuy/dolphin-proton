@@ -7,7 +7,7 @@
 #![allow(dead_code)]
 
 use core::ffi::c_void;
-use core::mem::{offset_of, size_of};
+use core::mem::{align_of, offset_of, size_of};
 
 pub type NtStatus = u32;
 
@@ -939,11 +939,10 @@ pub struct IcmpEchoReply64 {
     pub opts: IcmpEchoReplyOpts64,
 }
 
-#[repr(C)]
+#[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct Ipv6AddressEx {
     pub sin6_port: u16,
-    pub _pad: u16,
     pub sin6_flowinfo: u32,
     pub sin6_addr: [u8; 16],
     pub sin6_scope_id: u32,
@@ -953,6 +952,7 @@ pub struct Ipv6AddressEx {
 #[derive(Clone, Copy)]
 pub struct IcmpV6EchoReplyExact {
     pub address: Ipv6AddressEx,
+    pub _pad: u16,
     pub status: u32,
     pub round_trip_time: u32,
 }
@@ -1168,6 +1168,11 @@ const _: () = {
     assert!(size_of::<IcmpEchoReply64>() == 40);
     assert!(offset_of!(IcmpEchoReply64, data_ptr) == 16);
     assert!(offset_of!(IcmpEchoReply64, opts) == 24);
+    assert!(size_of::<Ipv6AddressEx>() == 26);
+    assert!(align_of::<Ipv6AddressEx>() == 1);
+    assert!(offset_of!(Ipv6AddressEx, sin6_flowinfo) == 2);
+    assert!(offset_of!(Ipv6AddressEx, sin6_addr) == 6);
+    assert!(offset_of!(Ipv6AddressEx, sin6_scope_id) == 22);
     assert!(size_of::<IcmpV6EchoReplyExact>() == 36);
     assert!(offset_of!(IcmpV6EchoReplyExact, status) == 28);
     assert!(offset_of!(IcmpV6EchoReplyExact, round_trip_time) == 32);

@@ -208,25 +208,19 @@ fn handle_alloc(data: *mut IcmpData) -> u32 {
     out
 }
 
-fn handle_get(h: u32) -> *mut IcmpData {
+fn handle_take(h: u32) -> *mut IcmpData {
     if h == 0 || (h as usize) > MAX_HANDLES {
         return ptr::null_mut();
     }
     HANDLE_LOCK.lock();
-    let p = unsafe { (*(&raw const HANDLE_TABLE))[(h - 1) as usize] };
+    let p = unsafe {
+        let slot = &mut (*(&raw mut HANDLE_TABLE))[(h - 1) as usize];
+        let p = *slot;
+        *slot = ptr::null_mut();
+        p
+    };
     HANDLE_LOCK.unlock();
     p
-}
-
-fn handle_free(h: u32) {
-    if h == 0 || (h as usize) > MAX_HANDLES {
-        return;
-    }
-    HANDLE_LOCK.lock();
-    unsafe {
-        (*(&raw mut HANDLE_TABLE))[(h - 1) as usize] = ptr::null_mut();
-    }
-    HANDLE_LOCK.unlock();
 }
 
 fn rfc1071_checksum(data: &[u8]) -> u16 {
@@ -677,10 +671,11 @@ fn fill_reply(params: &mut IcmpGetReplyParams, family: i32, meta: &ReplyMeta) ->
             ptr::write_bytes(r, 0, 1);
             (*r).status = meta.status;
             (*r).round_trip_time = meta.round_trip_time;
-            (*r).address.sin6_addr = meta.addr.ipv6.sin6_addr;
-            (*r).address.sin6_flowinfo = meta.addr.ipv6.sin6_flowinfo;
-            (*r).address.sin6_port = meta.addr.ipv6.sin6_port;
-            (*r).address.sin6_scope_id = meta.addr.ipv6.sin6_scope_id;
+            let addr_ptr = &raw mut (*r).address;
+            ptr::write_unaligned(&raw mut (*addr_ptr).sin6_port, meta.addr.ipv6.sin6_port);
+            ptr::write_unaligned(&raw mut (*addr_ptr).sin6_flowinfo, meta.addr.ipv6.sin6_flowinfo);
+            ptr::write_unaligned(&raw mut (*addr_ptr).sin6_addr, meta.addr.ipv6.sin6_addr);
+            ptr::write_unaligned(&raw mut (*addr_ptr).sin6_scope_id, meta.addr.ipv6.sin6_scope_id);
             if !payload.is_empty() {
                 ptr::copy_nonoverlapping(
                     payload.as_ptr(),
@@ -1264,6 +1259,20 @@ pub unsafe extern "C" fn icmp_listen(_args: *mut c_void) -> NtStatus {
             };
             meta.data_size = data_sz;
             meta.data_offset = ip_hdr_len + size_of::<IcmpHdr>();
+            unsafe { linux_to_sockaddr_inet(&addr, &mut meta.addr) };
+            let (mut pbuf, plen) = if data_sz > 0 {
+                let len = data_sz as usize;
+                (unsafe { malloc(len) }, len)
+            } else {
+                (ptr::null_mut(), 0)
+            };
+            if !pbuf.is_null() {
+                unsafe {
+                    ptr::copy_nonoverlapping(pkt.as_ptr().add(meta.data_offset), pbuf, plen);
+                }
+            }
+            let now = query_qpc();
+            let mut completion_event: *mut c_void = ptr::null_mut();
 
             LISTEN_LOCK.lock();
             let mut d = unsafe { (*sock).req_head };
@@ -1273,31 +1282,23 @@ pub unsafe extern "C" fn icmp_listen(_args: *mut c_void) -> NtStatus {
                 if id_ok && meta.sequence == dref.seq {
                     dref.polling = false;
                     unsafe { remove_data_locked(sock, d) };
-                    unsafe { linux_to_sockaddr_inet(&addr, &mut meta.addr) };
-                    let now = query_qpc();
                     meta.round_trip_time = (now.wrapping_sub(dref.send_time) / 10000) as u32;
-                    if data_sz > 0 {
-                        let plen = data_sz as usize;
-                        let pbuf = unsafe { malloc(plen) };
-                        if !pbuf.is_null() {
-                            unsafe {
-                                ptr::copy_nonoverlapping(
-                                    pkt.as_ptr().add(meta.data_offset),
-                                    pbuf,
-                                    plen,
-                                );
-                            }
-                            meta.payload_ptr = pbuf;
-                            meta.payload_len = plen;
-                        }
+                    if !pbuf.is_null() {
+                        meta.payload_ptr = pbuf;
+                        meta.payload_len = plen;
+                        pbuf = ptr::null_mut();
                     }
                     dref.reply = meta;
-                    set_nt_event(dref.completion_event);
+                    completion_event = dref.completion_event;
                     break;
                 }
                 d = dref.next;
             }
             LISTEN_LOCK.unlock();
+            if !pbuf.is_null() {
+                unsafe { free(pbuf.cast::<c_void>()) };
+            }
+            set_nt_event(completion_event);
         }
 
         if (unsafe { (*fds_ptr.add(count)).revents } & POLLIN) != 0 && pipe_rd >= 0 {
@@ -1315,7 +1316,7 @@ pub unsafe extern "C" fn icmp_get_reply(args: *mut c_void) -> NtStatus {
         return STATUS_INVALID_PARAMETER;
     }
     let params = unsafe { &mut *args.cast::<IcmpGetReplyParams>() };
-    let data = handle_get(params.handle);
+    let data = handle_take(params.handle);
     if data.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -1339,6 +1340,5 @@ pub unsafe extern "C" fn icmp_get_reply(args: *mut c_void) -> NtStatus {
     }
 
     unsafe { free_data(data) };
-    handle_free(params.handle);
     ret
 }

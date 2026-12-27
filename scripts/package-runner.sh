@@ -183,22 +183,22 @@ if [[ "${DOLPHIN_PROTON_NO_RUST_PE:-0}" != "1" ]]; then
     for pruned in \
         winsqlite3.dll \
         msi.dll msiexec.exe winemsibuilder.exe \
-        riched20.dll riched32.dll atiadlxx.dll \
+        riched32.dll atiadlxx.dll \
         dhtmled.ocx mscoree.dll fusion.dll \
         gameux.dll scrobj.dll activeds.dll \
         adsldp.dll ieproxy.dll wmp.dll \
         d3dcompiler_43.dll opcservices.dll mstask.dll \
         d3d11.dll d3d12.dll \
-        glu32.dll avifil32.dll wuapi.dll wshom.ocx \
+        glu32.dll wuapi.dll wshom.ocx \
         dx8vb.dll uianimation.dll qmgr.dll hlink.dll \
         wiaservc.dll explorerframe.dll msimtf.dll comsvcs.dll \
         netcfgx.dll directmanipulation.dll browseui.dll uiribbon.dll \
         inseng.dll dsuiext.dll dsquery.dll dispex.dll \
-        diasymreader.dll xolehlp.dll msftedit.dll mmcndmgr.dll \
+        diasymreader.dll xolehlp.dll mmcndmgr.dll \
         objsel.dll infosoft.dll mtxdm.dll windows.media.speech.dll \
         taskschd.dll unicows.dll appxdeploymentclient.dll \
         dsdmo.dll \
-        odbc32.dll winebth.sys bthprops.cpl; do
+        winebth.sys; do
         rm -f "$RUNNER_DIR/files/lib/wine/x86_64-windows/$pruned"
     done
     # Drop winebth.inf registration from wine.inf when winebth.sys is pruned

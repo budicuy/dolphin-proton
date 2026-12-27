@@ -52,9 +52,10 @@ Dokumen ini mencatat rencana bertahap untuk mengurangi, mem-reverse, dan menggan
   - Terverifikasi: `test_rust_unix.py` 3/3 OK, `cargo test` 48/48 OK, `clippy -D warnings` bersih, `packaging_smoke.sh` OK, `proton doctor` OK, load live `crypt32.dll`/`dnsapi.dll`, dan **5/5 smoke test game PASS** (`genshin,arknights,wuwa,endfield,nte`)
 - [x] **Gelombang 2B+3B (`ws2_32.so` + prune `odbc32`/`winebth`/`bthprops`):**
   - [x] `ws2_32.so` (`19.992 B → 12.328 B`, `-38,3%`, `DT_NEEDED: [libc.so.6]`): hapus `ntdll.so`, 5-entry `__wine_unix_call_funcs`/`wow64` penuh (`getaddrinfo`, `gethostbyaddr`, `gethostbyname`, `gethostname`, `getnameinfo`), randomized `byte_hash` via `getrandom`/`/dev/urandom`
-  - [x] Prune `odbc32.dll` (`126.976 B`), `odbc32.so` (`57.024 B`), `winebth.sys` (`139.264 B`), `winebth.so` (`55.240 B`), `bthprops.cpl` (`40.960 B`) + hapus entri `winebth.inf` di `wine.inf`
-  - Total runner Gelombang 2B+3B: **`127,69 MiB` (`133.889.828 B`)** unpacked / **`30,05 MiB` (`31.514.940 B`)** `.tar.zst` (hemat **`-581.544 B`** unpacked / **`-79.259 B`** zstd vs Cincin 3)
-  - Terverifikasi: `test_rust_pe.py` + `test_rust_unix.py` 14/14 OK, `cargo test` 48/48 OK, `clippy -D warnings` bersih, `packaging_smoke.sh` OK, `proton doctor` OK, load live `xinput1_3/1_4/9_1_0/uap` & `ws2_32`, dan **5/5 smoke test game PASS** (`genshin,arknights,wuwa,endfield,nte`)
+  - [x] Prune `odbc32.so` (`57.024 B`), `winebth.sys` (`139.264 B`), `winebth.so` (`55.240 B`) + hapus entri `winebth.inf` di `wine.inf`
+  - [x] Pemulihan dependensi game nyata yang ditemukan saat E2E 14 game: `bthprops.cpl` (CEF/`GMESDK.dll` di 14 game), `odbc32.dll` (`mfc140u.dll` di WuWa/PGR), `msftedit.dll` + `riched20.dll` (`KRSDK.dll` di WuWa — regresi Cincin 1/Wave 2), dan `avifil32.dll` (`opencv_world331.dll` di WuWa)
+  - Total runner Gelombang 2B+3B final: **`128,77 MiB` (`135.029.249 B`)** unpacked / **`30,23 MiB` (`31.699.838 B`)** `.tar.zst` (mencakup `+969 KiB` 4 DLL yang dipulihkan dari Cincin 1/Wave 2; komponen Wave 2B+3B sendiri menghemat `-413.437 B` unpacked vs Cincin 3)
+  - Terverifikasi: `test_rust_pe.py` + `test_rust_unix.py` 14/14 OK, `cargo test` 48/48 OK, `clippy -D warnings` bersih, `packaging_smoke.sh` OK, `proton doctor` OK, load live `xinput1_3/1_4/9_1_0/uap` & `ws2_32`, `KRSDK.dll` `rc=4`, dan **14/14 game terverifikasi PASS** (v2 12/14 + re-run `stella_sora` & `arknights` 2/2 PASS; 0 error `import_dll`/`load sdk dlls failed`/`xinput`/`ws2_32`/`unix_call`)
 - [ ] **Kandidat Unixlib lanjutan:**
   - `bcrypt.so` (`57 KiB`, gunakan crate RustCrypto) atau `nsiproxy.so` (`62 KiB`, netlink Linux)
   - `winepipewire.so` (`122 KiB`) / `winepulse.so` (`85 KiB`)

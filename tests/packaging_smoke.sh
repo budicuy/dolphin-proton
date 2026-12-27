@@ -83,6 +83,7 @@ touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/wuapi.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/winsqlite3.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/msi.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/riched20.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/msftedit.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/d3d11.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/d3d12.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/mscoree.dll"
@@ -240,6 +241,11 @@ for exe in dolphin-endfield-bridge.exe dolphin-silver-palace-bridge.exe dolphin-
     [[ -x "$RUNNER_DIR/files/bin/win32/$exe" ]] || { echo "ERROR: missing packaged bridge $exe"; exit 1; }
 done
 [[ ! -e "$RUNNER_DIR/files/lib/wine/x86_64-unix/opengl32.so" ]] || { echo "ERROR: x86_64-unix/opengl32.so should be pruned"; exit 1; }
+[[ -f "$RUNNER_DIR/files/lib/wine/x86_64-windows/odbc32.dll" ]] || { echo "ERROR: odbc32.dll must be kept (imported by mfc140u.dll in WuWa/PGR)"; exit 1; }
+[[ -f "$RUNNER_DIR/files/lib/wine/x86_64-windows/bthprops.cpl" ]] || { echo "ERROR: bthprops.cpl must be kept (imported by CEF/GMESDK in all 14 games)"; exit 1; }
+[[ -f "$RUNNER_DIR/files/lib/wine/x86_64-windows/riched20.dll" ]] || { echo "ERROR: riched20.dll must be kept (loaded by msftedit.dll for WuWa KRSDK)"; exit 1; }
+[[ -f "$RUNNER_DIR/files/lib/wine/x86_64-windows/msftedit.dll" ]] || { echo "ERROR: msftedit.dll must be kept (required by WuWa KRSDK)"; exit 1; }
+[[ -f "$RUNNER_DIR/files/lib/wine/x86_64-windows/avifil32.dll" ]] || { echo "ERROR: avifil32.dll must be kept (imported by WuWa opencv_world331.dll)"; exit 1; }
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-unix/crypt32.so")" == "rust-crypt32-so" ]] || { echo "ERROR: crypt32.so was not overridden by rust-unix"; exit 1; }
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-unix/dnsapi.so")" == "rust-dnsapi-so" ]] || { echo "ERROR: dnsapi.so was not overridden by rust-unix"; exit 1; }
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-unix/ws2_32.so")" == "rust-ws2_32-so" ]] || { echo "ERROR: ws2_32.so was not overridden by rust-unix"; exit 1; }
@@ -249,7 +255,7 @@ for dead_so in windows.media.speech.so kerberos.so netapi32.so winedmo.so avicap
         exit 1
     fi
 done
-for pruned in msi.dll riched20.dll d3d11.dll d3d12.dll mscoree.dll winsqlite3.dll glu32.dll avifil32.dll dx8vb.dll wuapi.dll dsdmo.dll odbc32.dll winebth.sys bthprops.cpl; do
+for pruned in msi.dll d3d11.dll d3d12.dll mscoree.dll winsqlite3.dll glu32.dll dx8vb.dll wuapi.dll dsdmo.dll winebth.sys; do
     if [[ -e "$RUNNER_DIR/files/lib/wine/x86_64-windows/$pruned" ]]; then
         echo "ERROR: pruned Wine module still present: files/lib/wine/x86_64-windows/$pruned"
         exit 1

@@ -1,8 +1,10 @@
 use dolphin_proton::config::{PrefixLayout, load_manifest, resolve_prefix_layout};
 use dolphin_proton::doctor::{CheckSeverity, run_doctor};
 use dolphin_proton::prefix::{
-    acquire_prefix_lock, ensure_game_drive_mapping, prefix_needs_wineboot,
-    prune_foreign_runner_symlinks, sync_prefix_dlls, sync_prefix_fonts,
+    acquire_prefix_lock, clone_prefix_from_template, ensure_game_drive_mapping,
+    fast_bootstrap_enabled, is_template_ready, mark_template_ready, prefix_needs_wineboot,
+    prune_foreign_runner_symlinks, resolve_prefix_template_dir, sync_prefix_dlls,
+    sync_prefix_fonts,
 };
 use dolphin_proton::runtime::{
     RuntimeEnv, apply_gstreamer_fallback_env, build_runtime_env_with_caps,
@@ -160,6 +162,112 @@ fn wine_to_unix_path(wine_path: &str) -> String {
     without_drive.replace('\\', "/")
 }
 
+fn run_wineboot_and_wait(
+    wine_bin: &Path,
+    wineserver_bin: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let boot_status = Command::new(wine_bin)
+        .args(["wineboot", "-u"])
+        .env_clear()
+        .envs(env)
+        .status()
+        .map_err(|err| format!("failed to run wineboot: {err}"))?;
+    if !boot_status.success() {
+        return Err(format!(
+            "wineboot -u exited with status {:?}",
+            boot_status.code()
+        ));
+    }
+
+    let wait_status = Command::new(wineserver_bin)
+        .arg("-w")
+        .env_clear()
+        .envs(env)
+        .status()
+        .map_err(|err| format!("failed to run wineserver -w after wineboot: {err}"))?;
+    if !wait_status.success() {
+        return Err(format!(
+            "wineserver -w after wineboot exited with status {:?}",
+            wait_status.code()
+        ));
+    }
+
+    Ok(())
+}
+
+fn ensure_golden_prefix_template(
+    runner_root: &Path,
+    template_dir: &Path,
+    manifest_version: &str,
+    rt: &RuntimeEnv,
+) -> Result<(), String> {
+    let lock_path = template_dir.with_extension("lock");
+    let _tmpl_lock = acquire_prefix_lock(&lock_path)?;
+    if is_template_ready(template_dir) {
+        return Ok(());
+    }
+
+    let parent = template_dir
+        .parent()
+        .ok_or_else(|| "template directory has no parent".to_string())?;
+    fs::create_dir_all(parent).map_err(|err| {
+        format!(
+            "failed to create template cache dir {}: {err}",
+            parent.display()
+        )
+    })?;
+
+    let file_name = template_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("template");
+    let staging_dir = parent.join(format!("{file_name}.building.{}", std::process::id()));
+    let _ = fs::remove_dir_all(&staging_dir);
+    fs::create_dir_all(&staging_dir).map_err(|err| {
+        format!(
+            "failed to create template staging dir {}: {err}",
+            staging_dir.display()
+        )
+    })?;
+
+    let tmpl_layout = PrefixLayout {
+        compat_data_dir: None,
+        wineprefix: staging_dir.clone(),
+        lock_file: lock_path.clone(),
+    };
+    let mut tmpl_env = rt.env.clone();
+    tmpl_env.insert(
+        "WINEPREFIX".to_string(),
+        staging_dir.to_string_lossy().into_owned(),
+    );
+
+    let build_res = (|| -> Result<(), String> {
+        sync_prefix_fonts(runner_root, &tmpl_layout)?;
+        run_wineboot_and_wait(&rt.wine_bin, &rt.wineserver_bin, &tmpl_env)?;
+        mark_template_ready(&staging_dir, manifest_version)?;
+        Ok(())
+    })();
+
+    if let Err(err) = build_res {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
+
+    if template_dir.exists() {
+        let _ = fs::remove_dir_all(template_dir);
+    }
+    fs::rename(&staging_dir, template_dir).map_err(|err| {
+        let _ = fs::remove_dir_all(&staging_dir);
+        format!(
+            "failed to finalize prefix template {}: {err}",
+            template_dir.display()
+        )
+    })?;
+
+    Ok(())
+}
+
 fn ensure_prefix_ready(
     runner_root: &Path,
     layout: &PrefixLayout,
@@ -168,47 +276,49 @@ fn ensure_prefix_ready(
 ) -> Result<(), String> {
     let _lock = acquire_prefix_lock(&layout.lock_file)?;
 
-    // Populate drive_c/windows/Fonts BEFORE wineboot -u so Wine registers the core
-    // TrueType fonts (tahoma, arial, segoeui, etc.) in the prefix registry on first
-    // boot and prevents Chromium/CEF/WebView2 infinite font-fallback recursion
-    // (`uisettings2_get_TextScaleFactor` stack overflow).
-    let fonts_linked = sync_prefix_fonts(runner_root, layout)?;
-    let needs_boot =
-        prefix_needs_wineboot(runner_root, layout, manifest_version) || fonts_linked > 0;
-
-    if needs_boot {
-        // Remove stale symlinks left behind by foreign Proton/Wine builds (e.g. GE-Proton)
-        // before wineboot so wineboot/explorer load our matching Wine binaries cleanly.
-        prune_foreign_runner_symlinks(runner_root, &layout.wineprefix)?;
-
-        let boot_status = Command::new(&rt.wine_bin)
-            .args(["wineboot", "-u"])
-            .env_clear()
-            .envs(&rt.env)
-            .status()
-            .map_err(|err| format!("failed to run wineboot: {err}"))?;
-        if !boot_status.success() {
-            return Err(format!(
-                "wineboot -u exited with status {:?}",
-                boot_status.code()
-            ));
-        }
-
-        let wait_status = Command::new(&rt.wineserver_bin)
-            .arg("-w")
-            .env_clear()
-            .envs(&rt.env)
-            .status()
-            .map_err(|err| format!("failed to run wineserver -w after wineboot: {err}"))?;
-        if !wait_status.success() {
-            return Err(format!(
-                "wineserver -w after wineboot exited with status {:?}",
-                wait_status.code()
-            ));
+    // Fast path: clone a fresh prefix from a cached golden template using CoW reflinks
+    // instead of running `wineboot -u` (~2.2s -> <100ms).
+    let is_fresh_prefix = !layout.wineprefix.join("system.reg").is_file();
+    let mut fast_bootstrapped = false;
+    if is_fresh_prefix && fast_bootstrap_enabled(&rt.env)
+        && let Some(template_dir) =
+            resolve_prefix_template_dir(runner_root, manifest_version, &rt.env)
+    {
+        match ensure_golden_prefix_template(runner_root, &template_dir, manifest_version, rt)
+            .and_then(|()| clone_prefix_from_template(&template_dir, &layout.wineprefix))
+        {
+            Ok(_) => {
+                // Ensure any host font aliases exist without re-triggering wineboot.
+                let _ = sync_prefix_fonts(runner_root, layout)?;
+                fast_bootstrapped = true;
+            }
+            Err(err) => {
+                eprintln!(
+                    "dolphin-proton: warning: fast prefix bootstrap failed ({err}); falling back to wineboot -u"
+                );
+                let _ = fs::remove_file(layout.wineprefix.join("system.reg"));
+            }
         }
     }
 
-    // Copy DX11/DX12 (and opt-in NVAPI) DLLs AFTER wineboot so wineboot cannot
+    if !fast_bootstrapped {
+        // Populate drive_c/windows/Fonts BEFORE wineboot -u so Wine registers the core
+        // TrueType fonts (tahoma, arial, segoeui, etc.) in the prefix registry on first
+        // boot and prevents Chromium/CEF/WebView2 infinite font-fallback recursion
+        // (`uisettings2_get_TextScaleFactor` stack overflow).
+        let fonts_linked = sync_prefix_fonts(runner_root, layout)?;
+        let needs_boot =
+            prefix_needs_wineboot(runner_root, layout, manifest_version) || fonts_linked > 0;
+
+        if needs_boot {
+            // Remove stale symlinks left behind by foreign Proton/Wine builds (e.g. GE-Proton)
+            // before wineboot so wineboot/explorer load our matching Wine binaries cleanly.
+            prune_foreign_runner_symlinks(runner_root, &layout.wineprefix)?;
+            run_wineboot_and_wait(&rt.wine_bin, &rt.wineserver_bin, &rt.env)?;
+        }
+    }
+
+    // Copy DX11/DX12 (and opt-in NVAPI) DLLs AFTER bootstrap so wineboot cannot
     // overwrite them with Wine builtin stubs, and stamp version only on success.
     let _report = sync_prefix_dlls(
         runner_root,

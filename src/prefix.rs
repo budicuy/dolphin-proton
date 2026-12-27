@@ -1,9 +1,11 @@
 use crate::config::PrefixLayout;
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 /// Linux `FICLONE` ioctl request code (`_IOW(0x94, 9, int)`).
 const FICLONE: libc::c_ulong = 0x4004_9409;
@@ -697,4 +699,214 @@ pub fn ensure_game_drive_mapping(wineprefix: &Path, exe: &Path) -> Result<Option
     }
 
     Ok(None)
+}
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(FNV_PRIME);
+    }
+}
+
+fn fnv1a_update_file_meta(hash: &mut u64, path: &Path) {
+    if let Ok(meta) = fs::metadata(path) {
+        fnv1a_update(hash, &meta.len().to_le_bytes());
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        fnv1a_update(hash, &mtime.to_le_bytes());
+    }
+}
+
+/// Returns whether the Rust golden-template fast prefix bootstrapper is enabled.
+///
+/// Defaults to `true`. Opt out with `DOLPHIN_PROTON_NO_FAST_BOOTSTRAP=1`.
+pub fn fast_bootstrap_enabled(host_env: &BTreeMap<String, String>) -> bool {
+    !host_env
+        .get("DOLPHIN_PROTON_NO_FAST_BOOTSTRAP")
+        .is_some_and(|v| v == "1")
+}
+
+/// Computes the golden prefix template directory for a given runner root and version.
+///
+/// Returns `None` when `files/share/wine/wine.inf` is absent (e.g. minimal test stub
+/// runners) or no cache directory can be resolved from the environment.
+pub fn resolve_prefix_template_dir(
+    runner_root: &Path,
+    manifest_version: &str,
+    host_env: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    let wine_inf = runner_root.join("files/share/wine/wine.inf");
+    if !wine_inf.is_file() {
+        return None;
+    }
+
+    let base_dir = host_env
+        .get("DOLPHIN_PROTON_PREFIX_CACHE_DIR")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            host_env
+                .get("XDG_CACHE_HOME")
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| PathBuf::from(s).join("dolphin-proton/prefix-templates"))
+        })
+        .or_else(|| {
+            host_env
+                .get("HOME")
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| PathBuf::from(s).join(".cache/dolphin-proton/prefix-templates"))
+        })?;
+
+    let canon_root = fs::canonicalize(runner_root).unwrap_or_else(|_| runner_root.to_path_buf());
+    let mut hash = FNV_OFFSET_BASIS;
+    fnv1a_update(&mut hash, manifest_version.as_bytes());
+    fnv1a_update(&mut hash, b"\0");
+    fnv1a_update(&mut hash, canon_root.to_string_lossy().as_bytes());
+    fnv1a_update(&mut hash, b"\0");
+    fnv1a_update_file_meta(&mut hash, &wine_inf);
+
+    // Track runner PE DLL inventory so any Wave/Rust-PE update invalidates stale templates.
+    let x64_dir = runner_root.join("files/lib/wine/x86_64-windows");
+    if let Ok(entries) = fs::read_dir(&x64_dir) {
+        let mut count: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata()
+                && meta.is_file()
+            {
+                count += 1;
+                total_bytes = total_bytes.wrapping_add(meta.len());
+            }
+        }
+        fnv1a_update(&mut hash, &count.to_le_bytes());
+        fnv1a_update(&mut hash, &total_bytes.to_le_bytes());
+    }
+    for key_dll in ["msxml3.dll", "wined3d.dll", "msisip.dll"] {
+        fnv1a_update_file_meta(&mut hash, &x64_dir.join(key_dll));
+    }
+
+    Some(base_dir.join(format!("{manifest_version}-{hash:016x}")))
+}
+
+/// Returns true if `template_dir` holds a completed, verified golden Wine prefix.
+pub fn is_template_ready(template_dir: &Path) -> bool {
+    template_dir.join(".template-ready").is_file()
+        && template_dir.join("system.reg").is_file()
+        && template_dir.join("dosdevices/c:").symlink_metadata().is_ok()
+}
+
+/// Marks a staging/golden prefix template as ready for CoW cloning.
+pub fn mark_template_ready(template_dir: &Path, runner_version: &str) -> Result<(), String> {
+    let content = format!("{runner_version}\n");
+    write_file_atomic(&template_dir.join(".template-ready"), content.as_bytes())
+}
+
+fn should_skip_template_root_entry(name: &str) -> bool {
+    name == ".template-ready"
+        || name == ".dolphin-proton-version"
+        || name.ends_with(".lock")
+        || name.contains(".tmp.")
+}
+
+fn clone_dir_recursive(src_dir: &Path, dst_dir: &Path, is_root: bool) -> Result<usize, String> {
+    fs::create_dir_all(dst_dir).map_err(|err| {
+        format!(
+            "failed to create cloned prefix dir {}: {err}",
+            dst_dir.display()
+        )
+    })?;
+
+    if let Ok(meta) = fs::metadata(src_dir) {
+        let perms = fs::Permissions::from_mode(meta.permissions().mode() & 0o777);
+        let _ = fs::set_permissions(dst_dir, perms);
+    }
+
+    let entries = fs::read_dir(src_dir).map_err(|err| {
+        format!(
+            "failed to read template dir {}: {err}",
+            src_dir.display()
+        )
+    })?;
+
+    let mut cloned = 0usize;
+    let mut defer_system_reg: Option<(PathBuf, PathBuf)> = None;
+
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            format!(
+                "failed to iterate template dir {}: {err}",
+                src_dir.display()
+            )
+        })?;
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+        if is_root && should_skip_template_root_entry(&name_str) {
+            continue;
+        }
+
+        let src_path = entry.path();
+        let dst_path = dst_dir.join(&file_name);
+        if is_root && name_str == "system.reg" {
+            defer_system_reg = Some((src_path, dst_path));
+            continue;
+        }
+
+        let meta = fs::symlink_metadata(&src_path).map_err(|err| {
+            format!("failed to stat template entry {}: {err}", src_path.display())
+        })?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            let target = fs::read_link(&src_path).map_err(|err| {
+                format!(
+                    "failed to read template symlink {}: {err}",
+                    src_path.display()
+                )
+            })?;
+            remove_existing_if_present(&dst_path)?;
+            std::os::unix::fs::symlink(&target, &dst_path).map_err(|err| {
+                format!(
+                    "failed to create cloned symlink {} -> {}: {err}",
+                    dst_path.display(),
+                    target.display()
+                )
+            })?;
+            cloned += 1;
+        } else if ft.is_dir() {
+            cloned += clone_dir_recursive(&src_path, &dst_path, false)?;
+        } else if ft.is_file() {
+            reflink_or_copy(&src_path, &dst_path)?;
+            cloned += 1;
+        }
+    }
+
+    // Clone `system.reg` last so an interrupted clone never looks initialized.
+    if let Some((src_reg, dst_reg)) = defer_system_reg {
+        reflink_or_copy(&src_reg, &dst_reg)?;
+        cloned += 1;
+    }
+
+    Ok(cloned)
+}
+
+/// Clones a golden Wine prefix template into `target_wineprefix` using `FICLONE`
+/// zero-copy CoW reflinks where supported (falling back to buffered copy).
+///
+/// Writes `system.reg` last and removes any partial `system.reg` on error so a
+/// failed clone safely falls back to `wineboot -u`.
+pub fn clone_prefix_from_template(
+    template_dir: &Path,
+    target_wineprefix: &Path,
+) -> Result<usize, String> {
+    let result = clone_dir_recursive(template_dir, target_wineprefix, true);
+    if result.is_err() {
+        let _ = fs::remove_file(target_wineprefix.join("system.reg"));
+    }
+    result
 }

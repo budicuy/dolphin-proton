@@ -117,5 +117,42 @@ class PruneWow64Tests(unittest.TestCase):
             self.assertEqual(missing, ["foo.dll"])
 
 
+class ShrinkShell32IconsTests(unittest.TestCase):
+    def test_minimal_ico_header_and_size(self) -> None:
+        mod = _load_script("shrink_shell32_icons", "shrink-shell32-icons.py")
+        ico = mod.make_minimal_ico()
+        self.assertEqual(len(ico), 198)
+        self.assertEqual(ico[:6], b"\x00\x00\x01\x00\x01\x00")
+        self.assertEqual(ico[6], 16)
+        self.assertEqual(ico[7], 16)
+        self.assertEqual(struct.unpack_from("<II", ico, 14), (176, 22))
+        bi_size, bi_w, bi_h, bi_planes, bi_bpp = struct.unpack_from("<IiiHH", ico, 22)
+        self.assertEqual((bi_size, bi_w, bi_h, bi_planes, bi_bpp), (40, 16, 32, 1, 1))
+
+    def test_shrink_replaces_only_ico_and_preserves_other_assets(self) -> None:
+        mod = _load_script("shrink_shell32_icons", "shrink-shell32-icons.py")
+        with tempfile.TemporaryDirectory() as td:
+            res_dir = Path(td)
+            (res_dir / "a.ico").write_bytes(b"\x00" * 2048)
+            (res_dir / "b.ico").write_bytes(b"\x00" * 4096)
+            (res_dir / "c.svg").write_bytes(b"<svg/>")
+            (res_dir / "d.bmp").write_bytes(b"BM")
+
+            stats = mod.shrink_shell32_icons(res_dir)
+            self.assertEqual(stats["count"], 2)
+            self.assertEqual(stats["before_bytes"], 6144)
+            self.assertEqual(stats["after_bytes"], 396)
+            self.assertEqual((res_dir / "a.ico").stat().st_size, 198)
+            self.assertEqual((res_dir / "b.ico").stat().st_size, 198)
+            self.assertEqual((res_dir / "c.svg").read_bytes(), b"<svg/>")
+            self.assertEqual((res_dir / "d.bmp").read_bytes(), b"BM")
+
+    def test_shrink_rejects_empty_dir(self) -> None:
+        mod = _load_script("shrink_shell32_icons", "shrink-shell32-icons.py")
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ValueError):
+                mod.shrink_shell32_icons(Path(td))
+
+
 if __name__ == "__main__":
     unittest.main()

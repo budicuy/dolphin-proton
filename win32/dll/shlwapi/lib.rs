@@ -1,8 +1,9 @@
 //! `#![no_std]` Wine-builtin `shlwapi.dll` for Dolphin Proton.
 //!
 //! Exports all 851 Win64 symbols matching baseline `shlwapi.dll` (incl. 488 active
-//! `NONAME` ordinals and 449 zero-code PE forwarders: 217 existing + 213 `kernelbase.*`
-//! + 19 `shcore.*`) with zero `ucrtbase` / `msvcrt` dependency.
+//! `NONAME` ordinals, 217 zero-code PE forwarders, and 232 6-byte IAT `jmp` thunks
+//! for Wine `-import` ABI: 213 `kernelbase.*` + 19 `shcore.*`) with zero
+//! `ucrtbase` / `msvcrt` dependency.
 
 #![no_std]
 #![cfg_attr(not(test), no_main)]
@@ -357,20 +358,6 @@ pub(crate) fn is_int_resource_w(p: *const u16) -> bool {
     (p as usize) >> 16 == 0
 }
 
-pub(crate) unsafe fn copy_ascii_to_u8(dst: *mut u8, cap: usize, src: &[u8]) -> usize {
-    if dst.is_null() || cap == 0 {
-        return 0;
-    }
-    let n = if src.len() < cap { src.len() } else { cap - 1 };
-    let mut i = 0;
-    while i < n {
-        unsafe { *dst.add(i) = src[i] };
-        i += 1;
-    }
-    unsafe { *dst.add(n) = 0 };
-    n
-}
-
 pub(crate) unsafe fn copy_ascii_to_u16(dst: *mut u16, cap: usize, src: &[u8]) -> usize {
     if dst.is_null() || cap == 0 {
         return 0;
@@ -394,24 +381,6 @@ pub(crate) unsafe fn copy_u16_bounded(dst: *mut u16, cap: usize, src: *const u16
         return 0;
     }
     let n = unsafe { w_strlen_bounded(src, cap - 1) };
-    let mut i = 0;
-    while i < n {
-        unsafe { *dst.add(i) = *src.add(i) };
-        i += 1;
-    }
-    unsafe { *dst.add(n) = 0 };
-    n
-}
-
-pub(crate) unsafe fn copy_u8_bounded(dst: *mut u8, cap: usize, src: *const u8) -> usize {
-    if dst.is_null() || cap == 0 {
-        return 0;
-    }
-    if src.is_null() {
-        unsafe { *dst = 0 };
-        return 0;
-    }
-    let n = unsafe { c_strlen_bounded(src, cap - 1) };
     let mut i = 0;
     while i < n {
         unsafe { *dst.add(i) = *src.add(i) };

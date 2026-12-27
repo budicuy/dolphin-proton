@@ -137,11 +137,11 @@
 ### 3. Empty `RVA=0x0` Ordinal Slots
 - Baseline `wldap32.dll` (`324` slots = `245` active + `79` `RVA=0x0` gaps) and `propsys.dll` (`420` slots = `208` active incl. `21` `NONAME` + `212` `RVA=0x0` gaps) match Rust outputs 1:1. `_parse_exports` in `tests/test_rust_pe.py` filters empty `RVA=0x0` slots.
 
-### 4. Deferred Non-Blocking Minor Cleanups
-- `win32/dll/shlwapi/lib.rs`: stale doc comment ("449 forwarders") and 2 `dead_code` warnings (`copy_ascii_to_u8`, `copy_u8_bounded`).
-- `win32/dll/nsi/lib.rs`: minor `unused_unsafe` / `private_interfaces` compiler warnings.
-- `scripts/trim-wine-share.py`: optional cleanup for harmless `wine.inf` `[ColorFiles]` `mscms.dll,-1` `copy error 1812` in `bootstrap.log`.
-- `win32/dll/bcrypt/`: stack-secret zeroization and `PSEUDO_ALGORITHMS` magic check (bundle with Fase 2B `bcrypt.so` RustCrypto).
+### 4. Minor Cleanups (Resolved Post-Merge) & Remaining Deferred Items
+- **Resolved:** `win32/dll/shlwapi/lib.rs` stale doc comment and 2 `dead_code` warnings (`copy_ascii_to_u8`, `copy_u8_bounded`) cleaned up.
+- **Resolved:** `win32/dll/nsi/lib.rs` 2 `unused_unsafe` and 11 `private_interfaces` warnings eliminated (`0` compiler warnings across all 62 Rust PE64 targets).
+- **Resolved:** `scripts/trim-wine-share.py` now prunes `mscms.dll,-1` inside `[ColorFiles]` only (preserving `[FakeDlls]`), eliminating harmless `setupapi` `copy error 1812` in `bootstrap.log`.
+- **Deferred:** `win32/dll/bcrypt/` stack-secret zeroization and `PSEUDO_ALGORITHMS` magic check (bundle with Fase 2B `bcrypt.so` RustCrypto).
 - Seed generation note: harmless `00d4:err:wintrust:DllRegisterServer Failed to acquire cryptographic context: 2148073495` observed during `generate-prefix-seed.py` (no impact on 5-minute gameplay).
 
 ---

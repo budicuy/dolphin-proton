@@ -52,7 +52,7 @@ static NSI_PATH: [u16; 8] = [
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct NpiModuleId {
+pub struct NpiModuleId {
     length: u16,
     _pad: u16,
     module_type: u32,
@@ -101,7 +101,7 @@ struct NsiproxyRequestNotification {
 }
 
 #[repr(C)]
-struct NsiEnumerateAllEx {
+pub struct NsiEnumerateAllEx {
     unknown: [*mut c_void; 2],
     module: *const NpiModuleId,
     table: usize,
@@ -119,7 +119,7 @@ struct NsiEnumerateAllEx {
 }
 
 #[repr(C)]
-struct NsiGetAllParametersEx {
+pub struct NsiGetAllParametersEx {
     unknown: [*mut c_void; 2],
     module: *const NpiModuleId,
     table: usize,
@@ -136,7 +136,7 @@ struct NsiGetAllParametersEx {
 }
 
 #[repr(C)]
-struct NsiGetParameterEx {
+pub struct NsiGetParameterEx {
     unknown: [*mut c_void; 2],
     module: *const NpiModuleId,
     table: usize,
@@ -151,7 +151,7 @@ struct NsiGetParameterEx {
 }
 
 #[repr(C)]
-struct NsiRequestChangeNotificationEx {
+pub struct NsiRequestChangeNotificationEx {
     unk: u32,
     module: *const NpiModuleId,
     table: usize,
@@ -160,7 +160,7 @@ struct NsiRequestChangeNotificationEx {
 }
 
 #[repr(C)]
-struct Overlapped {
+pub struct Overlapped {
     internal: usize,
     internal_high: usize,
     offset: u32,
@@ -362,14 +362,12 @@ pub unsafe extern "system" fn NsiAllocateAndGetTable(
         if err != ERROR_MORE_DATA {
             break;
         }
-        unsafe {
-            NsiFreeTable(
-                data[0] as *mut c_void,
-                data[1] as *mut c_void,
-                data[2] as *mut c_void,
-                data[3] as *mut c_void,
-            );
-        }
+        NsiFreeTable(
+            data[0] as *mut c_void,
+            data[1] as *mut c_void,
+            data[2] as *mut c_void,
+            data[3] as *mut c_void,
+        );
         data = [ptr::null_mut(); 4];
 
         err = unsafe {
@@ -415,14 +413,12 @@ pub unsafe extern "system" fn NsiAllocateAndGetTable(
             }
         }
     } else {
-        unsafe {
-            NsiFreeTable(
-                data[0] as *mut c_void,
-                data[1] as *mut c_void,
-                data[2] as *mut c_void,
-                data[3] as *mut c_void,
-            );
-        }
+        NsiFreeTable(
+            data[0] as *mut c_void,
+            data[1] as *mut c_void,
+            data[2] as *mut c_void,
+            data[3] as *mut c_void,
+        );
     }
     err
 }

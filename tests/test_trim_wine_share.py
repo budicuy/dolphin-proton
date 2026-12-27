@@ -192,6 +192,35 @@ class TrimWineShareTests(unittest.TestCase):
             for dead in ("scardsvr", "Winmgmt", "wuauserv", "aspnet_regiis.exe", "regedit.exe", "dpnhupnp.dll", "iyuv_32.dll"):
                 self.assertNotIn(dead, out)
 
+    def test_trim_strips_mscms_colorfiles_only(self) -> None:
+        mod = _load_module()
+        with tempfile.TemporaryDirectory() as td:
+            share = Path(td) / "share" / "wine"
+            share.mkdir(parents=True)
+            inf_lines = [
+                "[ColorFiles]",
+                'srgb color space profile.icm,"@%11%\\mscms.dll,-1"',
+                'keep.icm,"@%11%\\other.dll,-1"',
+                "[FakeDlls]",
+                "11,,mscms.dll,-",
+            ]
+            (share / "wine.inf").write_bytes(("\r\n".join(inf_lines) + "\r\n").encode("utf-8"))
+
+            first = mod.trim_wine_share(share)
+            self.assertEqual(first["inf_lines_removed"], 1)
+
+            raw = (share / "wine.inf").read_bytes()
+            self.assertIn(b"\r\n", raw)
+            self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
+
+            text = raw.decode("utf-8")
+            self.assertNotIn("srgb color space profile.icm", text)
+            self.assertIn('keep.icm,"@%11%\\other.dll,-1"', text)
+            self.assertIn("11,,mscms.dll,-", text)
+
+            second = mod.trim_wine_share(share)
+            self.assertEqual(second["inf_lines_removed"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

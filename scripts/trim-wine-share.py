@@ -49,6 +49,9 @@ REMOVE_INF_REFS: frozenset[str] = frozenset(
         "cryptext.dll",
     }
 )
+# Rust mscms.dll intentionally omits .rsrc; prune the [ColorFiles] reference so
+# setupapi stops logging harmless copy error 1812 on bootstrap.
+REMOVE_COLOR_REFS: frozenset[str] = frozenset({"mscms.dll"})
 
 _SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
 _TOKEN_SPLIT_RE = re.compile(r"[/\\\s\"'=,;:|()]+")
@@ -59,6 +62,7 @@ def _section_matches_cleanup(section_name: str) -> bool:
     if low in {
         "fonts",
         "winmdfiles",
+        "colorfiles",
         "nlsfiles",
         "registerdllssection",
         "inffiles",
@@ -88,6 +92,7 @@ def _sync_wine_inf(
     wine_inf: Path,
     fonts_lower: set[str],
     winmd_lower: set[str],
+    color_refs_lower: set[str],
     inf_refs_lower: set[str],
     dry_run: bool,
 ) -> int:
@@ -115,6 +120,8 @@ def _sync_wine_inf(
                 targets = fonts_lower | inf_refs_lower
             elif sec_low == "winmdfiles":
                 targets = winmd_lower | inf_refs_lower
+            elif sec_low == "colorfiles":
+                targets = color_refs_lower | inf_refs_lower
             else:
                 targets = inf_refs_lower
 
@@ -153,6 +160,7 @@ def trim_wine_share(
     share_wine_dir: Path,
     remove_fonts: frozenset[str] = REMOVE_FONTS,
     remove_winmd: frozenset[str] = REMOVE_WINMD,
+    remove_color_refs: frozenset[str] = REMOVE_COLOR_REFS,
     remove_inf_refs: frozenset[str] = REMOVE_INF_REFS,
     dry_run: bool = False,
 ) -> dict[str, int]:
@@ -163,6 +171,7 @@ def trim_wine_share(
 
     fonts_lower = {n.lower() for n in remove_fonts}
     winmd_lower = {n.lower() for n in remove_winmd}
+    color_refs_lower = {n.lower() for n in remove_color_refs}
     inf_refs_lower = {n.lower() for n in remove_inf_refs}
 
     fonts_removed, fonts_freed = _remove_files_in_dir(
@@ -175,6 +184,7 @@ def trim_wine_share(
         wine_inf,
         fonts_lower=fonts_lower,
         winmd_lower=winmd_lower,
+        color_refs_lower=color_refs_lower,
         inf_refs_lower=inf_refs_lower,
         dry_run=dry_run,
     )

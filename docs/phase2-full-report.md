@@ -1,6 +1,6 @@
 # Dolphin Proton — Fase 2 Full Completion & Audit Report
 
-- **Branch:** `exp/phase2-rust-unixlib` (`495e3f4..4b9cc32`, awaiting merge approval into `feat/deep-trim-size-optimization`)
+- **Branch:** `feat/deep-trim-size-optimization` (`495e3f4..0103daf`, merged cleanly from `exp/phase2-rust-unixlib`)
 - **Date:** `2026-12-28`
 - **Base (`main` untouched):** `b7fe999`
 - **Baseline Reference (C Wine Unixlibs):** `/home/budicuy/Dokumen/PROJEK/PROJEK/dolphin-proton/dist/dolphin-proton-0.3.0` (`mtime=1798366268`)

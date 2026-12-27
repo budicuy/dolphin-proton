@@ -10,7 +10,7 @@
 
 ---
 
-## Posisi Baseline Saat Ini (`exp/phase2-rust-unixlib` @ `4b9cc32`, pasca Fase 2 Selesai — menunggu merge)
+## Posisi Baseline Saat Ini (`feat/deep-trim-size-optimization` @ `0103daf`, pasca Fase 2 Selesai)
 
 ### Sudah 100% Native Rust / Non-Wine (Selesai)
 - [x] `proton` CLI runner (`target/release/dolphin-proton`), cold prefix bootstrapper (`seed.bin.zlib`, `316,9 KiB` / `324,458 B`, default `DOLPHIN_PROTON_GENERATE_SEED=1`, 0 panggilan `wineboot.exe`)

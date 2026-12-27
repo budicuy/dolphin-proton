@@ -103,6 +103,63 @@ class _QueryParams(ctypes.Structure):
     ]
 
 
+class _WsGetAddrInfoParams(ctypes.Structure):
+    _fields_ = [
+        ("node", ctypes.c_char_p),
+        ("service", ctypes.c_char_p),
+        ("hints", ctypes.c_void_p),
+        ("info", ctypes.c_void_p),
+        ("size", ctypes.POINTER(ctypes.c_uint32)),
+    ]
+
+
+class _WsGetHostByAddrParams(ctypes.Structure):
+    _fields_ = [
+        ("addr", ctypes.c_void_p),
+        ("len", ctypes.c_int32),
+        ("family", ctypes.c_int32),
+        ("host", ctypes.c_void_p),
+        ("size", ctypes.POINTER(ctypes.c_uint32)),
+    ]
+
+
+class _WsGetHostByNameParams(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char_p),
+        ("host", ctypes.c_void_p),
+        ("size", ctypes.POINTER(ctypes.c_uint32)),
+    ]
+
+
+class _WsGetHostNameParams(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_void_p),
+        ("size", ctypes.c_uint32),
+    ]
+
+
+class _WsGetNameInfoParams(ctypes.Structure):
+    _fields_ = [
+        ("addr", ctypes.c_void_p),
+        ("addr_len", ctypes.c_int32),
+        ("host", ctypes.c_void_p),
+        ("host_len", ctypes.c_uint32),
+        ("serv", ctypes.c_void_p),
+        ("serv_len", ctypes.c_uint32),
+        ("flags", ctypes.c_int32),
+    ]
+
+
+class _Wow64GetAddrInfoParams(ctypes.Structure):
+    _fields_ = [
+        ("node", ctypes.c_uint32),
+        ("service", ctypes.c_uint32),
+        ("hints", ctypes.c_uint32),
+        ("info", ctypes.c_uint32),
+        ("size", ctypes.c_uint32),
+    ]
+
+
 UNIX_ENTRY = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
 
 
@@ -292,6 +349,78 @@ class TestRustUnixBuildAndAbi(unittest.TestCase):
         self.assertEqual(wow_funcs[0](None), 0)
         self.assertEqual(wow_funcs[1](None), 9852)
         self.assertEqual(wow_funcs[3](None), 9004)
+
+    def test_ws2_32_live_unixlib_abi(self) -> None:
+        lib = ctypes.CDLL(str(self.built["ws2_32"]))
+        funcs = load_entry_table(lib, "__wine_unix_call_funcs", 5)
+        wow_funcs = load_entry_table(lib, "__wine_unix_call_wow64_funcs", 5)
+
+        # gethostname
+        hbuf = ctypes.create_string_buffer(256)
+        self.assertEqual(funcs[3](ctypes.byref(_WsGetHostNameParams(ctypes.cast(hbuf, ctypes.c_void_p), 256))), 0)
+        self.assertGreater(len(hbuf.value), 0)
+
+        # getaddrinfo probe + fill for 127.0.0.1:80
+        sz = ctypes.c_uint32(0)
+        self.assertEqual(
+            funcs[0](ctypes.byref(_WsGetAddrInfoParams(b"127.0.0.1", b"80", None, None, ctypes.pointer(sz)))),
+            122,  # ERROR_INSUFFICIENT_BUFFER
+        )
+        self.assertGreaterEqual(sz.value, 48 + 16)
+        aibuf = ctypes.create_string_buffer(sz.value)
+        self.assertEqual(
+            funcs[0](ctypes.byref(_WsGetAddrInfoParams(b"127.0.0.1", b"80", None, ctypes.cast(aibuf, ctypes.c_void_p), ctypes.pointer(sz)))),
+            0,
+        )
+        ai_raw = aibuf.raw
+        self.assertEqual(int.from_bytes(ai_raw[4:8], "little"), 2)  # WS_AF_INET
+        addr_ptr = int.from_bytes(ai_raw[32:40], "little")
+        self.assertNotEqual(addr_ptr, 0)
+        sa = ctypes.string_at(addr_ptr, 16)
+        self.assertEqual(int.from_bytes(sa[0:2], "little"), 2)
+        self.assertEqual(int.from_bytes(sa[2:4], "big"), 80)
+        self.assertEqual(sa[4:8], bytes([127, 0, 0, 1]))
+
+        # getnameinfo numeric host + numeric serv (WS_NI_NUMERICHOST=0x02 | WS_NI_NUMERICSERV=0x08)
+        ni_host = ctypes.create_string_buffer(64)
+        ni_serv = ctypes.create_string_buffer(16)
+        sa_buf = ctypes.create_string_buffer(sa, 16)
+        self.assertEqual(
+            funcs[4](ctypes.byref(_WsGetNameInfoParams(
+                ctypes.cast(sa_buf, ctypes.c_void_p), 16,
+                ctypes.cast(ni_host, ctypes.c_void_p), 64,
+                ctypes.cast(ni_serv, ctypes.c_void_p), 16,
+                0x0A,
+            ))),
+            0,
+        )
+        self.assertEqual(ni_host.value, b"127.0.0.1")
+        self.assertEqual(ni_serv.value, b"80")
+
+        # gethostbyname localhost
+        hsz = ctypes.c_uint32(0)
+        st = funcs[2](ctypes.byref(_WsGetHostByNameParams(b"localhost", None, ctypes.pointer(hsz))))
+        self.assertEqual(st, 122)
+        self.assertGreater(hsz.value, 32)
+        hebuf = ctypes.create_string_buffer(hsz.value)
+        self.assertEqual(
+            funcs[2](ctypes.byref(_WsGetHostByNameParams(b"localhost", ctypes.cast(hebuf, ctypes.c_void_p), ctypes.pointer(hsz)))),
+            0,
+        )
+        self.assertEqual(int.from_bytes(hebuf.raw[16:18], "little"), 2)  # WS_AF_INET
+
+        # gethostbyaddr with magic loopback [127, 12, 34, 56]
+        magic = ctypes.create_string_buffer(bytes([127, 12, 34, 56]), 4)
+        msz = ctypes.c_uint32(0)
+        mst = funcs[1](ctypes.byref(_WsGetHostByAddrParams(ctypes.cast(magic, ctypes.c_void_p), 4, 2, None, ctypes.pointer(msz))))
+        self.assertIn(mst, (122, 11001, 11004))
+
+        # WoW64 null safety
+        self.assertEqual(wow_funcs[0](None), 11003)
+        self.assertEqual(wow_funcs[1](None), 10014)
+        self.assertEqual(wow_funcs[2](None), 10014)
+        self.assertEqual(wow_funcs[3](None), 10014)
+        self.assertEqual(wow_funcs[4](None), 11003)
 
 
 if __name__ == "__main__":

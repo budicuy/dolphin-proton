@@ -39,6 +39,13 @@ TARGETS: dict[str, UnixTarget] = {
         expected_funcs=4,
         expected_wow64_funcs=4,
     ),
+    "ws2_32": UnixTarget(
+        name="ws2_32",
+        source="unix/ws2_32/lib.rs",
+        output_name="ws2_32.so",
+        expected_funcs=5,
+        expected_wow64_funcs=5,
+    ),
 }
 
 

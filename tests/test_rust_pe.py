@@ -295,6 +295,56 @@ class RustPeTests(unittest.TestCase):
             },
         )
 
+    def test_xinput1_3_1_4_uap_dlls_exports_and_imports(self) -> None:
+        expected_specs = {
+            "xinput1_3.dll": {
+                2: "XInputGetState",
+                3: "XInputSetState",
+                4: "XInputGetCapabilities",
+                5: "XInputEnable",
+                6: "XInputGetDSoundAudioDeviceGuids",
+                7: "XInputGetBatteryInformation",
+                8: "XInputGetKeystroke",
+                100: "XInputGetStateEx",
+            },
+            "xinput1_4.dll": {
+                2: "XInputGetState",
+                3: "XInputSetState",
+                4: "XInputGetCapabilities",
+                5: "XInputEnable",
+                7: "XInputGetBatteryInformation",
+                8: "XInputGetKeystroke",
+                10: "XInputGetAudioDeviceIds",
+                100: "XInputGetStateEx",
+                108: "XInputGetCapabilitiesEx",
+            },
+            "xinputuap.dll": {
+                2: "XInputEnable",
+                3: "XInputGetAudioDeviceIds",
+                4: "XInputGetBatteryInformation",
+                5: "XInputGetCapabilities",
+                6: "XInputGetKeystroke",
+                7: "XInputGetState",
+                8: "XInputSetState",
+            },
+        }
+        allowed_dlls = {"kernel32.dll", "hid.dll", "setupapi.dll", "advapi32.dll", "user32.dll"}
+        for dll_name, expected_by_ord in expected_specs.items():
+            with self.subTest(dll=dll_name):
+                path = self.out_dir / dll_name
+                self.assertTrue(path.is_file(), f"missing {dll_name}")
+                self.assertLess(path.stat().st_size, 64 * 1024)
+                machine, opt_magic, pe_off, sig = _parse_pe_header(path)
+                self.assertEqual((machine, opt_magic, sig), (0x8664, 0x020B, WINE_BUILTIN_SIG))
+                self.assertGreaterEqual(pe_off, 0x60)
+                imports = _parse_imports(self.readobj, path)
+                self.assertTrue(set(imports.keys()).issubset(allowed_dlls), imports.keys())
+                self.assertNotIn("ucrtbase.dll", imports)
+                self.assertNotIn("msvcrt.dll", imports)
+                self.assertNotIn("ntdll.dll", imports)
+                exports = _parse_exports(self.readobj, path)
+                self.assertEqual({o: n for o, n, _ in exports}, expected_by_ord)
+
     def test_migrated_win32_bridges(self) -> None:
         for exe, expected_dlls in (
             ("dolphin-endfield-bridge.exe", {"kernel32.dll"}),
@@ -324,6 +374,9 @@ class RustPeTests(unittest.TestCase):
                 ("l3codecx.ax", 3),
                 ("version.dll", 16),
                 ("xinput9_1_0.dll", 4),
+                ("xinput1_3.dll", 8),
+                ("xinput1_4.dll", 9),
+                ("xinputuap.dll", 7),
                 ("mfwmaaec.dll", 4),
                 ("wmvdecod.dll", 4),
                 ("wmadmod.dll", 4),

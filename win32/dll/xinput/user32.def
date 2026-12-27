@@ -1,0 +1,12 @@
+LIBRARY user32.dll
+EXPORTS
+    RegisterClassExW
+    UnregisterClassW
+    CreateWindowExW
+    DestroyWindow
+    DefWindowProcW
+    RegisterDeviceNotificationW
+    UnregisterDeviceNotification
+    PeekMessageW
+    DispatchMessageW
+    MsgWaitForMultipleObjectsEx

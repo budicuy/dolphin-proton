@@ -27,7 +27,7 @@ Dokumen ini mencatat rencana bertahap untuk mengurangi, mem-reverse, dan menggan
 - [x] **Rewrite fungsional nyata DLL Win32 pertama di `#![no_std]` Rust:**
   - [x] `version.dll` (`36 KiB → 2,0 KiB`, 14 forwarder `kernelbase`/`kernel32` + `VerInstallFileA`/`W` Rust)
   - [x] `xinput9_1_0.dll` (`36 KiB → 3,5 KiB`, port penuh `dlls/xinput9_1_0/main.c` via `InitOnceExecuteOnce` → `xinput1_4.dll`)
-  - [ ] `xinput1_3.dll` / `xinput1_4.dll` (gamepad HID/evdev backend)
+  - [x] `xinput1_3.dll` (`65.536 B → 15.360 B`, `-76,6%`), `xinput1_4.dll` (`69.632 B → 15.872 B`, `-77,2%`), & `xinputuap.dll` (`65.536 B → 15.360 B`, `-76,6%`) — port penuh HID/winexinput thread, haptics rumble/buzz, Steam Input slot pinning, overlay suppression, registry override, & `XInputGetKeystroke` di `#![no_std]` Rust (`win32/dll/xinput/lib.rs`, 0 import CRT)
   - [ ] `bcrypt.dll` (cryptography API)
   - [ ] `shlwapi.dll` (string/path helpers)
   - [ ] Subset fungsi game dari `shell32.dll` (`SHGetKnownFolderPath`, `CommandLineToArgvW`, `ShellExecuteW`, dll.)
@@ -50,6 +50,11 @@ Dokumen ini mencatat rencana bertahap untuk mengurangi, mem-reverse, dan menggan
   - `windows.media.speech.so`, `kerberos.so`, `netapi32.so`, `winedmo.so`, `avicap32.so`, `opencl.so`
   - Total runner Cincin 3: **`128,24 MiB` (`134.471.372 B`)** unpacked / **`30,13 MiB` (`31.594.199 B`)** `.tar.zst` (hemat `-53.965 B` unpacked / `-5.735 B` zstd vs Cincin 2)
   - Terverifikasi: `test_rust_unix.py` 3/3 OK, `cargo test` 48/48 OK, `clippy -D warnings` bersih, `packaging_smoke.sh` OK, `proton doctor` OK, load live `crypt32.dll`/`dnsapi.dll`, dan **5/5 smoke test game PASS** (`genshin,arknights,wuwa,endfield,nte`)
+- [x] **Gelombang 2B+3B (`ws2_32.so` + prune `odbc32`/`winebth`/`bthprops`):**
+  - [x] `ws2_32.so` (`19.992 B → 12.328 B`, `-38,3%`, `DT_NEEDED: [libc.so.6]`): hapus `ntdll.so`, 5-entry `__wine_unix_call_funcs`/`wow64` penuh (`getaddrinfo`, `gethostbyaddr`, `gethostbyname`, `gethostname`, `getnameinfo`), randomized `byte_hash` via `getrandom`/`/dev/urandom`
+  - [x] Prune `odbc32.dll` (`126.976 B`), `odbc32.so` (`57.024 B`), `winebth.sys` (`139.264 B`), `winebth.so` (`55.240 B`), `bthprops.cpl` (`40.960 B`) + hapus entri `winebth.inf` di `wine.inf`
+  - Total runner Gelombang 2B+3B: **`127,69 MiB` (`133.889.828 B`)** unpacked / **`30,05 MiB` (`31.514.940 B`)** `.tar.zst` (hemat **`-581.544 B`** unpacked / **`-79.259 B`** zstd vs Cincin 3)
+  - Terverifikasi: `test_rust_pe.py` + `test_rust_unix.py` 14/14 OK, `cargo test` 48/48 OK, `clippy -D warnings` bersih, `packaging_smoke.sh` OK, `proton doctor` OK, load live `xinput1_3/1_4/9_1_0/uap` & `ws2_32`, dan **5/5 smoke test game PASS** (`genshin,arknights,wuwa,endfield,nte`)
 - [ ] **Kandidat Unixlib lanjutan:**
   - `bcrypt.so` (`57 KiB`, gunakan crate RustCrypto) atau `nsiproxy.so` (`62 KiB`, netlink Linux)
   - `winepipewire.so` (`122 KiB`) / `winepulse.so` (`85 KiB`)

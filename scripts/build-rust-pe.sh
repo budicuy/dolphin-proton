@@ -27,6 +27,9 @@ if stamp_matches rust-pe "$STAMP_KEY" \
     && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/l3codecx.ax" ]] \
     && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/version.dll" ]] \
     && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/xinput9_1_0.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/xinput1_3.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/xinput1_4.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/xinputuap.dll" ]] \
     && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/mfwmaaec.dll" ]] \
     && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/wmvdecod.dll" ]] \
     && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/wmadmod.dll" ]] \

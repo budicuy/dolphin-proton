@@ -17,7 +17,8 @@ STAMP_KEY="rust-unix:${INPUT_HASH}:x86_64-unknown-linux-gnu:${DOLPHIN_MARCH}"
 
 if stamp_matches rust-unix "$STAMP_KEY" \
     && [[ -f "$STAGE_DIR/rust-unix/x86_64-unix/crypt32.so" ]] \
-    && [[ -f "$STAGE_DIR/rust-unix/x86_64-unix/dnsapi.so" ]]; then
+    && [[ -f "$STAGE_DIR/rust-unix/x86_64-unix/dnsapi.so" ]] \
+    && [[ -f "$STAGE_DIR/rust-unix/x86_64-unix/ws2_32.so" ]]; then
     echo "[rust-unix] up to date"
     exit 0
 fi

@@ -171,7 +171,7 @@ if [[ "${DOLPHIN_PROTON_NO_RUST_PE:-0}" != "1" ]]; then
     for dll in \
         wined3d.dll msxml3.dll msxml6.dll oledb32.dll msdaps.dll msisip.dll \
         opengl32.dll mfh264enc.dll l3codecx.ax \
-        version.dll xinput9_1_0.dll \
+        version.dll xinput9_1_0.dll xinput1_3.dll xinput1_4.dll xinputuap.dll \
         mfwmaaec.dll wmvdecod.dll wmadmod.dll mfasfsrcsnk.dll; do
         src="$RUST_PE_DIR/$dll"
         [[ -f "$src" ]] || { echo "Missing staged Rust PE DLL: $src" >&2; exit 1; }
@@ -197,9 +197,26 @@ if [[ "${DOLPHIN_PROTON_NO_RUST_PE:-0}" != "1" ]]; then
         diasymreader.dll xolehlp.dll msftedit.dll mmcndmgr.dll \
         objsel.dll infosoft.dll mtxdm.dll windows.media.speech.dll \
         taskschd.dll unicows.dll appxdeploymentclient.dll \
-        dsdmo.dll; do
+        dsdmo.dll \
+        odbc32.dll winebth.sys bthprops.cpl; do
         rm -f "$RUNNER_DIR/files/lib/wine/x86_64-windows/$pruned"
     done
+    # Drop winebth.inf registration from wine.inf when winebth.sys is pruned
+    if [[ -f "$RUNNER_DIR/files/share/wine/wine.inf" ]]; then
+        python3 - "$RUNNER_DIR/files/share/wine/wine.inf" <<'PY'
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+data = p.read_bytes()
+nl = b"\r\n" if b"\r\n" in data else b"\n"
+lines = [
+    ln for ln in data.splitlines(keepends=False)
+    if b"winebth.inf" not in ln.lower()
+]
+p.write_bytes(nl.join(lines) + nl)
+PY
+    fi
 else
     echo "[package] DOLPHIN_PROTON_NO_RUST_PE=1 set; keeping Wine PE64 DLLs intact"
 fi
@@ -207,7 +224,7 @@ fi
 # Rust `#![no_std]` ELF Unixlib overrides (opt-out: DOLPHIN_PROTON_NO_RUST_UNIX=1)
 if [[ "${DOLPHIN_PROTON_NO_RUST_UNIX:-0}" != "1" ]]; then
     RUST_UNIX_DIR="$ARG_STAGE_DIR/rust-unix/x86_64-unix"
-    for so in crypt32.so dnsapi.so; do
+    for so in crypt32.so dnsapi.so ws2_32.so; do
         src="$RUST_UNIX_DIR/$so"
         [[ -f "$src" ]] || { echo "Missing staged Rust Unixlib: $src" >&2; exit 1; }
         cp -f "$src" "$RUNNER_DIR/files/lib/wine/x86_64-unix/$so"
@@ -219,7 +236,9 @@ if [[ "${DOLPHIN_PROTON_NO_RUST_UNIX:-0}" != "1" ]]; then
         netapi32.so \
         winedmo.so \
         avicap32.so \
-        opencl.so; do
+        opencl.so \
+        odbc32.so \
+        winebth.so; do
         rm -f "$RUNNER_DIR/files/lib/wine/x86_64-unix/$pruned_so"
     done
 else

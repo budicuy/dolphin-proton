@@ -49,7 +49,8 @@ touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/ntdll.so"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/opengl32.so"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/crypt32.so"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/dnsapi.so"
-for dead_so in windows.media.speech.so kerberos.so netapi32.so winedmo.so avicap32.so opencl.so; do
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/ws2_32.so"
+for dead_so in windows.media.speech.so kerberos.so netapi32.so winedmo.so avicap32.so opencl.so odbc32.so winebth.so; do
     touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/$dead_so"
 done
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/kernel32.dll"
@@ -64,6 +65,12 @@ touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/mfh264enc.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/l3codecx.ax"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/version.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/xinput9_1_0.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/xinput1_3.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/xinput1_4.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/xinputuap.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/odbc32.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/winebth.sys"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/bthprops.cpl"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/mfwmaaec.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/wmvdecod.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/wmadmod.dll"
@@ -111,7 +118,8 @@ for entry in nls_mod.KEEP_NLS_FILES:
 (nls_dir / "c_037.nls").touch()
 
 (stage_dir / "wine/usr/share/wine/wine.inf").write_text(
-    "[NlsFiles]\nc_037.nls\nc_1252.nls\nsortdefault.nls\n",
+    "[NlsFiles]\nc_037.nls\nc_1252.nls\nsortdefault.nls\n"
+    "[InfFiles]\nwinebth.inf,\"@%12%\\winebth.sys,-1\"\n",
     encoding="utf-8",
 )
 PY
@@ -138,12 +146,16 @@ printf 'rust-mfh264enc' > "$STAGE_DIR/rust-pe/x86_64-windows/mfh264enc.dll"
 printf 'rust-l3codecx' > "$STAGE_DIR/rust-pe/x86_64-windows/l3codecx.ax"
 printf 'rust-version' > "$STAGE_DIR/rust-pe/x86_64-windows/version.dll"
 printf 'rust-xinput9_1_0' > "$STAGE_DIR/rust-pe/x86_64-windows/xinput9_1_0.dll"
+printf 'rust-xinput1_3' > "$STAGE_DIR/rust-pe/x86_64-windows/xinput1_3.dll"
+printf 'rust-xinput1_4' > "$STAGE_DIR/rust-pe/x86_64-windows/xinput1_4.dll"
+printf 'rust-xinputuap' > "$STAGE_DIR/rust-pe/x86_64-windows/xinputuap.dll"
 printf 'rust-mfwmaaec' > "$STAGE_DIR/rust-pe/x86_64-windows/mfwmaaec.dll"
 printf 'rust-wmvdecod' > "$STAGE_DIR/rust-pe/x86_64-windows/wmvdecod.dll"
 printf 'rust-wmadmod' > "$STAGE_DIR/rust-pe/x86_64-windows/wmadmod.dll"
 printf 'rust-mfasfsrcsnk' > "$STAGE_DIR/rust-pe/x86_64-windows/mfasfsrcsnk.dll"
 printf 'rust-crypt32-so' > "$STAGE_DIR/rust-unix/x86_64-unix/crypt32.so"
 printf 'rust-dnsapi-so' > "$STAGE_DIR/rust-unix/x86_64-unix/dnsapi.so"
+printf 'rust-ws2_32-so' > "$STAGE_DIR/rust-unix/x86_64-unix/ws2_32.so"
 for exe in dolphin-endfield-bridge.exe dolphin-silver-palace-bridge.exe dolphin-xxmi-bridge.exe; do
     printf '%s' "$exe" > "$STAGE_DIR/bridges/x86_64-windows/$exe"
 done
@@ -217,6 +229,9 @@ fi
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/l3codecx.ax")" == "rust-l3codecx" ]] || { echo "ERROR: l3codecx.ax was not overridden by rust-pe"; exit 1; }
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/version.dll")" == "rust-version" ]] || { echo "ERROR: version.dll was not overridden by rust-pe"; exit 1; }
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/xinput9_1_0.dll")" == "rust-xinput9_1_0" ]] || { echo "ERROR: xinput9_1_0.dll was not overridden by rust-pe"; exit 1; }
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/xinput1_3.dll")" == "rust-xinput1_3" ]] || { echo "ERROR: xinput1_3.dll was not overridden by rust-pe"; exit 1; }
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/xinput1_4.dll")" == "rust-xinput1_4" ]] || { echo "ERROR: xinput1_4.dll was not overridden by rust-pe"; exit 1; }
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/xinputuap.dll")" == "rust-xinputuap" ]] || { echo "ERROR: xinputuap.dll was not overridden by rust-pe"; exit 1; }
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/mfwmaaec.dll")" == "rust-mfwmaaec" ]] || { echo "ERROR: mfwmaaec.dll was not overridden by rust-pe"; exit 1; }
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/wmvdecod.dll")" == "rust-wmvdecod" ]] || { echo "ERROR: wmvdecod.dll was not overridden by rust-pe"; exit 1; }
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/wmadmod.dll")" == "rust-wmadmod" ]] || { echo "ERROR: wmadmod.dll was not overridden by rust-pe"; exit 1; }
@@ -227,13 +242,14 @@ done
 [[ ! -e "$RUNNER_DIR/files/lib/wine/x86_64-unix/opengl32.so" ]] || { echo "ERROR: x86_64-unix/opengl32.so should be pruned"; exit 1; }
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-unix/crypt32.so")" == "rust-crypt32-so" ]] || { echo "ERROR: crypt32.so was not overridden by rust-unix"; exit 1; }
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-unix/dnsapi.so")" == "rust-dnsapi-so" ]] || { echo "ERROR: dnsapi.so was not overridden by rust-unix"; exit 1; }
-for dead_so in windows.media.speech.so kerberos.so netapi32.so winedmo.so avicap32.so opencl.so; do
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-unix/ws2_32.so")" == "rust-ws2_32-so" ]] || { echo "ERROR: ws2_32.so was not overridden by rust-unix"; exit 1; }
+for dead_so in windows.media.speech.so kerberos.so netapi32.so winedmo.so avicap32.so opencl.so odbc32.so winebth.so; do
     if [[ -e "$RUNNER_DIR/files/lib/wine/x86_64-unix/$dead_so" ]]; then
         echo "ERROR: pruned Unixlib still present: files/lib/wine/x86_64-unix/$dead_so"
         exit 1
     fi
 done
-for pruned in msi.dll riched20.dll d3d11.dll d3d12.dll mscoree.dll winsqlite3.dll glu32.dll avifil32.dll dx8vb.dll wuapi.dll dsdmo.dll; do
+for pruned in msi.dll riched20.dll d3d11.dll d3d12.dll mscoree.dll winsqlite3.dll glu32.dll avifil32.dll dx8vb.dll wuapi.dll dsdmo.dll odbc32.dll winebth.sys bthprops.cpl; do
     if [[ -e "$RUNNER_DIR/files/lib/wine/x86_64-windows/$pruned" ]]; then
         echo "ERROR: pruned Wine module still present: files/lib/wine/x86_64-windows/$pruned"
         exit 1
@@ -249,6 +265,10 @@ fi
 [[ -f "$RUNNER_DIR/files/share/wine/nls/c_1252.nls" ]] || { echo "Missing kept c_1252.nls"; exit 1; }
 if grep -qF 'c_037.nls' "$RUNNER_DIR/files/share/wine/wine.inf"; then
     echo "ERROR: c_037.nls still referenced in packaged wine.inf"
+    exit 1
+fi
+if grep -qiF 'winebth.inf' "$RUNNER_DIR/files/share/wine/wine.inf"; then
+    echo "ERROR: winebth.inf still referenced in packaged wine.inf"
     exit 1
 fi
 grep -qF 'c_1252.nls' "$RUNNER_DIR/files/share/wine/wine.inf" || { echo "Missing c_1252.nls in packaged wine.inf"; exit 1; }

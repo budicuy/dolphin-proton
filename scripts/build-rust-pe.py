@@ -28,6 +28,7 @@ class PeTarget:
     import_defs: tuple[str, ...] = ()
     export_def: str | None = None
     include_syms: tuple[str, ...] = ()
+    extra_rustc_args: tuple[str, ...] = ()
     wine_builtin: bool = False
     default_stage_subdir: str = "rust-pe/x86_64-windows"
 
@@ -159,6 +160,60 @@ TARGETS: dict[str, PeTarget] = {
         entry="_DllMainCRTStartup",
         import_defs=("win32/dll/xinput9_1_0/kernel32.def",),
         export_def="win32/dll/xinput9_1_0/exports.def",
+        wine_builtin=True,
+        default_stage_subdir="rust-pe/x86_64-windows",
+    ),
+    "xinput1_3": PeTarget(
+        name="xinput1_3",
+        kind="dll",
+        source="win32/dll/xinput/lib.rs",
+        output_name="xinput1_3.dll",
+        entry="_DllMainCRTStartup",
+        import_defs=(
+            "win32/dll/xinput/kernel32.def",
+            "win32/dll/xinput/hid.def",
+            "win32/dll/xinput/setupapi.def",
+            "win32/dll/xinput/advapi32.def",
+            "win32/dll/xinput/user32.def",
+        ),
+        export_def="win32/dll/xinput1_3/exports.def",
+        extra_rustc_args=("--cfg", 'xinput_ver="3"'),
+        wine_builtin=True,
+        default_stage_subdir="rust-pe/x86_64-windows",
+    ),
+    "xinput1_4": PeTarget(
+        name="xinput1_4",
+        kind="dll",
+        source="win32/dll/xinput/lib.rs",
+        output_name="xinput1_4.dll",
+        entry="_DllMainCRTStartup",
+        import_defs=(
+            "win32/dll/xinput/kernel32.def",
+            "win32/dll/xinput/hid.def",
+            "win32/dll/xinput/setupapi.def",
+            "win32/dll/xinput/advapi32.def",
+            "win32/dll/xinput/user32.def",
+        ),
+        export_def="win32/dll/xinput1_4/exports.def",
+        extra_rustc_args=("--cfg", 'xinput_ver="4"'),
+        wine_builtin=True,
+        default_stage_subdir="rust-pe/x86_64-windows",
+    ),
+    "xinputuap": PeTarget(
+        name="xinputuap",
+        kind="dll",
+        source="win32/dll/xinput/lib.rs",
+        output_name="xinputuap.dll",
+        entry="_DllMainCRTStartup",
+        import_defs=(
+            "win32/dll/xinput/kernel32.def",
+            "win32/dll/xinput/hid.def",
+            "win32/dll/xinput/setupapi.def",
+            "win32/dll/xinput/advapi32.def",
+            "win32/dll/xinput/user32.def",
+        ),
+        export_def="win32/dll/xinputuap/exports.def",
+        extra_rustc_args=("--cfg", 'xinput_ver="uap"'),
         wine_builtin=True,
         default_stage_subdir="rust-pe/x86_64-windows",
     ),
@@ -332,6 +387,7 @@ def compile_target(
                 "codegen-units=1",
                 "-C",
                 "panic=abort",
+                *spec.extra_rustc_args,
                 "-o",
                 str(obj_path),
             ]
@@ -383,6 +439,7 @@ def compile_target(
                     "codegen-units=1",
                     "-C",
                     "panic=abort",
+                    *spec.extra_rustc_args,
                     "-C",
                     "strip=symbols",
                     "-C",

@@ -208,6 +208,10 @@ class TestRustUnixBuildAndAbi(unittest.TestCase):
                 elif name == "winebus":
                     # Baseline Wine C winebus.so is 88,152 B; keep Rust winebus.so strictly smaller.
                     size_limit = 88 * 1024
+                elif name == "winepipewire":
+                    # Replaces winepipewire.so (124,624 B) + winepulse.so (86,640 B) +
+                    # winealsa.so (66,576 B) = 277,840 B; stay strictly below winepipewire alone.
+                    size_limit = 120 * 1024
                 else:
                     size_limit = 32 * 1024
                 self.assertLess(
@@ -3674,6 +3678,575 @@ else:
                 check=True,
             )
             subprocess.run([str(test_bin)], check=True)
+
+    def test_winepipewire_abi_and_behavior(self) -> None:
+        self.assertIn("winepipewire", self.built, "target 'winepipewire' not registered in build-rust-unix.py")
+        so_path = self.built["winepipewire"]
+        self.assertTrue(is_elf64_dyn(so_path), f"{so_path} is not ELF64 ET_DYN")
+        self.assertLess(so_path.stat().st_size, 120 * 1024)
+        needed = read_elf_needed(so_path)
+        self.assertEqual(needed, {"libc.so.6"}, f"unexpected DT_NEEDED for winepipewire: {needed}")
+        max_ver = read_max_glibc_version(so_path)
+        self.assertTrue(
+            max_ver is None or max_ver <= (2, 35),
+            f"winepipewire.so requires GLIBC_{max_ver}, exceeding (2, 35)",
+        )
+
+        syms = read_dynsym_sizes(so_path)
+        self.assertEqual(syms.get("__wine_unix_call_funcs"), 39 * 8)
+        self.assertEqual(syms.get("__wine_unix_call_wow64_funcs"), 39 * 8)
+
+        # Host Rust unit tests in ring.rs (lock-free SPSC + backend selection + quantum target)
+        with tempfile.TemporaryDirectory() as tmp:
+            test_bin = Path(tmp) / "test_pw_ring"
+            subprocess.run(
+                [
+                    self.driver.resolve_rustc(),
+                    "--edition",
+                    "2024",
+                    "--test",
+                    "--crate-type",
+                    "lib",
+                    "-D",
+                    "warnings",
+                    str(REPO_ROOT / "unix" / "winepipewire" / "ring.rs"),
+                    "-o",
+                    str(test_bin),
+                ],
+                check=True,
+            )
+            subprocess.run([str(test_bin)], check=True)
+
+        # Struct layouts checked against Wine mmdevapi/unixlib.h
+        class _Guid(ctypes.Structure):
+            _fields_ = [
+                ("Data1", ctypes.c_uint32),
+                ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        class _PropKey(ctypes.Structure):
+            _fields_ = [("fmtid", _Guid), ("pid", ctypes.c_uint32)]
+
+        class _PropVariant(ctypes.Structure):
+            _fields_ = [
+                ("vt", ctypes.c_uint16),
+                ("r1", ctypes.c_uint16),
+                ("r2", ctypes.c_uint16),
+                ("r3", ctypes.c_uint16),
+                ("val", ctypes.c_uint64),
+                ("extra", ctypes.c_uint64),
+            ]
+
+        class _WaveFormatEx(ctypes.Structure):
+            _layout_ = "ms"
+            _pack_ = 2
+            _fields_ = [
+                ("wFormatTag", ctypes.c_uint16),
+                ("nChannels", ctypes.c_uint16),
+                ("nSamplesPerSec", ctypes.c_uint32),
+                ("nAvgBytesPerSec", ctypes.c_uint32),
+                ("nBlockAlign", ctypes.c_uint16),
+                ("wBitsPerSample", ctypes.c_uint16),
+                ("cbSize", ctypes.c_uint16),
+            ]
+
+        class _WaveFormatExtensible(ctypes.Structure):
+            _layout_ = "ms"
+            _pack_ = 2
+            _fields_ = [
+                ("Format", _WaveFormatEx),
+                ("wValidBitsPerSample", ctypes.c_uint16),
+                ("dwChannelMask", ctypes.c_uint32),
+                ("SubFormat", _Guid),
+            ]
+
+        class _TestConnectParams(ctypes.Structure):
+            _fields_ = [("name", ctypes.c_void_p), ("priority", ctypes.c_int32)]
+
+        class _GetEndpointIdsParams(ctypes.Structure):
+            _fields_ = [
+                ("flow", ctypes.c_uint32),
+                ("endpoints", ctypes.c_void_p),
+                ("size", ctypes.c_uint32),
+                ("result", ctypes.c_uint32),
+                ("num", ctypes.c_uint32),
+                ("default_idx", ctypes.c_uint32),
+            ]
+
+        class _GetMixFormatParams(ctypes.Structure):
+            _fields_ = [
+                ("device", ctypes.c_char_p),
+                ("flow", ctypes.c_uint32),
+                ("fmt", ctypes.POINTER(_WaveFormatExtensible)),
+                ("result", ctypes.c_uint32),
+            ]
+
+        class _GetDevicePeriodParams(ctypes.Structure):
+            _fields_ = [
+                ("device", ctypes.c_char_p),
+                ("flow", ctypes.c_uint32),
+                ("result", ctypes.c_uint32),
+                ("def_period", ctypes.POINTER(ctypes.c_int64)),
+                ("min_period", ctypes.POINTER(ctypes.c_int64)),
+            ]
+
+        class _IsFormatSupportedParams(ctypes.Structure):
+            _fields_ = [
+                ("device", ctypes.c_char_p),
+                ("flow", ctypes.c_uint32),
+                ("share", ctypes.c_uint32),
+                ("fmt_in", ctypes.c_void_p),
+                ("result", ctypes.c_uint32),
+            ]
+
+        class _CreateStreamParams(ctypes.Structure):
+            _fields_ = [
+                ("name", ctypes.c_void_p),
+                ("device", ctypes.c_char_p),
+                ("flow", ctypes.c_uint32),
+                ("share", ctypes.c_uint32),
+                ("flags", ctypes.c_uint32),
+                ("duration", ctypes.c_int64),
+                ("period", ctypes.c_int64),
+                ("fmt", ctypes.c_void_p),
+                ("result", ctypes.c_uint32),
+                ("channel_count", ctypes.POINTER(ctypes.c_uint32)),
+                ("stream", ctypes.POINTER(ctypes.c_uint64)),
+                ("category", ctypes.c_uint32),
+            ]
+
+        class _StreamU32Out(ctypes.Structure):
+            _fields_ = [
+                ("stream", ctypes.c_uint64),
+                ("result", ctypes.c_uint32),
+                ("out", ctypes.POINTER(ctypes.c_uint32)),
+            ]
+
+        class _StreamU64Out(ctypes.Structure):
+            _fields_ = [
+                ("stream", ctypes.c_uint64),
+                ("result", ctypes.c_uint32),
+                ("out", ctypes.POINTER(ctypes.c_uint64)),
+            ]
+
+        class _StreamResult(ctypes.Structure):
+            _fields_ = [("stream", ctypes.c_uint64), ("result", ctypes.c_uint32)]
+
+        class _GetRenderBufferParams(ctypes.Structure):
+            _fields_ = [
+                ("stream", ctypes.c_uint64),
+                ("frames", ctypes.c_uint32),
+                ("result", ctypes.c_uint32),
+                ("data", ctypes.POINTER(ctypes.c_void_p)),
+            ]
+
+        class _ReleaseRenderBufferParams(ctypes.Structure):
+            _fields_ = [
+                ("stream", ctypes.c_uint64),
+                ("written_frames", ctypes.c_uint32),
+                ("flags", ctypes.c_uint32),
+                ("result", ctypes.c_uint32),
+            ]
+
+        class _GetPositionParams(ctypes.Structure):
+            _fields_ = [
+                ("stream", ctypes.c_uint64),
+                ("device", ctypes.c_int32),
+                ("result", ctypes.c_uint32),
+                ("pos", ctypes.POINTER(ctypes.c_uint64)),
+                ("qpctime", ctypes.POINTER(ctypes.c_uint64)),
+            ]
+
+        class _SetVolumesParams(ctypes.Structure):
+            _fields_ = [
+                ("stream", ctypes.c_uint64),
+                ("master_volume", ctypes.c_float),
+                ("volumes", ctypes.POINTER(ctypes.c_float)),
+                ("session_volumes", ctypes.POINTER(ctypes.c_float)),
+            ]
+
+        class _GetPropValueParams(ctypes.Structure):
+            _fields_ = [
+                ("device", ctypes.c_char_p),
+                ("flow", ctypes.c_uint32),
+                ("guid", ctypes.POINTER(_Guid)),
+                ("prop", ctypes.POINTER(_PropKey)),
+                ("result", ctypes.c_uint32),
+                ("value", ctypes.POINTER(_PropVariant)),
+                ("buffer", ctypes.c_void_p),
+                ("buffer_size", ctypes.POINTER(ctypes.c_uint32)),
+            ]
+
+        class _WaitEndpointChangeParams(ctypes.Structure):
+            _fields_ = [
+                ("generation", ctypes.c_uint64),
+                ("disconnect_generation", ctypes.c_uint64),
+                ("timeout_ms", ctypes.c_uint32),
+                ("quit", ctypes.c_int32),
+                ("result", ctypes.c_uint32),
+                ("default_changed", ctypes.c_uint32),
+            ]
+
+        class _GetDisconnectReasonParams(ctypes.Structure):
+            _fields_ = [
+                ("stream", ctypes.c_uint64),
+                ("result", ctypes.c_uint32),
+                ("reason", ctypes.c_uint32),
+            ]
+
+        class _LoopbackParams(ctypes.Structure):
+            _fields_ = [
+                ("name", ctypes.c_void_p),
+                ("device", ctypes.c_char_p),
+                ("ret_device", ctypes.c_void_p),
+                ("ret_device_len", ctypes.c_uint32),
+                ("result", ctypes.c_uint32),
+            ]
+
+        self.assertEqual(ctypes.sizeof(_WaveFormatEx), 18)
+        self.assertEqual(ctypes.sizeof(_WaveFormatExtensible), 40)
+        self.assertEqual(ctypes.sizeof(_CreateStreamParams), 88)
+        self.assertEqual(ctypes.sizeof(_GetPropValueParams), 64)
+
+        lib = ctypes.CDLL(str(so_path))
+        funcs = load_entry_table(lib, "__wine_unix_call_funcs", 39)
+        wow_funcs = load_entry_table(lib, "__wine_unix_call_wow64_funcs", 39)
+
+        # process_attach (slot 0)
+        self.assertEqual(funcs[0](None), 0)
+
+        # midi_get_driver (slot 30) returns empty UTF-16 string; slots 31..36 succeed cleanly
+        midi_buf = ctypes.create_string_buffer(b"\xff" * 128, 128)
+        self.assertEqual(funcs[30](ctypes.cast(midi_buf, ctypes.c_void_p)), 0)
+        self.assertEqual(midi_buf.raw[:2], b"\x00\x00")
+        midi_buf2 = ctypes.create_string_buffer(b"\xaa" * 128, 128)
+        self.assertEqual(wow_funcs[30](ctypes.cast(midi_buf2, ctypes.c_void_p)), 0)
+        self.assertEqual(midi_buf2.raw[:2], b"\x00\x00")
+        for idx in range(31, 37):
+            self.assertEqual(funcs[idx](None), 0)
+            self.assertEqual(wow_funcs[idx](None), 0)
+
+        # test_connect (slot 27) succeeds on host (PipeWire / Pulse / ALSA)
+        tc = _TestConnectParams(None, -1)
+        self.assertEqual(funcs[27](ctypes.byref(tc)), 0)
+        self.assertEqual(tc.priority, 3)  # Priority_Preferred
+
+        # get_endpoint_ids (slot 4) probe + fill for eRender (0)
+        ep_probe = _GetEndpointIdsParams(0, None, 0, 0, 0, 0)
+        self.assertEqual(funcs[4](ctypes.byref(ep_probe)), 0)
+        self.assertGreaterEqual(ep_probe.num, 1)
+        self.assertEqual(ep_probe.result, 0x8007_007A)  # ERROR_INSUFFICIENT_BUFFER
+        ep_buf = ctypes.create_string_buffer(ep_probe.size)
+        ep_fill = _GetEndpointIdsParams(0, ctypes.cast(ep_buf, ctypes.c_void_p), ep_probe.size, 0, 0, 0)
+        self.assertEqual(funcs[4](ctypes.byref(ep_fill)), 0)
+        self.assertEqual(ep_fill.result, 0)
+        self.assertEqual(ep_fill.num, ep_probe.num)
+
+        # Extract first endpoint device string
+        dev_off = int.from_bytes(ep_buf.raw[4:8], "little")
+        nul = ep_buf.raw.index(b"\x00", dev_off)
+        first_dev = ep_buf.raw[dev_off:nul]
+
+        # get_mix_format (slot 16)
+        wfx = _WaveFormatExtensible()
+        gmf = _GetMixFormatParams(first_dev, 0, ctypes.pointer(wfx), 0x8000_4005)
+        self.assertEqual(funcs[16](ctypes.byref(gmf)), 0)
+        self.assertEqual(gmf.result, 0)
+        self.assertGreaterEqual(wfx.Format.nSamplesPerSec, 8000)
+        self.assertGreaterEqual(wfx.Format.nChannels, 1)
+
+        # get_device_period (slot 17)
+        def_p = ctypes.c_int64(0)
+        min_p = ctypes.c_int64(0)
+        gdp = _GetDevicePeriodParams(first_dev, 0, 0x8000_4005, ctypes.pointer(def_p), ctypes.pointer(min_p))
+        self.assertEqual(funcs[17](ctypes.byref(gdp)), 0)
+        self.assertEqual(gdp.result, 0)
+        self.assertGreater(def_p.value, 0)
+        self.assertGreater(min_p.value, 0)
+        self.assertLessEqual(min_p.value, def_p.value)
+
+        # is_format_supported (slot 14): reject exclusive, accept mix format in shared mode
+        wfx_ptr = ctypes.cast(ctypes.byref(wfx), ctypes.c_void_p)
+        ifs_ex = _IsFormatSupportedParams(first_dev, 0, 1, wfx_ptr, 0)
+        self.assertEqual(funcs[14](ctypes.byref(ifs_ex)), 0)
+        self.assertEqual(ifs_ex.result, 0x8889_000E)  # AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED
+        ifs_sh = _IsFormatSupportedParams(first_dev, 0, 0, wfx_ptr, 1)
+        self.assertEqual(funcs[14](ctypes.byref(ifs_sh)), 0)
+        self.assertEqual(ifs_sh.result, 0)
+
+        # get_prop_value (slot 29) for PKEY_AudioEndpoint_FormFactor
+        ep_guid = _Guid(0x1DA5D803, 0xD492, 0x4EDD, (ctypes.c_ubyte * 8)(0x8C, 0x23, 0xE0, 0xC0, 0xFF, 0xEE, 0x7F, 0x0E))
+        pkey_form = _PropKey(ep_guid, 0)
+        pv = _PropVariant()
+        bsz = ctypes.c_uint32(0)
+        gpv = _GetPropValueParams(first_dev, 0, ctypes.pointer(ep_guid), ctypes.pointer(pkey_form), 1, ctypes.pointer(pv), None, ctypes.pointer(bsz))
+        self.assertEqual(funcs[29](ctypes.byref(gpv)), 0)
+        self.assertEqual(gpv.result, 0)
+        self.assertEqual(pv.vt, 19)  # VT_UI4
+
+        # get_loopback_capture_device (slot 15)
+        lb_buf = ctypes.create_string_buffer(256)
+        lb = _LoopbackParams(None, b"", ctypes.cast(lb_buf, ctypes.c_void_p), 256, 1)
+        self.assertEqual(funcs[15](ctypes.byref(lb)), 0)
+        self.assertEqual(lb.result, 0)
+
+        # wait_endpoint_change (slot 37) with timeout_ms=0
+        wec = _WaitEndpointChangeParams(0, 0, 0, 1, 1, 9)
+        self.assertEqual(funcs[37](ctypes.byref(wec)), 0)
+        self.assertEqual(wec.result, 0)
+        self.assertEqual(wec.quit, 0)
+
+        # Full render stream lifecycle (slots 2, 5, 6, 7, 8, 9, 10, 11, 18, 19, 20, 22, 23, 24, 28, 38, 3)
+        self.assertEqual(funcs[2](None), 0)  # main_loop_start
+        ch_out = ctypes.c_uint32(0)
+        sh_out = ctypes.c_uint64(0)
+        app_name = ctypes.create_unicode_buffer("rust_pw_test")
+        cs = _CreateStreamParams(
+            ctypes.cast(app_name, ctypes.c_void_p),
+            b"",
+            0,  # eRender
+            0,  # SHARED
+            0,
+            1_000_000,  # 100 ms duration
+            0,          # let driver pick 256-frame quantum target
+            wfx_ptr,
+            1,
+            ctypes.pointer(ch_out),
+            ctypes.pointer(sh_out),
+            0,
+        )
+        self.assertEqual(funcs[5](ctypes.byref(cs)), 0)
+        self.assertEqual(cs.result, 0)
+        self.assertNotEqual(sh_out.value, 0)
+        self.assertEqual(ch_out.value, wfx.Format.nChannels)
+
+        bs = ctypes.c_uint32(0)
+        self.assertEqual(funcs[18](ctypes.byref(_StreamU32Out(sh_out.value, 1, ctypes.pointer(bs)))), 0)
+        self.assertGreater(bs.value, 0)
+
+        lat = ctypes.c_uint64(0)
+        self.assertEqual(funcs[19](ctypes.byref(_StreamU64Out(sh_out.value, 1, ctypes.pointer(lat)))), 0)
+        self.assertGreater(lat.value, 0)
+
+        pad = ctypes.c_uint32(999)
+        self.assertEqual(funcs[20](ctypes.byref(_StreamU32Out(sh_out.value, 1, ctypes.pointer(pad)))), 0)
+        self.assertEqual(pad.value, 0)
+
+        freq = ctypes.c_uint64(0)
+        self.assertEqual(funcs[22](ctypes.byref(_StreamU64Out(sh_out.value, 1, ctypes.pointer(freq)))), 0)
+        self.assertEqual(freq.value, wfx.Format.nSamplesPerSec * wfx.Format.nBlockAlign)
+
+        vols = (ctypes.c_float * wfx.Format.nChannels)(*([0.25] * wfx.Format.nChannels))
+        svols = (ctypes.c_float * wfx.Format.nChannels)(*([1.0] * wfx.Format.nChannels))
+        self.assertEqual(funcs[24](ctypes.byref(_SetVolumesParams(sh_out.value, 1.0, vols, svols))), 0)
+
+        buf_ptr = ctypes.c_void_p(0)
+        grb = _GetRenderBufferParams(sh_out.value, 256, 1, ctypes.pointer(buf_ptr))
+        self.assertEqual(funcs[10](ctypes.byref(grb)), 0)
+        self.assertEqual(grb.result, 0)
+        self.assertNotEqual(buf_ptr.value, 0)
+
+        rrb = _ReleaseRenderBufferParams(sh_out.value, 256, 2, 1)  # SILENT
+        self.assertEqual(funcs[11](ctypes.byref(rrb)), 0)
+        self.assertEqual(rrb.result, 0)
+
+        st_res = _StreamResult(sh_out.value, 9)
+        self.assertEqual(funcs[7](ctypes.byref(st_res)), 0)  # start
+        self.assertEqual(st_res.result, 0)
+        ist = _StreamResult(sh_out.value, 9)
+        self.assertEqual(funcs[28](ctypes.byref(ist)), 0)  # is_started -> S_OK
+        self.assertEqual(ist.result, 0)
+
+        pos = ctypes.c_uint64(0)
+        qpc = ctypes.c_uint64(0)
+        gp = _GetPositionParams(sh_out.value, 0, 1, ctypes.pointer(pos), ctypes.pointer(qpc))
+        self.assertEqual(funcs[23](ctypes.byref(gp)), 0)
+        self.assertEqual(gp.result, 0)
+
+        dr = _GetDisconnectReasonParams(sh_out.value, 9, 9)
+        self.assertEqual(funcs[38](ctypes.byref(dr)), 0)
+        self.assertEqual(dr.result, 1)  # S_FALSE
+
+        self.assertEqual(funcs[8](ctypes.byref(st_res)), 0)  # stop
+        self.assertEqual(st_res.result, 0)
+        self.assertEqual(funcs[28](ctypes.byref(ist)), 0)  # is_started -> S_FALSE
+        self.assertEqual(ist.result, 1)
+        self.assertEqual(funcs[9](ctypes.byref(st_res)), 0)  # reset
+        self.assertEqual(st_res.result, 0)
+        self.assertEqual(funcs[6](ctypes.byref(st_res)), 0)  # release_stream
+        self.assertEqual(st_res.result, 0)
+        self.assertEqual(funcs[3](None), 0)  # main_loop_stop
+        self.assertEqual(funcs[1](None), 0)  # process_detach
+
+        # Null guards for WoW64 & native entry points
+        self.assertEqual(funcs[4](None), 0xC000_000D)
+        self.assertEqual(wow_funcs[4](None), 0xC000_000D)
+        self.assertEqual(wow_funcs[27](None), 0xC000_000D)
+        self.assertEqual(wow_funcs[30](None), 0xC000_000D)
+
+        # Isolated subprocess tests for WINE_AUDIO_DRIVER=pulse|alsa (lazy dlopen check)
+        for drv in ("pulse", "alsa"):
+            env = os.environ.copy()
+            env["WINE_AUDIO_DRIVER"] = drv
+            child = f"""
+import ctypes, os
+lib = ctypes.CDLL({str(so_path)!r})
+ENTRY = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
+arr = (ctypes.c_void_p * 39).in_dll(lib, "__wine_unix_call_funcs")
+funcs = [ENTRY(arr[i]) for i in range(39)]
+class TC(ctypes.Structure):
+    _fields_ = [("name", ctypes.c_void_p), ("priority", ctypes.c_int32)]
+assert funcs[0](None) == 0
+tc = TC(None, -1)
+assert funcs[27](ctypes.byref(tc)) == 0
+assert tc.priority == 3, f"driver={drv!r} priority={{tc.priority}}"
+class GEI(ctypes.Structure):
+    _fields_ = [("flow", ctypes.c_uint32), ("eps", ctypes.c_void_p), ("sz", ctypes.c_uint32), ("res", ctypes.c_uint32), ("num", ctypes.c_uint32), ("def_idx", ctypes.c_uint32)]
+gei = GEI(0, None, 0, 0, 0, 0)
+assert funcs[4](ctypes.byref(gei)) == 0 and gei.num == 1
+eb = ctypes.create_string_buffer(gei.sz)
+gei2 = GEI(0, ctypes.cast(eb, ctypes.c_void_p), gei.sz, 0, 0, 0)
+assert funcs[4](ctypes.byref(gei2)) == 0 and gei2.res == 0
+name_off = int.from_bytes(eb.raw[0:4], "little")
+dev_off = int.from_bytes(eb.raw[4:8], "little")
+ep_name = eb.raw[name_off:dev_off].decode("utf-16-le").rstrip("\\x00")
+expected_label = "PulseAudio Output" if {drv!r} == "pulse" else "ALSA Output"
+assert ep_name == expected_label, f"driver={drv!r} got {{ep_name!r}}"
+maps = open("/proc/self/maps").read()
+if {drv!r} == "pulse":
+    assert "libpipewire-0.3.so" not in maps, "pulse unexpectedly dlopened libpipewire"
+else:
+    assert "libasound.so" in maps, "alsa did not dlopen libasound"
+class WFX(ctypes.Structure):
+    _layout_ = "ms"
+    _pack_ = 2
+    _fields_ = [("tag", ctypes.c_uint16), ("ch", ctypes.c_uint16), ("rate", ctypes.c_uint32), ("avg", ctypes.c_uint32), ("align", ctypes.c_uint16), ("bits", ctypes.c_uint16), ("cb", ctypes.c_uint16)]
+class CS(ctypes.Structure):
+    _fields_ = [("name", ctypes.c_void_p), ("dev", ctypes.c_char_p), ("flow", ctypes.c_uint32), ("share", ctypes.c_uint32), ("flags", ctypes.c_uint32), ("dur", ctypes.c_int64), ("per", ctypes.c_int64), ("fmt", ctypes.c_void_p), ("res", ctypes.c_uint32), ("ch", ctypes.POINTER(ctypes.c_uint32)), ("st", ctypes.POINTER(ctypes.c_uint64)), ("cat", ctypes.c_uint32)]
+class GRB(ctypes.Structure):
+    _fields_ = [("st", ctypes.c_uint64), ("frames", ctypes.c_uint32), ("res", ctypes.c_uint32), ("data", ctypes.POINTER(ctypes.c_void_p))]
+class RRB(ctypes.Structure):
+    _fields_ = [("st", ctypes.c_uint64), ("frames", ctypes.c_uint32), ("flags", ctypes.c_uint32), ("res", ctypes.c_uint32)]
+class SR(ctypes.Structure):
+    _fields_ = [("st", ctypes.c_uint64), ("res", ctypes.c_uint32)]
+wfx = WFX(3, 2, 48000, 48000*8, 8, 32, 0)
+ch, st = ctypes.c_uint32(0), ctypes.c_uint64(0)
+cs = CS(None, b"default", 0, 0, 0, 1_000_000, 0, ctypes.cast(ctypes.byref(wfx), ctypes.c_void_p), 1, ctypes.pointer(ch), ctypes.pointer(st), 0)
+assert funcs[5](ctypes.byref(cs)) == 0 and cs.res == 0, f"driver={drv!r} create_stream hr={{cs.res:#x}}"
+bp = ctypes.c_void_p(0)
+grb = GRB(st.value, 256, 1, ctypes.pointer(bp))
+assert funcs[10](ctypes.byref(grb)) == 0 and grb.res == 0 and bp.value
+assert funcs[11](ctypes.byref(RRB(st.value, 256, 2, 1))) == 0
+sr = SR(st.value, 9)
+assert funcs[7](ctypes.byref(sr)) == 0 and sr.res == 0
+assert funcs[8](ctypes.byref(sr)) == 0 and sr.res == 0
+assert funcs[9](ctypes.byref(sr)) == 0 and sr.res == 0
+assert funcs[6](ctypes.byref(sr)) == 0 and sr.res == 0
+assert funcs[1](None) == 0
+"""
+            subprocess.run([sys.executable, "-c", child], env=env, check=True)
+
+        # Isolated subprocess test for local-scope fake ntdll.so (prevents SONAME collision)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_c = Path(tmp) / "fake_ntdll.c"
+            fake_so = Path(tmp) / "ntdll.so"
+            fake_c.write_text(
+                r"""#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+static int alloc_calls, free_calls, qpc_calls, sysinfo_calls;
+uint32_t NtQuerySystemInformation(uint32_t cls, void *info, uint32_t len, uint32_t *ret) {
+    if (cls == 62 && info && len >= 64) {
+        uint64_t high = 0x000000007ffeffffULL;
+        memcpy((uint8_t *)info + 40, &high, 8);
+        sysinfo_calls++;
+        if (ret) *ret = 64;
+        return 0;
+    }
+    return 0xC000000D;
+}
+uint32_t NtAllocateVirtualMemory(void *proc, void **base, uintptr_t zero_bits, uintptr_t *size, uint32_t typ, uint32_t prot) {
+    (void)proc; (void)zero_bits; (void)typ; (void)prot;
+    if (!base || !size || !*size) return 0xC000000D;
+    void *p = calloc(1, *size);
+    if (!p) return 0xC0000017;
+    *base = p;
+    alloc_calls++;
+    return 0;
+}
+uint32_t NtFreeVirtualMemory(void *proc, void **base, uintptr_t *size, uint32_t free_type) {
+    (void)proc; (void)size; (void)free_type;
+    if (!base) return 0xC000000D;
+    free(*base);
+    *base = NULL;
+    free_calls++;
+    return 0;
+}
+uint32_t NtQueryPerformanceCounter(int64_t *ctr, int64_t *freq) {
+    if (ctr) *ctr = 123456789LL;
+    if (freq) *freq = 10000000LL;
+    qpc_calls++;
+    return 0;
+}
+uint32_t NtClose(void *h) { (void)h; return 0; }
+uint32_t NtDelayExecution(uint8_t a, const int64_t *d) { (void)a; (void)d; return 0; }
+uint32_t NtSetEvent(void *h, int32_t *prev) { (void)h; (void)prev; return 0; }
+uint32_t NtSetInformationThread(void *h, uint32_t c, const void *i, uint32_t l) { (void)h; (void)c; (void)i; (void)l; return 0; }
+uint32_t NtWaitForSingleObject(void *h, uint8_t a, const int64_t *t) { (void)h; (void)a; (void)t; return 0; }
+void RtlInitUnicodeString(void *dst, const uint16_t *src) { (void)dst; (void)src; }
+int test_get_counts(int idx) {
+    return idx == 0 ? alloc_calls : idx == 1 ? free_calls : idx == 2 ? qpc_calls : sysinfo_calls;
+}
+""",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["clang", "-shared", "-fPIC", "-Wl,-soname,ntdll.so", str(fake_c), "-o", str(fake_so)],
+                check=True,
+            )
+            nt_child = f"""
+import ctypes
+nt = ctypes.CDLL({str(fake_so)!r})
+lib = ctypes.CDLL({str(so_path)!r})
+ENTRY = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
+wow_arr = (ctypes.c_void_p * 39).in_dll(lib, "__wine_unix_call_wow64_funcs")
+wow = [ENTRY(wow_arr[i]) for i in range(39)]
+arr = (ctypes.c_void_p * 39).in_dll(lib, "__wine_unix_call_funcs")
+funcs = [ENTRY(arr[i]) for i in range(39)]
+assert wow[0](None) == 0
+assert nt.test_get_counts(3) == 1
+class TC(ctypes.Structure):
+    _fields_ = [("name", ctypes.c_void_p), ("priority", ctypes.c_int32)]
+tc = TC(None, -1)
+assert funcs[27](ctypes.byref(tc)) == 0 and tc.priority == 3
+class WFX(ctypes.Structure):
+    _layout_ = "ms"
+    _pack_ = 2
+    _fields_ = [("tag", ctypes.c_uint16), ("ch", ctypes.c_uint16), ("rate", ctypes.c_uint32), ("avg", ctypes.c_uint32), ("align", ctypes.c_uint16), ("bits", ctypes.c_uint16), ("cb", ctypes.c_uint16)]
+class CS(ctypes.Structure):
+    _fields_ = [("name", ctypes.c_void_p), ("dev", ctypes.c_char_p), ("flow", ctypes.c_uint32), ("share", ctypes.c_uint32), ("flags", ctypes.c_uint32), ("dur", ctypes.c_int64), ("per", ctypes.c_int64), ("fmt", ctypes.c_void_p), ("res", ctypes.c_uint32), ("ch", ctypes.POINTER(ctypes.c_uint32)), ("st", ctypes.POINTER(ctypes.c_uint64)), ("cat", ctypes.c_uint32)]
+class GP(ctypes.Structure):
+    _fields_ = [("st", ctypes.c_uint64), ("dev", ctypes.c_int32), ("res", ctypes.c_uint32), ("pos", ctypes.POINTER(ctypes.c_uint64)), ("qpc", ctypes.POINTER(ctypes.c_uint64))]
+class RS(ctypes.Structure):
+    _fields_ = [("st", ctypes.c_uint64), ("res", ctypes.c_uint32)]
+wfx = WFX(3, 2, 48000, 48000*8, 8, 32, 0)
+ch, st = ctypes.c_uint32(0), ctypes.c_uint64(0)
+assert funcs[2](None) == 0
+cs = CS(None, b"", 0, 0, 0, 500000, 0, ctypes.cast(ctypes.byref(wfx), ctypes.c_void_p), 1, ctypes.pointer(ch), ctypes.pointer(st), 0)
+assert funcs[5](ctypes.byref(cs)) == 0 and cs.res == 0
+assert nt.test_get_counts(0) >= 1
+pos, qpc = ctypes.c_uint64(0), ctypes.c_uint64(0)
+gp = GP(st.value, 0, 1, ctypes.pointer(pos), ctypes.pointer(qpc))
+assert funcs[23](ctypes.byref(gp)) == 0 and gp.res == 0 and qpc.value == 123456789
+assert nt.test_get_counts(2) == 1
+assert funcs[6](ctypes.byref(RS(st.value, 1))) == 0
+assert nt.test_get_counts(1) >= 1
+assert funcs[3](None) == 0
+assert funcs[1](None) == 0
+"""
+            subprocess.run([sys.executable, "-c", nt_child], check=True)
 
 
 if __name__ == "__main__":

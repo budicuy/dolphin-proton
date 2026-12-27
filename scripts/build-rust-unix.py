@@ -123,6 +123,13 @@ TARGETS: dict[str, UnixTarget] = {
         expected_funcs=17,
         expected_wow64_funcs=0,
     ),
+    "winepipewire": UnixTarget(
+        name="winepipewire",
+        source="unix/winepipewire/lib.rs",
+        output_name="winepipewire.so",
+        expected_funcs=39,
+        expected_wow64_funcs=39,
+    ),
 }
 
 

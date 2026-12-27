@@ -7,9 +7,11 @@ use core::mem::size_of;
 use crate::abi::{
     AF_NETLINK, BUS_BLUETOOTH_LINUX, BUS_TYPE_BLUETOOTH, BUS_TYPE_UNKNOWN, BUS_TYPE_USB,
     BUS_USB_LINUX, DIRENT_D_NAME_OFFSET, DeviceDesc, MAX_PATH, NETLINK_KOBJECT_UEVENT, O_CLOEXEC,
-    O_RDONLY, RTMGRP_NONE_KOBJ_UEVENT, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SockAddrNl, bind,
-    close, closedir, opendir, open, read, readdir, realpath, socket,
+    O_RDONLY, RTMGRP_NONE_KOBJ_UEVENT, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SockAddrNl,
+    UDEV_MONITOR_NETLINK_UDEV, bind, close, closedir, opendir, open, read, readdir, realpath,
+    socket,
 };
+use crate::mappings::{extract_uevent_payload, is_numbered_name, parse_devname_base};
 use crate::runtime::c_strlen;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -162,14 +164,6 @@ pub fn utf8_to_utf16(src: &[u8], dst: &mut [u16; MAX_PATH]) {
     dst[out] = 0;
 }
 
-/// Match exact `<prefix><digits>` (e.g. `hidraw4`, `event12`).
-pub fn is_numbered_name(name: &[u8], prefix: &[u8]) -> bool {
-    if name.len() <= prefix.len() || &name[..prefix.len()] != prefix {
-        return false;
-    }
-    name[prefix.len()..].iter().all(|b| b.is_ascii_digit())
-}
-
 fn copy_c_path(dst: &mut [u8], parts: &[&[u8]]) -> Option<usize> {
     let mut off = 0usize;
     for part in parts {
@@ -191,8 +185,10 @@ pub fn build_devnode(sub: Subsystem, base: &[u8], dst: &mut [u8; MAX_PATH]) -> O
     copy_c_path(dst, &[dir, base])
 }
 
-/// Open a non-blocking `NETLINK_KOBJECT_UEVENT` multicast socket.
-/// Returns `-1` gracefully if restricted (e.g. unprivileged container).
+/// Open a non-blocking `NETLINK_KOBJECT_UEVENT` multicast socket subscribed to
+/// both `KERNEL` (1) and `UDEV` (2) groups so hotplugged devices get picked up
+/// after `systemd-udevd` applies `uaccess` ACLs; falls back to group `1` if `1|2`
+/// is rejected. Returns `-1` gracefully if netlink is restricted.
 pub fn open_uevent_socket() -> c_int {
     let fd = unsafe {
         socket(
@@ -204,33 +200,49 @@ pub fn open_uevent_socket() -> c_int {
     if fd < 0 {
         return -1;
     }
-    let addr = SockAddrNl {
+    let addr_both = SockAddrNl {
         nl_family: AF_NETLINK,
         nl_pad: 0,
         nl_pid: 0,
-        nl_groups: RTMGRP_NONE_KOBJ_UEVENT,
+        nl_groups: RTMGRP_NONE_KOBJ_UEVENT | UDEV_MONITOR_NETLINK_UDEV,
     };
     let rc = unsafe {
         bind(
             fd,
-            (&raw const addr) as *const c_void,
+            (&raw const addr_both) as *const c_void,
             size_of::<SockAddrNl>() as u32,
         )
     };
     if rc < 0 {
-        unsafe { close(fd) };
-        return -1;
+        let addr_kernel = SockAddrNl {
+            nl_family: AF_NETLINK,
+            nl_pad: 0,
+            nl_pid: 0,
+            nl_groups: RTMGRP_NONE_KOBJ_UEVENT,
+        };
+        let rc2 = unsafe {
+            bind(
+                fd,
+                (&raw const addr_kernel) as *const c_void,
+                size_of::<SockAddrNl>() as u32,
+            )
+        };
+        if rc2 < 0 {
+            unsafe { close(fd) };
+            return -1;
+        }
     }
     fd
 }
 
-/// Parse a NUL-separated kernel kobject uevent datagram.
+/// Parse a raw kernel kobject uevent or `libudev` monitor datagram.
 pub fn parse_uevent_message(buf: &[u8]) -> Option<UeventMsg> {
+    let payload = extract_uevent_payload(buf)?;
     let mut action: Option<UeventAction> = None;
     let mut subsystem: Option<Subsystem> = None;
     let mut devname: &[u8] = &[];
 
-    for part in buf.split(|&b| b == 0) {
+    for part in payload.split(|&b| b == 0) {
         if part.is_empty() {
             continue;
         }
@@ -262,21 +274,7 @@ pub fn parse_uevent_message(buf: &[u8]) -> Option<UeventMsg> {
 
     let action = action?;
     let subsystem = subsystem?;
-    let base = match subsystem {
-        Subsystem::Hidraw => {
-            if !is_numbered_name(devname, b"hidraw") {
-                return None;
-            }
-            devname
-        }
-        Subsystem::Input => {
-            let tail = devname.strip_prefix(b"input/").unwrap_or(devname);
-            if !is_numbered_name(tail, b"event") {
-                return None;
-            }
-            tail
-        }
-    };
+    let base = parse_devname_base(devname, subsystem == Subsystem::Hidraw)?;
     if base.len() >= 64 {
         return None;
     }
@@ -521,6 +519,9 @@ pub fn read_sysfs_device_info(sub: Subsystem, base: &[u8]) -> SysfsDeviceInfo {
                     if info.serial_len == 0 {
                         info.serial_len = read_attr_into(dir, b"serial", &mut info.serial);
                     }
+                    // Stop at the device's own usb_device node so parent hubs/root hubs
+                    // (e.g. "xHCI Host Controller") never overwrite controller strings.
+                    break;
                 }
             }
         }

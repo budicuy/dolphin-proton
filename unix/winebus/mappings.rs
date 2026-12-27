@@ -1378,6 +1378,50 @@ pub fn build_evdev_descriptor(
     Some((b, haptics_ids))
 }
 
+/// Extract NUL-separated `KEY=VAL` payload from either a raw kernel kobject uevent
+/// (netlink group 1) or a `libudev` monitor packet (netlink group 2, 40-byte header
+/// starting with `"libudev\0"` and big-endian magic `0xfeedcafe`).
+pub fn extract_uevent_payload(buf: &[u8]) -> Option<&[u8]> {
+    const LIBUDEV_PREFIX: &[u8] = b"libudev\0";
+    const LIBUDEV_MAGIC_BE: [u8; 4] = [0xFE, 0xED, 0xCA, 0xFE];
+    const LIBUDEV_HEADER_LEN: usize = 40;
+
+    if buf.starts_with(LIBUDEV_PREFIX) {
+        if buf.len() < LIBUDEV_HEADER_LEN || buf[8..12] != LIBUDEV_MAGIC_BE {
+            return None;
+        }
+        let props_off = u32::from_ne_bytes([buf[16], buf[17], buf[18], buf[19]]) as usize;
+        let props_len = u32::from_ne_bytes([buf[20], buf[21], buf[22], buf[23]]) as usize;
+        if props_off < LIBUDEV_HEADER_LEN || props_off > buf.len() {
+            return None;
+        }
+        let end = props_off.saturating_add(props_len).min(buf.len());
+        Some(&buf[props_off..end])
+    } else {
+        Some(buf)
+    }
+}
+
+/// Match exact `<prefix><digits>` (e.g. `hidraw4`, `event12`).
+pub fn is_numbered_name(name: &[u8], prefix: &[u8]) -> bool {
+    if name.len() <= prefix.len() || &name[..prefix.len()] != prefix {
+        return false;
+    }
+    name[prefix.len()..].iter().all(|b| b.is_ascii_digit())
+}
+
+/// Normalize `DEVNAME=` from either kernel uevent (`input/event7`, `hidraw4`) or
+/// `systemd-udevd` monitor packet (`/dev/input/event7`, `/dev/hidraw4`).
+pub fn parse_devname_base(devname: &[u8], is_hidraw: bool) -> Option<&[u8]> {
+    let stripped = devname.strip_prefix(b"/dev/").unwrap_or(devname);
+    if is_hidraw {
+        is_numbered_name(stripped, b"hidraw").then_some(stripped)
+    } else {
+        let tail = stripped.strip_prefix(b"input/").unwrap_or(stripped);
+        is_numbered_name(tail, b"event").then_some(tail)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1610,5 +1654,42 @@ mod tests {
         assert_eq!(kd.as_slice()[0], 0x06);
         assert_eq!(*kd.as_slice().last().unwrap(), 0xC0);
         assert_eq!(ks.button_count, 102);
+    }
+
+    #[test]
+    fn uevent_payload_and_devname_parsing() {
+        // Raw kernel kobject uevent
+        let raw = b"add@/devices/foo\0ACTION=add\0SUBSYSTEM=input\0DEVNAME=input/event7\0";
+        assert_eq!(extract_uevent_payload(raw), Some(&raw[..]));
+        assert_eq!(parse_devname_base(b"input/event7", false), Some(&b"event7"[..]));
+        assert_eq!(parse_devname_base(b"/dev/input/event7", false), Some(&b"event7"[..]));
+        assert_eq!(parse_devname_base(b"event7", false), Some(&b"event7"[..]));
+        assert_eq!(parse_devname_base(b"/dev/hidraw4", true), Some(&b"hidraw4"[..]));
+        assert_eq!(parse_devname_base(b"hidraw4", true), Some(&b"hidraw4"[..]));
+        assert_eq!(parse_devname_base(b"/dev/input/js0", false), None);
+        assert_eq!(parse_devname_base(b"/dev/hidrawX", true), None);
+
+        // Valid libudev monitor packet (group 2): 40-byte header + NUL-separated properties
+        let props = b"ACTION=add\0SUBSYSTEM=input\0DEVNAME=/dev/input/event7\0";
+        let mut pkt = [0u8; 40 + 53];
+        pkt[..8].copy_from_slice(b"libudev\0");
+        pkt[8..12].copy_from_slice(&[0xFE, 0xED, 0xCA, 0xFE]);
+        pkt[12..16].copy_from_slice(&40u32.to_ne_bytes());
+        pkt[16..20].copy_from_slice(&40u32.to_ne_bytes());
+        pkt[20..24].copy_from_slice(&(props.len() as u32).to_ne_bytes());
+        pkt[40..].copy_from_slice(props);
+        assert_eq!(extract_uevent_payload(&pkt), Some(&props[..]));
+
+        // Truncated header, bad magic, and out-of-bounds offset are rejected
+        assert_eq!(extract_uevent_payload(b"libudev\0short"), None);
+        let mut bad_magic = pkt;
+        bad_magic[8] = 0x00;
+        assert_eq!(extract_uevent_payload(&bad_magic), None);
+        let mut bad_off = pkt;
+        bad_off[16..20].copy_from_slice(&16u32.to_ne_bytes());
+        assert_eq!(extract_uevent_payload(&bad_off), None);
+        let mut oob_off = pkt;
+        oob_off[16..20].copy_from_slice(&999u32.to_ne_bytes());
+        assert_eq!(extract_uevent_payload(&oob_off), None);
     }
 }

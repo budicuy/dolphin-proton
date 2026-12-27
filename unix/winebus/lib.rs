@@ -587,7 +587,7 @@ unsafe fn process_uevent_fd(bus: &mut BusState) -> bool {
     if bus.uevent_fd < 0 {
         return false;
     }
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; 8192];
     let mut enobufs_count = 0usize;
     loop {
         let n = unsafe { recv(bus.uevent_fd, buf.as_mut_ptr() as *mut c_void, buf.len(), 0) };

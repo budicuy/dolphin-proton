@@ -3658,6 +3658,45 @@ else:
 """
         subprocess.run([sys.executable, "-c", nl_child], check=True, timeout=5)
 
+        # Ensure live sysfs walk stops at the device's own usb_device node
+        usb_child = f"""
+import ctypes, threading, time
+lib = ctypes.CDLL({str(so_path)!r})
+ENTRY = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
+arr = (ctypes.c_void_p * 17).in_dll(lib, "__wine_unix_call_funcs")
+funcs = [ENTRY(arr[i]) for i in range(17)]
+class ListEntry(ctypes.Structure):
+    _fields_ = [("next", ctypes.c_void_p), ("prev", ctypes.c_void_p)]
+class BusOptions(ctypes.Structure):
+    _fields_ = [
+        ("disable_sdl", ctypes.c_int32), ("disable_hidraw", ctypes.c_int32),
+        ("disable_input", ctypes.c_int32), ("disable_udevd", ctypes.c_int32),
+        ("split_controllers", ctypes.c_int32), ("map_controllers", ctypes.c_int32),
+        ("mappings_count", ctypes.c_uint32), ("devices", ListEntry), ("mappings", ctypes.c_void_p),
+    ]
+class DeviceDesc(ctypes.Structure):
+    _fields_ = [
+        ("vid", ctypes.c_uint32), ("pid", ctypes.c_uint32), ("version", ctypes.c_uint32),
+        ("input", ctypes.c_uint32), ("uid", ctypes.c_uint32), ("bus_type", ctypes.c_uint32),
+        ("is_gamepad", ctypes.c_int32), ("is_hidraw", ctypes.c_int32),
+        ("manufacturer", ctypes.c_uint16 * 260), ("product", ctypes.c_uint16 * 260),
+        ("serialnumber", ctypes.c_uint16 * 260), ("bus_container_id", ctypes.c_ubyte * 16),
+    ]
+class BusEvent(ctypes.Structure):
+    _fields_ = [("event_type", ctypes.c_uint32), ("_pad", ctypes.c_uint32), ("device", ctypes.c_uint64), ("desc", DeviceDesc), ("extra", ctypes.c_ubyte * 1024)]
+opts = BusOptions(disable_sdl=1, disable_hidraw=0, disable_input=0, disable_udevd=0)
+assert funcs[3](ctypes.byref(opts)) == 0
+ev = BusEvent()
+threading.Thread(target=lambda: (time.sleep(0.15), funcs[5](None)), daemon=True).start()
+while funcs[4](ctypes.byref(ev)) == 0x103:
+    if ev.event_type == 2:
+        prod = bytes(ev.desc.product).decode("utf-16-le").split("\\x00")[0]
+        mfg = bytes(ev.desc.manufacturer).decode("utf-16-le").split("\\x00")[0]
+        assert prod != "xHCI Host Controller", f"USB walk leaked root hub product: {{prod!r}}"
+        assert "xhci-hcd" not in mfg, f"USB walk leaked root hub manufacturer: {{mfg!r}}"
+"""
+        subprocess.run([sys.executable, "-c", usb_child], check=True, timeout=5)
+
         # Run host Rust unit tests in unix/winebus/mappings.rs
         with tempfile.TemporaryDirectory() as tmp:
             test_bin = Path(tmp) / "test_winebus"

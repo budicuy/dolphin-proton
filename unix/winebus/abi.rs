@@ -52,6 +52,7 @@ pub const SOCK_NONBLOCK: c_int = 0x800;
 pub const SOCK_CLOEXEC: c_int = 0x80000;
 pub const NETLINK_KOBJECT_UEVENT: c_int = 15;
 pub const RTMGRP_NONE_KOBJ_UEVENT: u32 = 1;
+pub const UDEV_MONITOR_NETLINK_UDEV: u32 = 2;
 
 // Linux hidraw ioctls (verified via clang against linux/hidraw.h)
 pub const HIDRAW_MAX_DESCRIPTOR_SIZE: usize = 4096;

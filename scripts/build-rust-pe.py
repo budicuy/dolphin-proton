@@ -727,6 +727,27 @@ TARGETS: dict[str, PeTarget] = {
         wine_builtin=True,
         default_stage_subdir="rust-pe/x86_64-windows",
     ),
+    "cfgmgr32": PeTarget(
+        name="cfgmgr32",
+        kind="dll",
+        source="win32/dll/cfgmgr32/lib.rs",
+        output_name="cfgmgr32.dll",
+        entry="_DllMainCRTStartup",
+        import_defs=(
+            "win32/dll/cfgmgr32/advapi32.def",
+            "win32/dll/cfgmgr32/kernel32.def",
+            "win32/dll/cfgmgr32/ntdll.def",
+            "win32/dll/cfgmgr32/sechost.def",
+        ),
+        export_def="win32/dll/cfgmgr32/exports.def",
+        include_syms=(
+            "cfgmgr32_stub_not_impl",
+            "cfgmgr32_stub_hr_not_impl",
+            "cfgmgr32_stub_zero",
+        ),
+        wine_builtin=True,
+        default_stage_subdir="rust-pe/x86_64-windows",
+    ),
 }
 
 

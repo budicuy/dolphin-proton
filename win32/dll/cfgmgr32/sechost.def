@@ -1,0 +1,4 @@
+LIBRARY sechost.dll
+EXPORTS
+    I_ScRegisterDeviceNotification
+    I_ScUnregisterDeviceNotification

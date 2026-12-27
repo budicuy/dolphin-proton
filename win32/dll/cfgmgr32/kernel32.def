@@ -1,0 +1,16 @@
+LIBRARY kernel32.dll
+EXPORTS
+    CloseHandle
+    CreateEventW
+    DisableThreadLibraryCalls
+    GetLastError
+    GetProcessHeap
+    HeapAlloc
+    HeapFree
+    HeapReAlloc
+    IsBadReadPtr
+    MultiByteToWideChar
+    SetEvent
+    TrySubmitThreadpoolCallback
+    WaitForSingleObject
+    WideCharToMultiByte

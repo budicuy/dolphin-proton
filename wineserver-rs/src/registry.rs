@@ -84,11 +84,17 @@ pub struct KeyValue {
 
 #[derive(Debug, Clone)]
 pub struct NotifyEntry {
-    pub proc_id: u64,
+    pub owner_tag: u64,
     pub hkey: u32,
-    pub events: Vec<u32>,
+    pub event_token: u64,
     pub subtree: bool,
     pub filter: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StandaloneNotify {
+    pub owner_tag: u64,
+    pub event_token: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -334,6 +340,14 @@ impl Registry {
     }
 
     pub fn load_from_prefix(prefix: &Path) -> std::io::Result<Self> {
+        let winearch = std::env::var("WINEARCH").ok();
+        Self::load_from_prefix_with_arch(prefix, winearch.as_deref())
+    }
+
+    pub fn load_from_prefix_with_arch(
+        prefix: &Path,
+        winearch: Option<&str>,
+    ) -> std::io::Result<Self> {
         let now = current_nt_time();
         let mut reg = Self::new_empty();
         reg.prefix = prefix.to_path_buf();
@@ -349,6 +363,11 @@ impl Registry {
                 );
             }
         } else {
+            reg.prefix_type = if winearch == Some("win32") {
+                PrefixType::Win32
+            } else {
+                PrefixType::Win64
+            };
             let cs = reg.create_key_recursive_raw(
                 hklm,
                 &ascii_to_utf16("System\\CurrentControlSet"),
@@ -419,6 +438,10 @@ impl Registry {
         Ok(reg)
     }
 
+    pub fn root_key_id(&self) -> KeyId {
+        self.root_id
+    }
+
     pub fn hklm_id(&self) -> KeyId {
         self.hklm_id
     }
@@ -437,6 +460,50 @@ impl Registry {
 
     pub fn node_count(&self) -> usize {
         self.nodes.len()
+    }
+
+    fn validate_key_id(&self, key_id: KeyId) -> Result<(), u32> {
+        let node = self.nodes.get(key_id).ok_or(STATUS_INVALID_HANDLE)?;
+        if (node.flags & KEY_DELETED) != 0 {
+            return Err(STATUS_KEY_DELETED);
+        }
+        Ok(())
+    }
+
+    pub fn query_key_full_name_utf16(&self, key_id: KeyId) -> Vec<u16> {
+        if key_id >= self.nodes.len() {
+            return Vec::new();
+        }
+        self.full_key_name_utf16(key_id)
+    }
+
+    pub fn key_sd(&self, key_id: KeyId) -> Vec<u8> {
+        let Some(node) = self.nodes.get(key_id) else {
+            return default_wire_sd();
+        };
+        if node.sd.is_empty() {
+            default_wire_sd()
+        } else {
+            node.sd.clone()
+        }
+    }
+
+    pub fn set_key_sd(&mut self, key_id: KeyId, sd: Vec<u8>) {
+        if let Some(node) = self.nodes.get_mut(key_id) {
+            node.sd = sd;
+        }
+    }
+
+    pub fn inc_key_handle_count(&mut self, key_id: KeyId) {
+        if let Some(node) = self.nodes.get_mut(key_id) {
+            node.handle_count = node.handle_count.saturating_add(1);
+        }
+    }
+
+    pub fn dec_key_handle_count(&mut self, key_id: KeyId) {
+        if let Some(node) = self.nodes.get_mut(key_id) {
+            node.handle_count = node.handle_count.saturating_sub(1);
+        }
     }
 
     pub fn set_key_flag_raw(&mut self, id: KeyId, flag: u32) {
@@ -720,19 +787,17 @@ impl Registry {
     fn drain_matching_notifies(
         &mut self,
         key_id: KeyId,
-        proc_id: u64,
+        owner_tag: u64,
         hkey: u32,
     ) -> Vec<TriggeredNotify> {
         let mut out = Vec::new();
         let mut keep = Vec::new();
         for n in self.nodes[key_id].notifies.drain(..) {
-            if n.proc_id == proc_id && n.hkey == hkey {
-                for ev in n.events {
-                    out.push(TriggeredNotify {
-                        proc_id: n.proc_id,
-                        event_handle: ev,
-                    });
-                }
+            if n.owner_tag == owner_tag && n.hkey == hkey {
+                out.push(TriggeredNotify {
+                    proc_id: n.owner_tag,
+                    event_handle: n.event_token as u32,
+                });
             } else {
                 keep.push(n);
             }
@@ -741,22 +806,26 @@ impl Registry {
         out
     }
 
+    pub fn remove_notify_owner(&mut self, owner_tag: u64) {
+        for node in &mut self.nodes {
+            node.notifies.retain(|n| n.owner_tag != owner_tag);
+        }
+    }
+
     fn check_notifies(
         &mut self,
         key_id: KeyId,
         change: u32,
         direct: bool,
-        out: &mut Vec<TriggeredNotify>,
+        out: &mut Vec<StandaloneNotify>,
     ) {
         let mut keep = Vec::new();
         for n in self.nodes[key_id].notifies.drain(..) {
             if (direct || n.subtree) && (change & n.filter) != 0 {
-                for ev in n.events {
-                    out.push(TriggeredNotify {
-                        proc_id: n.proc_id,
-                        event_handle: ev,
-                    });
-                }
+                out.push(StandaloneNotify {
+                    owner_tag: n.owner_tag,
+                    event_token: n.event_token,
+                });
             } else {
                 keep.push(n);
             }
@@ -764,7 +833,7 @@ impl Registry {
         self.nodes[key_id].notifies = keep;
     }
 
-    fn touch_key(&mut self, key_id: KeyId, change: u32) -> Vec<TriggeredNotify> {
+    fn touch_key_core(&mut self, key_id: KeyId, change: u32) -> Vec<StandaloneNotify> {
         self.nodes[key_id].modif = current_nt_time();
         self.mark_dirty(key_id);
         let mut out = Vec::new();
@@ -775,6 +844,16 @@ impl Registry {
             cur = self.nodes[p].parent;
         }
         out
+    }
+
+    fn to_triggered(notifies: Vec<StandaloneNotify>) -> Vec<TriggeredNotify> {
+        notifies
+            .into_iter()
+            .map(|n| TriggeredNotify {
+                proc_id: n.owner_tag,
+                event_handle: n.event_token as u32,
+            })
+            .collect()
     }
 
     // --- Path & symlink resolution ---
@@ -1007,60 +1086,41 @@ impl Registry {
         Ok((cur, None))
     }
 
-    // --- Protocol Request Handlers ---
+    // --- KeyId-based Core API (shared by standalone & proxy handlers) ---
 
-    pub fn handle_create_key(
+    #[allow(clippy::too_many_arguments)]
+    fn create_key_inner(
         &mut self,
-        proc_id: u64,
+        parent_key: Option<KeyId>,
+        name_utf16: &[u16],
+        class: &[u8],
+        sd: &[u8],
+        access: u32,
+        options: u32,
+        attributes: u32,
         is_wow64: bool,
-        req: &RawRequest,
-    ) -> (RawReply, Vec<TriggeredNotify>) {
-        let mut reply = RawReply::zeroed();
-        let mut access = req.read_u32(CREATE_KEY_REQ_ACCESS_OFF);
-        let options = req.read_u32(CREATE_KEY_REQ_OPTIONS_OFF);
+        fire_notifies: bool,
+    ) -> Result<(KeyId, u32, Vec<StandaloneNotify>), u32> {
+        if let Some(p) = parent_key {
+            self.validate_key_id(p)?;
+        }
+        let mut access = access;
         if !is_wow64 {
             access = (access & !KEY_WOW64_32KEY) | KEY_WOW64_64KEY;
         }
-        let (attr, sd, name_bytes, after_data) = match parse_object_attributes(&req.data) {
-            Ok(parts) => parts,
-            Err(status) => {
-                reply.set_error(status);
-                return (reply, Vec::new());
-            }
-        };
-        let parent = if attr.rootdir != 0 {
-            match self.lookup_hkey(proc_id, attr.rootdir, 0) {
-                Ok(entry) => Some(entry.key_id),
-                Err(status) => {
-                    reply.set_error(status);
-                    return (reply, Vec::new());
-                }
-            }
-        } else {
-            None
-        };
-        let name = bytes_to_utf16(name_bytes);
         let effective_attrs = if (options & REG_OPTION_CREATE_LINK) != 0 {
-            attr.attributes | OBJ_OPENLINK
+            attributes | OBJ_OPENLINK
         } else {
-            attr.attributes
+            attributes
         };
         let (target_or_parent, leaf_opt) =
-            match self.resolve_path(parent, &name, access, effective_attrs, true) {
-                Ok(res) => res,
-                Err(status) => {
-                    reply.set_error(status);
-                    return (reply, Vec::new());
-                }
-            };
+            self.resolve_path(parent_key, name_utf16, access, effective_attrs, true)?;
 
-        let mut triggered = Vec::new();
-        let (key_id, status) = if let Some(leaf_name) = leaf_opt {
+        if let Some(leaf_name) = leaf_opt {
             if (options & REG_OPTION_VOLATILE) == 0
                 && (self.nodes[target_or_parent].flags & KEY_VOLATILE) != 0
             {
-                reply.set_error(STATUS_CHILD_MUST_BE_VOLATILE);
-                return (reply, Vec::new());
+                return Err(STATUS_CHILD_MUST_BE_VOLATILE);
             }
             let now = current_nt_time();
             let id = self.insert_child_raw(target_or_parent, leaf_name, now);
@@ -1075,99 +1135,82 @@ impl Registry {
             if !sd.is_empty() {
                 self.nodes[id].sd = sd.to_vec();
             }
-            if !after_data.is_empty() {
-                let even = after_data.len() & !1;
-                self.nodes[id].class = after_data[..even].to_vec();
+            if !class.is_empty() {
+                let even = class.len() & !1;
+                self.nodes[id].class = class[..even].to_vec();
             }
-            triggered = self.touch_key(target_or_parent, REG_NOTIFY_CHANGE_NAME);
-            (id, STATUS_SUCCESS)
+            let triggered = if fire_notifies {
+                self.touch_key_core(target_or_parent, REG_NOTIFY_CHANGE_NAME)
+            } else {
+                self.nodes[target_or_parent].modif = current_nt_time();
+                self.mark_dirty(target_or_parent);
+                Vec::new()
+            };
+            Ok((id, STATUS_SUCCESS, triggered))
         } else {
             let st = if (self.nodes[target_or_parent].flags & KEY_PREDEF) != 0 {
                 STATUS_PREDEFINED_HANDLE
             } else {
                 STATUS_OBJECT_NAME_EXISTS
             };
-            if !after_data.is_empty() {
-                let even = after_data.len() & !1;
-                self.nodes[target_or_parent].class = after_data[..even].to_vec();
+            if !class.is_empty() {
+                let even = class.len() & !1;
+                self.nodes[target_or_parent].class = class[..even].to_vec();
             }
-            (target_or_parent, st)
-        };
-
-        let hkey = self.alloc_handle(proc_id, key_id, access, attr.attributes);
-        reply.set_error(status);
-        reply.write_u32(CREATE_KEY_REPLY_HKEY_OFF, hkey);
-        (reply, triggered)
+            Ok((target_or_parent, st, Vec::new()))
+        }
     }
 
-    pub fn handle_open_key(&mut self, proc_id: u64, is_wow64: bool, req: &RawRequest) -> RawReply {
-        let mut reply = RawReply::zeroed();
-        let parent_handle = req.read_u32(OPEN_KEY_REQ_PARENT_OFF);
-        let mut access = req.read_u32(OPEN_KEY_REQ_ACCESS_OFF);
-        let attributes = req.read_u32(OPEN_KEY_REQ_ATTRIBUTES_OFF);
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_key_core(
+        &mut self,
+        parent_key: Option<KeyId>,
+        name_utf16: &[u16],
+        class: &[u8],
+        sd: &[u8],
+        access: u32,
+        options: u32,
+        attributes: u32,
+        is_wow64: bool,
+    ) -> Result<(KeyId, u32), u32> {
+        let (key_id, status, _) = self.create_key_inner(
+            parent_key, name_utf16, class, sd, access, options, attributes, is_wow64, false,
+        )?;
+        Ok((key_id, status))
+    }
+
+    pub fn open_key_core(
+        &mut self,
+        parent_key: Option<KeyId>,
+        name_utf16: &[u16],
+        access: u32,
+        attributes: u32,
+        is_wow64: bool,
+    ) -> Result<KeyId, u32> {
+        if let Some(p) = parent_key {
+            self.validate_key_id(p)?;
+        }
+        let mut access = access;
         if !is_wow64 {
             access = (access & !KEY_WOW64_32KEY) | KEY_WOW64_64KEY;
         }
-        if req.data.len() >= 65534 {
-            reply.set_error(STATUS_OBJECT_NAME_INVALID);
-            return reply;
+        if name_utf16.len() * 2 >= 65534 {
+            return Err(STATUS_OBJECT_NAME_INVALID);
         }
-        let parent = if parent_handle != 0 {
-            match self.lookup_hkey(proc_id, parent_handle, 0) {
-                Ok(entry) => Some(entry.key_id),
-                Err(status) => {
-                    reply.set_error(status);
-                    return reply;
-                }
-            }
-        } else {
-            None
-        };
-        let name = bytes_to_utf16(&req.data);
-        let (key_id, _) = match self.resolve_path(parent, &name, access, attributes, false) {
-            Ok(res) => res,
-            Err(status) => {
-                reply.set_error(status);
-                return reply;
-            }
-        };
-        let hkey = self.alloc_handle(proc_id, key_id, access, attributes);
-        let status = if (self.nodes[key_id].flags & KEY_PREDEF) != 0 {
-            STATUS_PREDEFINED_HANDLE
-        } else {
-            STATUS_SUCCESS
-        };
-        reply.set_error(status);
-        reply.write_u32(OPEN_KEY_REPLY_HKEY_OFF, hkey);
-        reply
+        let (key_id, _) = self.resolve_path(parent_key, name_utf16, access, attributes, false)?;
+        Ok(key_id)
     }
 
-    pub fn handle_delete_key(
-        &mut self,
-        proc_id: u64,
-        req: &RawRequest,
-    ) -> (RawReply, Vec<TriggeredNotify>) {
-        let mut reply = RawReply::zeroed();
-        let hkey = req.read_u32(DELETE_KEY_REQ_HKEY_OFF);
-        let entry = match self.lookup_hkey(proc_id, hkey, 0) {
-            Ok(e) => e,
-            Err(status) => {
-                reply.set_error(status);
-                return (reply, Vec::new());
-            }
-        };
-        let key_id = entry.key_id;
+    pub fn delete_key_core(&mut self, key_id: KeyId) -> Result<Vec<StandaloneNotify>, u32> {
+        self.validate_key_id(key_id)?;
         let Some(parent_id) = self.nodes[key_id].parent else {
-            reply.set_error(STATUS_ACCESS_DENIED);
-            return (reply, Vec::new());
+            return Err(STATUS_ACCESS_DENIED);
         };
         if (self.nodes[key_id].flags & KEY_PREDEF) != 0 {
-            reply.set_error(STATUS_INVALID_HANDLE);
-            return (reply, Vec::new());
+            return Err(STATUS_INVALID_HANDLE);
         }
         if !self.nodes[key_id].subkeys.is_empty() {
-            reply.set_error(STATUS_ACCESS_DENIED);
-            return (reply, Vec::new());
+            return Err(STATUS_ACCESS_DENIED);
         }
         self.nodes[key_id].flags |= KEY_DELETED;
         if let Some(pos) = self.nodes[parent_id].subkeys.iter().position(|&id| id == key_id) {
@@ -1177,25 +1220,21 @@ impl Registry {
             self.nodes[parent_id].wow6432node = None;
         }
         self.nodes[key_id].parent = None;
-        let triggered = self.touch_key(parent_id, REG_NOTIFY_CHANGE_NAME);
-        reply.set_error(STATUS_SUCCESS);
-        (reply, triggered)
+        Ok(self.touch_key_core(parent_id, REG_NOTIFY_CHANGE_NAME))
     }
 
-    pub fn handle_enum_key(&self, proc_id: u64, req: &RawRequest) -> RawReply {
+    pub fn enum_key_core(
+        &self,
+        mut key_id: KeyId,
+        index: i32,
+        info_class: i32,
+        max_reply: usize,
+    ) -> RawReply {
         let mut reply = RawReply::zeroed();
-        let hkey = req.read_u32(ENUM_KEY_REQ_HKEY_OFF);
-        let index = req.read_i32(ENUM_KEY_REQ_INDEX_OFF);
-        let info_class = req.read_i32(ENUM_KEY_REQ_INFO_CLASS_OFF);
-        let required = if index == -1 { 0 } else { KEY_ENUMERATE_SUB_KEYS };
-        let entry = match self.lookup_hkey(proc_id, hkey, required) {
-            Ok(e) => e,
-            Err(status) => {
-                reply.set_error(status);
-                return reply;
-            }
-        };
-        let mut key_id = entry.key_id;
+        if let Err(status) = self.validate_key_id(key_id) {
+            reply.set_error(status);
+            return reply;
+        }
         if (self.nodes[key_id].flags & KEY_PREDEF) != 0 {
             reply.set_error(STATUS_INVALID_HANDLE);
             return reply;
@@ -1259,7 +1298,6 @@ impl Registry {
         reply.write_i64(ENUM_KEY_REPLY_MODIF_OFF, node.modif);
         reply.write_u32(ENUM_KEY_REPLY_TOTAL_OFF, total as u32);
 
-        let max_reply = req.reply_max_size() as usize;
         let out_len = total.min(max_reply);
         if out_len > 0 {
             let mut data = Vec::with_capacity(out_len);
@@ -1278,6 +1316,441 @@ impl Registry {
         }
         reply.set_error(STATUS_SUCCESS);
         reply
+    }
+
+    pub fn set_value_core(
+        &mut self,
+        key_id: KeyId,
+        name_utf16: &[u16],
+        val_type: u32,
+        data: &[u8],
+    ) -> Result<Vec<StandaloneNotify>, u32> {
+        self.validate_key_id(key_id)?;
+        if (self.nodes[key_id].flags & KEY_PREDEF) != 0 {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        if name_utf16.len() > MAX_VALUE_NAME_CHARS {
+            return Err(STATUS_NAME_TOO_LONG);
+        }
+        if (self.nodes[key_id].flags & KEY_SYMLINK) != 0
+            && (val_type != REG_LINK || !is_symlink_value_name(name_utf16))
+        {
+            return Err(STATUS_ACCESS_DENIED);
+        }
+        if let Ok(idx) = self.find_value(key_id, name_utf16) {
+            let cur = &self.nodes[key_id].values[idx];
+            if cur.val_type == val_type && cur.data == data {
+                return Ok(Vec::new());
+            }
+        }
+        self.set_value_raw(key_id, name_utf16.to_vec(), val_type, data.to_vec());
+        Ok(self.touch_key_core(key_id, REG_NOTIFY_CHANGE_LAST_SET))
+    }
+
+    pub fn get_value_core(&self, key_id: KeyId, name_utf16: &[u16], max_reply: usize) -> RawReply {
+        let mut reply = RawReply::zeroed();
+        if let Err(status) = self.validate_key_id(key_id) {
+            reply.set_error(status);
+            return reply;
+        }
+        if (self.nodes[key_id].flags & KEY_PREDEF) != 0 {
+            reply.set_error(STATUS_INVALID_HANDLE);
+            return reply;
+        }
+        match self.find_value(key_id, name_utf16) {
+            Ok(idx) => {
+                let v = &self.nodes[key_id].values[idx];
+                reply.write_u32(GET_KEY_VALUE_REPLY_TYPE_OFF, v.val_type);
+                reply.write_u32(GET_KEY_VALUE_REPLY_TOTAL_OFF, v.data.len() as u32);
+                let out_len = v.data.len().min(max_reply);
+                if out_len > 0 {
+                    reply.set_data(v.data[..out_len].to_vec());
+                }
+                reply.set_error(STATUS_SUCCESS);
+            }
+            Err(_) => {
+                reply.write_i32(GET_KEY_VALUE_REPLY_TYPE_OFF, -1);
+                reply.set_error(STATUS_OBJECT_NAME_NOT_FOUND);
+            }
+        }
+        reply
+    }
+
+    pub fn enum_value_core(
+        &self,
+        key_id: KeyId,
+        index: i32,
+        info_class: i32,
+        max_reply: usize,
+    ) -> RawReply {
+        let mut reply = RawReply::zeroed();
+        if let Err(status) = self.validate_key_id(key_id) {
+            reply.set_error(status);
+            return reply;
+        }
+        if (self.nodes[key_id].flags & KEY_PREDEF) != 0 {
+            reply.set_error(STATUS_INVALID_HANDLE);
+            return reply;
+        }
+        if index < 0 || (index as usize) >= self.nodes[key_id].values.len() {
+            reply.set_error(STATUS_NO_MORE_ENTRIES);
+            return reply;
+        }
+        let v = &self.nodes[key_id].values[index as usize];
+        let name_bytes = utf16_to_bytes(&v.name);
+        let mut namelen = name_bytes.len();
+        let total = match info_class {
+            KEY_VALUE_BASIC_INFO => namelen,
+            KEY_VALUE_FULL_INFO => namelen + v.data.len(),
+            KEY_VALUE_PARTIAL_INFO => {
+                namelen = 0;
+                v.data.len()
+            }
+            _ => {
+                reply.set_error(STATUS_INVALID_PARAMETER);
+                return reply;
+            }
+        };
+        reply.write_u32(ENUM_KEY_VALUE_REPLY_TYPE_OFF, v.val_type);
+        reply.write_u32(ENUM_KEY_VALUE_REPLY_TOTAL_OFF, total as u32);
+        let out_len = total.min(max_reply);
+        if out_len > 0 {
+            let mut data = Vec::with_capacity(out_len);
+            if out_len > namelen {
+                reply.write_u32(ENUM_KEY_VALUE_REPLY_NAMELEN_OFF, namelen as u32);
+                data.extend_from_slice(&name_bytes);
+                data.extend_from_slice(&v.data[..out_len - namelen]);
+            } else {
+                reply.write_u32(ENUM_KEY_VALUE_REPLY_NAMELEN_OFF, out_len as u32);
+                data.extend_from_slice(&name_bytes[..out_len]);
+            }
+            reply.set_data(data);
+        }
+        reply.set_error(STATUS_SUCCESS);
+        reply
+    }
+
+    pub fn delete_value_core(
+        &mut self,
+        key_id: KeyId,
+        name_utf16: &[u16],
+    ) -> Result<Vec<StandaloneNotify>, u32> {
+        self.validate_key_id(key_id)?;
+        if (self.nodes[key_id].flags & KEY_PREDEF) != 0 {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        match self.find_value(key_id, name_utf16) {
+            Ok(idx) => {
+                self.nodes[key_id].values.remove(idx);
+                Ok(self.touch_key_core(key_id, REG_NOTIFY_CHANGE_LAST_SET))
+            }
+            Err(_) => Err(STATUS_OBJECT_NAME_NOT_FOUND),
+        }
+    }
+
+    pub fn rename_key_core(
+        &mut self,
+        key_id: KeyId,
+        new_name_utf16: &[u16],
+    ) -> Result<Vec<StandaloneNotify>, u32> {
+        self.validate_key_id(key_id)?;
+        if new_name_utf16.is_empty()
+            || new_name_utf16.len() > MAX_KEY_NAME_CHARS
+            || new_name_utf16.contains(&(b'\\' as u16))
+        {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let Some(parent_id) = self.nodes[key_id].parent else {
+            return Err(STATUS_CANNOT_DELETE);
+        };
+        if self.find_subkey(parent_id, new_name_utf16).is_ok() {
+            return Err(STATUS_CANNOT_DELETE);
+        }
+        if self.nodes[parent_id].wow6432node == Some(key_id) || is_wow6432node_elem(new_name_utf16) {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        if let Some(pos) = self.nodes[parent_id].subkeys.iter().position(|&id| id == key_id) {
+            self.nodes[parent_id].subkeys.remove(pos);
+        }
+        self.nodes[key_id].name = new_name_utf16.to_vec();
+        let insert_at = self.find_subkey(parent_id, new_name_utf16).unwrap_err();
+        self.nodes[parent_id].subkeys.insert(insert_at, key_id);
+        Ok(self.touch_key_core(key_id, REG_NOTIFY_CHANGE_NAME))
+    }
+
+    fn flush_key_inner(&self, key_id: KeyId) -> Result<(i64, u32, u32, Vec<u8>), u32> {
+        self.validate_key_id(key_id)?;
+        let node = &self.nodes[key_id];
+        if (node.flags & KEY_DIRTY) == 0 || (node.flags & KEY_VOLATILE) != 0 {
+            return Ok((self.change_ts, 0, 0, Vec::new()));
+        }
+
+        let branches = self.find_branches_for_key(key_id);
+        let mut payloads = Vec::new();
+        let mut total = 0usize;
+        for br_idx in branches {
+            let br = &self.save_branches[br_idx];
+            if (self.nodes[br.key_id].flags & KEY_DIRTY) == 0 {
+                continue;
+            }
+            let path_bytes = br.filename.as_bytes();
+            let path_len = path_bytes.len() + 1;
+            let bin = serialize_registry_branch(self, br.key_id);
+            total += 4 + 4 + path_len + bin.len();
+            payloads.push((br_idx, path_bytes, bin));
+        }
+
+        let branch_count = payloads.len() as u32;
+        let mut buf = Vec::with_capacity(total);
+        for (br_idx, path_bytes, bin) in payloads {
+            buf.extend_from_slice(&(br_idx as i32).to_ne_bytes());
+            buf.extend_from_slice(&((path_bytes.len() + 1) as i32).to_ne_bytes());
+            buf.extend_from_slice(path_bytes);
+            buf.push(0);
+            buf.extend_from_slice(&bin);
+        }
+        Ok((self.change_ts, total as u32, branch_count, buf))
+    }
+
+    /// Returns `(ts, total_bytes, branch_count, payload)` for dirty save branches under `key_id`.
+    pub fn flush_key_core(&mut self, key_id: KeyId) -> Result<(i64, u32, u32, Vec<u8>), u32> {
+        self.flush_key_inner(key_id)
+    }
+
+    pub fn flush_key_done_core(&mut self, ts: i64, branch: u32) -> Result<(), u32> {
+        let Some(br) = self.save_branches.get(branch as usize) else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
+        let br_key = br.key_id;
+        self.make_clean(br_key, ts);
+        Ok(())
+    }
+
+    pub fn save_registry_core(&self, key_id: KeyId, max_reply: usize) -> RawReply {
+        let mut reply = RawReply::zeroed();
+        if let Err(status) = self.validate_key_id(key_id) {
+            reply.set_error(status);
+            return reply;
+        }
+        let bin = serialize_registry_branch(self, key_id);
+        reply.write_u32(SAVE_REGISTRY_REPLY_TOTAL_OFF, bin.len() as u32);
+        if bin.len() > max_reply {
+            reply.set_error(STATUS_BUFFER_TOO_SMALL);
+            return reply;
+        }
+        reply.set_data(bin);
+        reply.set_error(STATUS_SUCCESS);
+        reply
+    }
+
+    fn check_unload_subtree(&self, id: KeyId, is_root: bool) -> Result<(), u32> {
+        if self.save_branches.iter().any(|br| br.key_id == id) {
+            return Err(STATUS_ACCESS_DENIED);
+        }
+        let node = &self.nodes[id];
+        if (node.flags & KEY_PREDEF) != 0 {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        let max_handles = if is_root { 1 } else { 0 };
+        if node.handle_count > max_handles {
+            return Err(STATUS_CANNOT_DELETE);
+        }
+        for &sub in &node.subkeys {
+            self.check_unload_subtree(sub, false)?;
+        }
+        Ok(())
+    }
+
+    fn mark_subtree_deleted(&mut self, id: KeyId) {
+        self.nodes[id].flags |= KEY_DELETED;
+        self.nodes[id].parent = None;
+        self.nodes[id].notifies.clear();
+        self.nodes[id].wow6432node = None;
+        let subs = std::mem::take(&mut self.nodes[id].subkeys);
+        for sub in subs {
+            self.mark_subtree_deleted(sub);
+        }
+    }
+
+    pub fn unload_registry_core(&mut self, key_id: KeyId) -> Result<(), u32> {
+        self.validate_key_id(key_id)?;
+        let Some(parent_id) = self.nodes[key_id].parent else {
+            return Err(STATUS_ACCESS_DENIED);
+        };
+        self.check_unload_subtree(key_id, true)?;
+        if let Some(pos) = self.nodes[parent_id].subkeys.iter().position(|&id| id == key_id) {
+            self.nodes[parent_id].subkeys.remove(pos);
+        }
+        if self.nodes[parent_id].wow6432node == Some(key_id) {
+            self.nodes[parent_id].wow6432node = None;
+        }
+        self.mark_subtree_deleted(key_id);
+        self.nodes[parent_id].modif = current_nt_time();
+        self.mark_dirty(parent_id);
+        Ok(())
+    }
+
+    pub fn set_notify_core(
+        &mut self,
+        key_id: KeyId,
+        owner_tag: u64,
+        event_token: u64,
+        subtree: bool,
+        filter: u32,
+    ) -> Result<(), u32> {
+        self.validate_key_id(key_id)?;
+        self.nodes[key_id].notifies.push(NotifyEntry {
+            owner_tag,
+            hkey: 0,
+            event_token,
+            subtree,
+            filter,
+        });
+        Ok(())
+    }
+
+    // --- Protocol Request Handlers ---
+
+    pub fn handle_create_key(
+        &mut self,
+        proc_id: u64,
+        is_wow64: bool,
+        req: &RawRequest,
+    ) -> (RawReply, Vec<TriggeredNotify>) {
+        let mut reply = RawReply::zeroed();
+        let access = req.read_u32(CREATE_KEY_REQ_ACCESS_OFF);
+        let options = req.read_u32(CREATE_KEY_REQ_OPTIONS_OFF);
+        let (attr, sd, name_bytes, after_data) = match parse_object_attributes(&req.data) {
+            Ok(parts) => parts,
+            Err(status) => {
+                reply.set_error(status);
+                return (reply, Vec::new());
+            }
+        };
+        let parent = if attr.rootdir != 0 {
+            match self.lookup_hkey(proc_id, attr.rootdir, 0) {
+                Ok(entry) => Some(entry.key_id),
+                Err(status) => {
+                    reply.set_error(status);
+                    return (reply, Vec::new());
+                }
+            }
+        } else {
+            None
+        };
+        let name = bytes_to_utf16(name_bytes);
+        let (key_id, status, triggered) = match self.create_key_inner(
+            parent,
+            &name,
+            after_data,
+            sd,
+            access,
+            options,
+            attr.attributes,
+            is_wow64,
+            true,
+        ) {
+            Ok(res) => res,
+            Err(status) => {
+                reply.set_error(status);
+                return (reply, Vec::new());
+            }
+        };
+        let effective_access = if !is_wow64 {
+            (access & !KEY_WOW64_32KEY) | KEY_WOW64_64KEY
+        } else {
+            access
+        };
+        let hkey = self.alloc_handle(proc_id, key_id, effective_access, attr.attributes);
+        reply.set_error(status);
+        reply.write_u32(CREATE_KEY_REPLY_HKEY_OFF, hkey);
+        (reply, Self::to_triggered(triggered))
+    }
+
+    pub fn handle_open_key(&mut self, proc_id: u64, is_wow64: bool, req: &RawRequest) -> RawReply {
+        let mut reply = RawReply::zeroed();
+        let parent_handle = req.read_u32(OPEN_KEY_REQ_PARENT_OFF);
+        let access = req.read_u32(OPEN_KEY_REQ_ACCESS_OFF);
+        let attributes = req.read_u32(OPEN_KEY_REQ_ATTRIBUTES_OFF);
+        if req.data.len() >= 65534 {
+            reply.set_error(STATUS_OBJECT_NAME_INVALID);
+            return reply;
+        }
+        let parent = if parent_handle != 0 {
+            match self.lookup_hkey(proc_id, parent_handle, 0) {
+                Ok(entry) => Some(entry.key_id),
+                Err(status) => {
+                    reply.set_error(status);
+                    return reply;
+                }
+            }
+        } else {
+            None
+        };
+        let name = bytes_to_utf16(&req.data);
+        let key_id = match self.open_key_core(parent, &name, access, attributes, is_wow64) {
+            Ok(id) => id,
+            Err(status) => {
+                reply.set_error(status);
+                return reply;
+            }
+        };
+        let effective_access = if !is_wow64 {
+            (access & !KEY_WOW64_32KEY) | KEY_WOW64_64KEY
+        } else {
+            access
+        };
+        let hkey = self.alloc_handle(proc_id, key_id, effective_access, attributes);
+        let status = if (self.nodes[key_id].flags & KEY_PREDEF) != 0 {
+            STATUS_PREDEFINED_HANDLE
+        } else {
+            STATUS_SUCCESS
+        };
+        reply.set_error(status);
+        reply.write_u32(OPEN_KEY_REPLY_HKEY_OFF, hkey);
+        reply
+    }
+
+    pub fn handle_delete_key(
+        &mut self,
+        proc_id: u64,
+        req: &RawRequest,
+    ) -> (RawReply, Vec<TriggeredNotify>) {
+        let mut reply = RawReply::zeroed();
+        let hkey = req.read_u32(DELETE_KEY_REQ_HKEY_OFF);
+        let entry = match self.lookup_hkey(proc_id, hkey, 0) {
+            Ok(e) => e,
+            Err(status) => {
+                reply.set_error(status);
+                return (reply, Vec::new());
+            }
+        };
+        match self.delete_key_core(entry.key_id) {
+            Ok(triggered) => {
+                reply.set_error(STATUS_SUCCESS);
+                (reply, Self::to_triggered(triggered))
+            }
+            Err(status) => {
+                reply.set_error(status);
+                (reply, Vec::new())
+            }
+        }
+    }
+
+    pub fn handle_enum_key(&self, proc_id: u64, req: &RawRequest) -> RawReply {
+        let hkey = req.read_u32(ENUM_KEY_REQ_HKEY_OFF);
+        let index = req.read_i32(ENUM_KEY_REQ_INDEX_OFF);
+        let info_class = req.read_i32(ENUM_KEY_REQ_INFO_CLASS_OFF);
+        let required = if index == -1 { 0 } else { KEY_ENUMERATE_SUB_KEYS };
+        let entry = match self.lookup_hkey(proc_id, hkey, required) {
+            Ok(e) => e,
+            Err(status) => {
+                let mut reply = RawReply::zeroed();
+                reply.set_error(status);
+                return reply;
+            }
+        };
+        self.enum_key_core(entry.key_id, index, info_class, req.reply_max_size() as usize)
     }
 
     pub fn handle_set_key_value(
@@ -1304,123 +1777,45 @@ impl Registry {
                 return (reply, Vec::new());
             }
         };
-        let key_id = entry.key_id;
-        if (self.nodes[key_id].flags & KEY_PREDEF) != 0 {
-            reply.set_error(STATUS_INVALID_HANDLE);
-            return (reply, Vec::new());
-        }
-        if name.len() > MAX_VALUE_NAME_CHARS {
-            reply.set_error(STATUS_NAME_TOO_LONG);
-            return (reply, Vec::new());
-        }
-        if (self.nodes[key_id].flags & KEY_SYMLINK) != 0
-            && (val_type != REG_LINK || !is_symlink_value_name(&name))
-        {
-            reply.set_error(STATUS_ACCESS_DENIED);
-            return (reply, Vec::new());
-        }
-
-        if let Ok(idx) = self.find_value(key_id, &name) {
-            let cur = &self.nodes[key_id].values[idx];
-            if cur.val_type == val_type && cur.data == val_data {
+        match self.set_value_core(entry.key_id, &name, val_type, val_data) {
+            Ok(triggered) => {
                 reply.set_error(STATUS_SUCCESS);
-                return (reply, Vec::new());
+                (reply, Self::to_triggered(triggered))
+            }
+            Err(status) => {
+                reply.set_error(status);
+                (reply, Vec::new())
             }
         }
-        self.set_value_raw(key_id, name, val_type, val_data.to_vec());
-        let triggered = self.touch_key(key_id, REG_NOTIFY_CHANGE_LAST_SET);
-        reply.set_error(STATUS_SUCCESS);
-        (reply, triggered)
     }
 
     pub fn handle_get_key_value(&self, proc_id: u64, req: &RawRequest) -> RawReply {
-        let mut reply = RawReply::zeroed();
         let hkey = req.read_u32(GET_KEY_VALUE_REQ_HKEY_OFF);
         let entry = match self.lookup_hkey(proc_id, hkey, KEY_QUERY_VALUE) {
             Ok(e) => e,
             Err(status) => {
+                let mut reply = RawReply::zeroed();
                 reply.set_error(status);
                 return reply;
             }
         };
-        let key_id = entry.key_id;
-        if (self.nodes[key_id].flags & KEY_PREDEF) != 0 {
-            reply.set_error(STATUS_INVALID_HANDLE);
-            return reply;
-        }
         let name = bytes_to_utf16(&req.data);
-        match self.find_value(key_id, &name) {
-            Ok(idx) => {
-                let v = &self.nodes[key_id].values[idx];
-                reply.write_u32(GET_KEY_VALUE_REPLY_TYPE_OFF, v.val_type);
-                reply.write_u32(GET_KEY_VALUE_REPLY_TOTAL_OFF, v.data.len() as u32);
-                let out_len = v.data.len().min(req.reply_max_size() as usize);
-                if out_len > 0 {
-                    reply.set_data(v.data[..out_len].to_vec());
-                }
-                reply.set_error(STATUS_SUCCESS);
-            }
-            Err(_) => {
-                reply.write_i32(GET_KEY_VALUE_REPLY_TYPE_OFF, -1);
-                reply.set_error(STATUS_OBJECT_NAME_NOT_FOUND);
-            }
-        }
-        reply
+        self.get_value_core(entry.key_id, &name, req.reply_max_size() as usize)
     }
 
     pub fn handle_enum_key_value(&self, proc_id: u64, req: &RawRequest) -> RawReply {
-        let mut reply = RawReply::zeroed();
         let hkey = req.read_u32(ENUM_KEY_VALUE_REQ_HKEY_OFF);
         let index = req.read_i32(ENUM_KEY_VALUE_REQ_INDEX_OFF);
         let info_class = req.read_i32(ENUM_KEY_VALUE_REQ_INFO_CLASS_OFF);
         let entry = match self.lookup_hkey(proc_id, hkey, KEY_QUERY_VALUE) {
             Ok(e) => e,
             Err(status) => {
+                let mut reply = RawReply::zeroed();
                 reply.set_error(status);
                 return reply;
             }
         };
-        let key_id = entry.key_id;
-        if (self.nodes[key_id].flags & KEY_PREDEF) != 0 {
-            reply.set_error(STATUS_INVALID_HANDLE);
-            return reply;
-        }
-        if index < 0 || (index as usize) >= self.nodes[key_id].values.len() {
-            reply.set_error(STATUS_NO_MORE_ENTRIES);
-            return reply;
-        }
-        let v = &self.nodes[key_id].values[index as usize];
-        let name_bytes = utf16_to_bytes(&v.name);
-        let mut namelen = name_bytes.len();
-        let total = match info_class {
-            KEY_VALUE_BASIC_INFO => namelen,
-            KEY_VALUE_FULL_INFO => namelen + v.data.len(),
-            KEY_VALUE_PARTIAL_INFO => {
-                namelen = 0;
-                v.data.len()
-            }
-            _ => {
-                reply.set_error(STATUS_INVALID_PARAMETER);
-                return reply;
-            }
-        };
-        reply.write_u32(ENUM_KEY_VALUE_REPLY_TYPE_OFF, v.val_type);
-        reply.write_u32(ENUM_KEY_VALUE_REPLY_TOTAL_OFF, total as u32);
-        let out_len = total.min(req.reply_max_size() as usize);
-        if out_len > 0 {
-            let mut data = Vec::with_capacity(out_len);
-            if out_len > namelen {
-                reply.write_u32(ENUM_KEY_VALUE_REPLY_NAMELEN_OFF, namelen as u32);
-                data.extend_from_slice(&name_bytes);
-                data.extend_from_slice(&v.data[..out_len - namelen]);
-            } else {
-                reply.write_u32(ENUM_KEY_VALUE_REPLY_NAMELEN_OFF, out_len as u32);
-                data.extend_from_slice(&name_bytes[..out_len]);
-            }
-            reply.set_data(data);
-        }
-        reply.set_error(STATUS_SUCCESS);
-        reply
+        self.enum_value_core(entry.key_id, index, info_class, req.reply_max_size() as usize)
     }
 
     pub fn handle_delete_key_value(
@@ -1437,21 +1832,14 @@ impl Registry {
                 return (reply, Vec::new());
             }
         };
-        let key_id = entry.key_id;
-        if (self.nodes[key_id].flags & KEY_PREDEF) != 0 {
-            reply.set_error(STATUS_INVALID_HANDLE);
-            return (reply, Vec::new());
-        }
         let name = bytes_to_utf16(&req.data);
-        match self.find_value(key_id, &name) {
-            Ok(idx) => {
-                self.nodes[key_id].values.remove(idx);
-                let triggered = self.touch_key(key_id, REG_NOTIFY_CHANGE_LAST_SET);
+        match self.delete_value_core(entry.key_id, &name) {
+            Ok(triggered) => {
                 reply.set_error(STATUS_SUCCESS);
-                (reply, triggered)
+                (reply, Self::to_triggered(triggered))
             }
-            Err(_) => {
-                reply.set_error(STATUS_OBJECT_NAME_NOT_FOUND);
+            Err(status) => {
+                reply.set_error(status);
                 (reply, Vec::new())
             }
         }
@@ -1471,36 +1859,17 @@ impl Registry {
                 return (reply, Vec::new());
             }
         };
-        let key_id = entry.key_id;
         let new_name = bytes_to_utf16(&req.data);
-        if new_name.is_empty()
-            || new_name.len() > MAX_KEY_NAME_CHARS
-            || new_name.contains(&(b'\\' as u16))
-        {
-            reply.set_error(STATUS_INVALID_PARAMETER);
-            return (reply, Vec::new());
+        match self.rename_key_core(entry.key_id, &new_name) {
+            Ok(triggered) => {
+                reply.set_error(STATUS_SUCCESS);
+                (reply, Self::to_triggered(triggered))
+            }
+            Err(status) => {
+                reply.set_error(status);
+                (reply, Vec::new())
+            }
         }
-        let Some(parent_id) = self.nodes[key_id].parent else {
-            reply.set_error(STATUS_CANNOT_DELETE);
-            return (reply, Vec::new());
-        };
-        if self.find_subkey(parent_id, &new_name).is_ok() {
-            reply.set_error(STATUS_CANNOT_DELETE);
-            return (reply, Vec::new());
-        }
-        if self.nodes[parent_id].wow6432node == Some(key_id) || is_wow6432node_elem(&new_name) {
-            reply.set_error(STATUS_INVALID_PARAMETER);
-            return (reply, Vec::new());
-        }
-        if let Some(pos) = self.nodes[parent_id].subkeys.iter().position(|&id| id == key_id) {
-            self.nodes[parent_id].subkeys.remove(pos);
-        }
-        self.nodes[key_id].name = new_name.clone();
-        let insert_at = self.find_subkey(parent_id, &new_name).unwrap_err();
-        self.nodes[parent_id].subkeys.insert(insert_at, key_id);
-        let triggered = self.touch_key(key_id, REG_NOTIFY_CHANGE_NAME);
-        reply.set_error(STATUS_SUCCESS);
-        (reply, triggered)
     }
 
     fn find_branches_for_key(&self, key_id: KeyId) -> Vec<usize> {
@@ -1539,44 +1908,23 @@ impl Registry {
                 return reply;
             }
         };
-        let node = &self.nodes[entry.key_id];
-        reply.write_i64(FLUSH_KEY_REPLY_TS_OFF, self.change_ts);
-        if (node.flags & KEY_DIRTY) == 0 || (node.flags & KEY_VOLATILE) != 0 {
-            reply.set_error(STATUS_SUCCESS);
-            return reply;
-        }
-
-        let branches = self.find_branches_for_key(entry.key_id);
-        let mut payloads = Vec::new();
-        let mut total = 0usize;
-        for br_idx in branches {
-            let br = &self.save_branches[br_idx];
-            if (self.nodes[br.key_id].flags & KEY_DIRTY) == 0 {
-                continue;
+        let (ts, total, branch_count, buf) = match self.flush_key_inner(entry.key_id) {
+            Ok(res) => res,
+            Err(status) => {
+                reply.set_error(status);
+                return reply;
             }
-            let path_bytes = br.filename.as_bytes();
-            let path_len = path_bytes.len() + 1;
-            let bin = serialize_registry_branch(self, br.key_id);
-            total += 4 + 4 + path_len + bin.len();
-            payloads.push((br_idx, path_bytes, bin));
-        }
-
-        reply.write_i32(FLUSH_KEY_REPLY_BRANCH_COUNT_OFF, payloads.len() as i32);
-        reply.write_u32(FLUSH_KEY_REPLY_TOTAL_OFF, total as u32);
-        if total > req.reply_max_size() as usize {
+        };
+        reply.write_i64(FLUSH_KEY_REPLY_TS_OFF, ts);
+        reply.write_i32(FLUSH_KEY_REPLY_BRANCH_COUNT_OFF, branch_count as i32);
+        reply.write_u32(FLUSH_KEY_REPLY_TOTAL_OFF, total);
+        if (total as usize) > req.reply_max_size() as usize {
             reply.set_error(STATUS_BUFFER_TOO_SMALL);
             return reply;
         }
-
-        let mut buf = Vec::with_capacity(total);
-        for (br_idx, path_bytes, bin) in payloads {
-            buf.extend_from_slice(&(br_idx as i32).to_ne_bytes());
-            buf.extend_from_slice(&((path_bytes.len() + 1) as i32).to_ne_bytes());
-            buf.extend_from_slice(path_bytes);
-            buf.push(0);
-            buf.extend_from_slice(&bin);
+        if !buf.is_empty() {
+            reply.set_data(buf);
         }
-        reply.set_data(buf);
         reply.set_error(STATUS_SUCCESS);
         reply
     }
@@ -1585,35 +1933,28 @@ impl Registry {
         let mut reply = RawReply::zeroed();
         let ts = req.read_i64(FLUSH_KEY_DONE_REQ_TS_OFF);
         let branch = req.read_i32(FLUSH_KEY_DONE_REQ_BRANCH_OFF);
-        if branch >= 0 && (branch as usize) < self.save_branches.len() {
-            let br_key = self.save_branches[branch as usize].key_id;
-            self.make_clean(br_key, ts);
-            reply.set_error(STATUS_SUCCESS);
-        } else {
+        if branch < 0 {
             reply.set_error(STATUS_INVALID_PARAMETER);
+            return reply;
+        }
+        match self.flush_key_done_core(ts, branch as u32) {
+            Ok(()) => reply.set_error(STATUS_SUCCESS),
+            Err(status) => reply.set_error(status),
         }
         reply
     }
 
     pub fn handle_save_registry(&self, proc_id: u64, req: &RawRequest) -> RawReply {
-        let mut reply = RawReply::zeroed();
         let hkey = req.read_u32(SAVE_REGISTRY_REQ_HKEY_OFF);
         let entry = match self.lookup_hkey(proc_id, hkey, 0) {
             Ok(e) => e,
             Err(status) => {
+                let mut reply = RawReply::zeroed();
                 reply.set_error(status);
                 return reply;
             }
         };
-        let bin = serialize_registry_branch(self, entry.key_id);
-        reply.write_u32(SAVE_REGISTRY_REPLY_TOTAL_OFF, bin.len() as u32);
-        if bin.len() > req.reply_max_size() as usize {
-            reply.set_error(STATUS_BUFFER_TOO_SMALL);
-            return reply;
-        }
-        reply.set_data(bin);
-        reply.set_error(STATUS_SUCCESS);
-        reply
+        self.save_registry_core(entry.key_id, req.reply_max_size() as usize)
     }
 
     pub fn handle_set_registry_notification(
@@ -1634,20 +1975,21 @@ impl Registry {
             }
         };
         let notifies = &mut self.nodes[entry.key_id].notifies;
-        if let Some(existing) = notifies
-            .iter_mut()
-            .find(|n| n.proc_id == proc_id && n.hkey == hkey)
+        let (eff_subtree, eff_filter) = if let Some(existing) = notifies
+            .iter()
+            .find(|n| n.owner_tag == proc_id && n.hkey == hkey)
         {
-            existing.events.push(event);
+            (existing.subtree, existing.filter)
         } else {
-            notifies.push(NotifyEntry {
-                proc_id,
-                hkey,
-                events: vec![event],
-                subtree,
-                filter,
-            });
-        }
+            (subtree, filter)
+        };
+        notifies.push(NotifyEntry {
+            owner_tag: proc_id,
+            hkey,
+            event_token: event as u64,
+            subtree: eff_subtree,
+            filter: eff_filter,
+        });
         reply.set_error(STATUS_PENDING);
         (reply, Some(event))
     }
@@ -1780,7 +2122,7 @@ impl Registry {
             reply.set_error(STATUS_KEY_DELETED);
             return reply;
         }
-        let name_bytes = utf16_to_bytes(&self.full_key_name_utf16(entry.key_id));
+        let name_bytes = utf16_to_bytes(&self.query_key_full_name_utf16(entry.key_id));
         reply.write_u32(GET_OBJ_NAME_REPLY_TOTAL_OFF, name_bytes.len() as u32);
         let out_len = name_bytes.len().min(req.reply_max_size() as usize);
         if out_len > 0 {
@@ -1829,11 +2171,7 @@ impl Registry {
             reply.set_error(STATUS_INVALID_HANDLE);
             return reply;
         };
-        let sd = if self.nodes[entry.key_id].sd.is_empty() {
-            default_wire_sd()
-        } else {
-            self.nodes[entry.key_id].sd.clone()
-        };
+        let sd = self.key_sd(entry.key_id);
         reply.write_u32(GET_SEC_OBJ_REPLY_SD_LEN_OFF, sd.len() as u32);
         if sd.len() > req.reply_max_size() as usize {
             reply.set_error(STATUS_BUFFER_TOO_SMALL);
@@ -1852,7 +2190,7 @@ impl Registry {
             return reply;
         };
         if req.data.len() >= 20 {
-            self.nodes[entry.key_id].sd = req.data.clone();
+            self.set_key_sd(entry.key_id, req.data.clone());
         }
         reply.set_error(STATUS_SUCCESS);
         reply
@@ -2005,5 +2343,287 @@ mod tests {
         let g2 = reg2.handle_get_key_value(2, &get_dw);
         assert_eq!(g2.error(), STATUS_SUCCESS);
         assert_eq!(g2.data, 42u32.to_le_bytes());
+    }
+
+    #[test]
+    fn registry_core_key_id_crud_and_notify() {
+        let mut reg = Registry::new_empty();
+        let root = reg.root_key_id();
+        assert_eq!(reg.node(root).name, ascii_to_utf16("\\REGISTRY"));
+
+        assert_eq!(
+            reg.create_key_core(
+                None,
+                &ascii_to_utf16("\\Registry\\Machine\\Software\\CoreTest"),
+                &[],
+                &[],
+                KEY_ALL_ACCESS,
+                0,
+                OBJ_CASE_INSENSITIVE,
+                false,
+            )
+            .unwrap_err(),
+            STATUS_OBJECT_NAME_NOT_FOUND
+        );
+        let (_, sw_status) = reg
+            .create_key_core(
+                None,
+                &ascii_to_utf16("\\Registry\\Machine\\Software"),
+                &[],
+                &[],
+                KEY_ALL_ACCESS,
+                0,
+                OBJ_CASE_INSENSITIVE,
+                false,
+            )
+            .unwrap();
+        assert_eq!(sw_status, STATUS_SUCCESS);
+
+        let (app_id, status) = reg
+            .create_key_core(
+                None,
+                &ascii_to_utf16("\\Registry\\Machine\\Software\\CoreTest"),
+                &[],
+                &[],
+                KEY_ALL_ACCESS,
+                0,
+                OBJ_CASE_INSENSITIVE,
+                false,
+            )
+            .unwrap();
+        assert_eq!(status, STATUS_SUCCESS);
+        let (_, dup_status) = reg
+            .create_key_core(
+                None,
+                &ascii_to_utf16("\\Registry\\Machine\\Software\\CoreTest"),
+                &[],
+                &[],
+                KEY_ALL_ACCESS,
+                0,
+                OBJ_CASE_INSENSITIVE,
+                false,
+            )
+            .unwrap();
+        assert_eq!(dup_status, STATUS_OBJECT_NAME_EXISTS);
+
+        let opened = reg
+            .open_key_core(
+                None,
+                &ascii_to_utf16("\\registry\\machine\\software\\coretest"),
+                KEY_READ,
+                OBJ_CASE_INSENSITIVE,
+                false,
+            )
+            .unwrap();
+        assert_eq!(opened, app_id);
+
+        assert_eq!(
+            reg.query_key_full_name_utf16(app_id),
+            ascii_to_utf16("\\REGISTRY\\Machine\\Software\\CoreTest")
+        );
+
+        // Handle count and SD helpers
+        reg.inc_key_handle_count(app_id);
+        assert_eq!(reg.node(app_id).handle_count, 1);
+        reg.dec_key_handle_count(app_id);
+        assert_eq!(reg.node(app_id).handle_count, 0);
+        let mut sd = vec![0u8; 20];
+        sd[0..4].copy_from_slice(&4u32.to_ne_bytes());
+        sd[4..8].copy_from_slice(&1u32.to_ne_bytes());
+        reg.set_key_sd(app_id, sd.clone());
+        assert_eq!(reg.key_sd(app_id), sd);
+
+        // Create child key
+        let (child_id, child_status) = reg
+            .create_key_core(
+                Some(app_id),
+                &ascii_to_utf16("Child"),
+                &[],
+                &[],
+                KEY_ALL_ACCESS,
+                0,
+                OBJ_CASE_INSENSITIVE,
+                false,
+            )
+            .unwrap();
+        assert_eq!(child_status, STATUS_SUCCESS);
+
+        // Notifications: value change on app_id, subtree name change on app_id
+        reg.set_notify_core(app_id, 10, 0x101, false, REG_NOTIFY_CHANGE_LAST_SET)
+            .unwrap();
+        reg.set_notify_core(app_id, 20, 0x202, true, REG_NOTIFY_CHANGE_NAME)
+            .unwrap();
+
+        let vname = ascii_to_utf16("Greeting");
+        let mut vdata = utf16_to_bytes(&ascii_to_utf16("Hi"));
+        vdata.extend_from_slice(&[0, 0]);
+        let fired = reg
+            .set_value_core(app_id, &vname, REG_SZ, &vdata)
+            .unwrap();
+        assert_eq!(
+            fired,
+            vec![StandaloneNotify {
+                owner_tag: 10,
+                event_token: 0x101,
+            }]
+        );
+
+        // Setting identical value does not trigger dirty/notify
+        reg.set_notify_core(app_id, 11, 0x111, false, REG_NOTIFY_CHANGE_LAST_SET)
+            .unwrap();
+        let fired_noop = reg
+            .set_value_core(app_id, &vname, REG_SZ, &vdata)
+            .unwrap();
+        assert!(fired_noop.is_empty());
+
+        let get_rep = reg.get_value_core(app_id, &ascii_to_utf16("greeting"), 64);
+        assert_eq!(get_rep.error(), STATUS_SUCCESS);
+        assert_eq!(get_rep.read_u32(GET_KEY_VALUE_REPLY_TYPE_OFF), REG_SZ);
+        assert_eq!(get_rep.data, vdata);
+
+        let enum_key_rep = reg.enum_key_core(app_id, 0, KEY_BASIC_INFO, 64);
+        assert_eq!(enum_key_rep.error(), STATUS_SUCCESS);
+        assert_eq!(bytes_to_utf16(&enum_key_rep.data), ascii_to_utf16("Child"));
+        assert_eq!(
+            reg.enum_key_core(app_id, 1, KEY_BASIC_INFO, 64).error(),
+            STATUS_NO_MORE_ENTRIES
+        );
+
+        let enum_val_rep = reg.enum_value_core(app_id, 0, KEY_VALUE_FULL_INFO, 64);
+        assert_eq!(enum_val_rep.error(), STATUS_SUCCESS);
+        assert_eq!(enum_val_rep.read_u32(ENUM_KEY_VALUE_REPLY_TYPE_OFF), REG_SZ);
+        assert_eq!(
+            reg.enum_value_core(app_id, 1, KEY_VALUE_FULL_INFO, 64)
+                .error(),
+            STATUS_NO_MORE_ENTRIES
+        );
+
+        // Rename child triggers subtree name notify on parent
+        let fired_rename = reg
+            .rename_key_core(child_id, &ascii_to_utf16("Renamed"))
+            .unwrap();
+        assert_eq!(
+            fired_rename,
+            vec![StandaloneNotify {
+                owner_tag: 20,
+                event_token: 0x202,
+            }]
+        );
+        assert_eq!(
+            reg.enum_key_core(app_id, 0, KEY_BASIC_INFO, 64).data,
+            utf16_to_bytes(&ascii_to_utf16("Renamed"))
+        );
+
+        // Delete value triggers pending LAST_SET notify
+        let fired_del_val = reg.delete_value_core(app_id, &vname).unwrap();
+        assert_eq!(
+            fired_del_val,
+            vec![StandaloneNotify {
+                owner_tag: 11,
+                event_token: 0x111,
+            }]
+        );
+        assert_eq!(
+            reg.get_value_core(app_id, &vname, 64).error(),
+            STATUS_OBJECT_NAME_NOT_FOUND
+        );
+
+        // Delete child triggers newly registered NAME notify on parent
+        reg.set_notify_core(app_id, 30, 0x303, false, REG_NOTIFY_CHANGE_NAME)
+            .unwrap();
+        let fired_del_key = reg.delete_key_core(child_id).unwrap();
+        assert_eq!(
+            fired_del_key,
+            vec![StandaloneNotify {
+                owner_tag: 30,
+                event_token: 0x303,
+            }]
+        );
+
+        // remove_notify_owner removes entries for matching owner only
+        reg.set_notify_core(app_id, 40, 0x404, false, REG_NOTIFY_CHANGE_LAST_SET)
+            .unwrap();
+        reg.set_notify_core(app_id, 50, 0x505, false, REG_NOTIFY_CHANGE_LAST_SET)
+            .unwrap();
+        reg.remove_notify_owner(40);
+        let fired_after_remove = reg
+            .set_value_core(app_id, &ascii_to_utf16("After"), REG_DWORD, &7u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            fired_after_remove,
+            vec![StandaloneNotify {
+                owner_tag: 50,
+                event_token: 0x505,
+            }]
+        );
+
+        // Save, flush, and unload
+        let save_rep = reg.save_registry_core(app_id, 4096);
+        assert_eq!(save_rep.error(), STATUS_SUCCESS);
+        assert!(!save_rep.data.is_empty());
+
+        let (ts, total, branch_count, payload) = reg.flush_key_core(app_id).unwrap();
+        assert!(ts > 0);
+        assert_eq!(total as usize, payload.len());
+        assert_eq!(branch_count, 0); // new_empty has no save_branches
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut reg_disk = Registry::load_from_prefix_with_arch(tmp.path(), None).unwrap();
+        let (k_disk, _) = reg_disk
+            .create_key_core(
+                None,
+                &ascii_to_utf16("\\Registry\\Machine\\Software\\FlushTest"),
+                &[],
+                &[],
+                KEY_ALL_ACCESS,
+                0,
+                OBJ_CASE_INSENSITIVE,
+                false,
+            )
+            .unwrap();
+        let _ = reg_disk
+            .set_value_core(k_disk, &ascii_to_utf16("V"), REG_DWORD, &1u32.to_le_bytes())
+            .unwrap();
+        let (fts, ftotal, fcount, fdata) = reg_disk.flush_key_core(k_disk).unwrap();
+        assert!(fts > 0);
+        assert_eq!(fcount, 1);
+        assert_eq!(ftotal as usize, fdata.len());
+        reg_disk.flush_key_done_core(fts, 0).unwrap();
+        assert_eq!(
+            reg_disk.flush_key_done_core(fts, 99).unwrap_err(),
+            STATUS_INVALID_PARAMETER
+        );
+        // Save branch roots cannot be unloaded
+        assert_eq!(
+            reg_disk.unload_registry_core(reg_disk.hklm_id()).unwrap_err(),
+            STATUS_ACCESS_DENIED
+        );
+        // Ordinary key can be unloaded when handle count <= 1
+        reg_disk.unload_registry_core(k_disk).unwrap();
+        assert_eq!(
+            reg_disk
+                .open_key_core(
+                    None,
+                    &ascii_to_utf16("\\Registry\\Machine\\Software\\FlushTest"),
+                    KEY_READ,
+                    OBJ_CASE_INSENSITIVE,
+                    false,
+                )
+                .unwrap_err(),
+            STATUS_OBJECT_NAME_NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn registry_fresh_prefix_respects_winearch_win32() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg32 = Registry::load_from_prefix_with_arch(tmp.path(), Some("win32")).unwrap();
+        assert_eq!(reg32.prefix_type(), PrefixType::Win32);
+
+        let reg_default = Registry::load_from_prefix_with_arch(tmp.path(), None).unwrap();
+        assert_eq!(reg_default.prefix_type(), PrefixType::Win64);
+
+        let reg64 = Registry::load_from_prefix_with_arch(tmp.path(), Some("win64")).unwrap();
+        assert_eq!(reg64.prefix_type(), PrefixType::Win64);
     }
 }

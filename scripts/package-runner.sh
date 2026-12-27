@@ -333,7 +333,10 @@ if [[ "${DOLPHIN_PROTON_NO_STRIP:-0}" != "1" ]]; then
     fi
 fi
 
-if [[ "${DOLPHIN_PROTON_GENERATE_SEED:-0}" == "1" ]]; then
+# Generate prefix seed before WoW64 stubbing so fresh prefixes do not fall back
+# to wineboot -u (which hits syswow64\rundll32.exe c0000135 and breaks WuWa ACE).
+# Opt out: DOLPHIN_PROTON_GENERATE_SEED=0
+if [[ "${DOLPHIN_PROTON_GENERATE_SEED:-1}" == "1" ]]; then
     python3 "$SCRIPTS_DIR/generate-prefix-seed.py" \
         --runner "$RUNNER_DIR" \
         --out "$RUNNER_DIR/files/share/dolphin-prefix-seed/seed.bin.zlib"

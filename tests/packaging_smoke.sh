@@ -189,7 +189,8 @@ for exe in dolphin-endfield-bridge.exe dolphin-silver-palace-bridge.exe dolphin-
     printf '%s' "$exe" > "$STAGE_DIR/bridges/x86_64-windows/$exe"
 done
 
-bash "$REPO_ROOT/scripts/package-runner.sh" \
+# Synthetic smoke test uses stub wine binaries; skip live prefix seed generation.
+DOLPHIN_PROTON_GENERATE_SEED=0 bash "$REPO_ROOT/scripts/package-runner.sh" \
     --stage-dir "$STAGE_DIR" \
     --out-dir "$OUT_DIR"
 

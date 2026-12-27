@@ -1,0 +1,16 @@
+LIBRARY avrt.dll
+EXPORTS
+    AvQuerySystemResponsiveness @1
+    AvRevertMmThreadCharacteristics @2
+    AvRtCreateThreadOrderingGroup=avrt_unimplemented_stub @3
+    AvRtCreateThreadOrderingGroupExA=avrt_unimplemented_stub @4
+    AvRtCreateThreadOrderingGroupExW=avrt_unimplemented_stub @5
+    AvRtDeleteThreadOrderingGroup=avrt_unimplemented_stub @6
+    AvRtJoinThreadOrderingGroup=avrt_unimplemented_stub @7
+    AvRtLeaveThreadOrderingGroup=avrt_unimplemented_stub @8
+    AvRtWaitOnThreadOrderingGroup=avrt_unimplemented_stub @9
+    AvSetMmMaxThreadCharacteristicsA @10
+    AvSetMmMaxThreadCharacteristicsW @11
+    AvSetMmThreadCharacteristicsA @12
+    AvSetMmThreadCharacteristicsW @13
+    AvSetMmThreadPriority @14

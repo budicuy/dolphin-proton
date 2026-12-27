@@ -1,0 +1,10 @@
+LIBRARY iprop.dll
+EXPORTS
+    FmtIdToPropStgName=ole32.FmtIdToPropStgName @1
+    FreePropVariantArray=ole32.FreePropVariantArray @2
+    PropStgNameToFmtId=ole32.PropStgNameToFmtId @3
+    PropVariantClear=ole32.PropVariantClear @4
+    PropVariantCopy=ole32.PropVariantCopy @5
+    StgCreatePropSetStg=ole32.StgCreatePropSetStg @6
+    StgCreatePropStg=ole32.StgCreatePropStg @7
+    StgOpenPropStg=ole32.StgOpenPropStg @8

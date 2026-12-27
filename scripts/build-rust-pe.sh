@@ -38,6 +38,21 @@ if stamp_matches rust-pe "$STAMP_KEY" \
     && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/difxapi.dll" ]] \
     && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/sensapi.dll" ]] \
     && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/wevtsvc.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/icmp.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/normaliz.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/security.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/sfc.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/wmi.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/usp10.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/lz32.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/shfolder.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/iprop.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/psapi.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/audioses.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/mferror.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/bcryptprimitives.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/msimg32.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/avrt.dll" ]] \
     && [[ -f "$STAGE_DIR/bridges/x86_64-windows/dolphin-endfield-bridge.exe" ]] \
     && [[ -f "$STAGE_DIR/bridges/x86_64-windows/dolphin-silver-palace-bridge.exe" ]] \
     && [[ -f "$STAGE_DIR/bridges/x86_64-windows/dolphin-xxmi-bridge.exe" ]]; then

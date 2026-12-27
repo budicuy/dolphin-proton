@@ -74,15 +74,16 @@ def _parse_exports(readobj: str, path: Path) -> list[tuple[int, str, str]]:
         if s.startswith("Ordinal: "):
             cur_ord = int(s.split("Ordinal: ", 1)[1].strip())
             cur_name = None
-        elif s.startswith("Name: "):
-            cur_name = s.split("Name: ", 1)[1].strip()
+        elif s == "Name:" or s.startswith("Name: "):
+            cur_name = s[5:].strip()
         elif (
             (s.startswith("RVA: ") or s.startswith("ForwardedTo: "))
             and cur_ord is not None
             and cur_name is not None
         ):
             target = s.split(": ", 1)[1].strip()
-            exports.append((cur_ord, cur_name, target))
+            if target != "0x0":
+                exports.append((cur_ord, cur_name, target))
             cur_ord = None
             cur_name = None
     return exports
@@ -417,6 +418,100 @@ class RustPeTests(unittest.TestCase):
                 exports = _parse_exports(self.readobj, path)
                 self.assertEqual({o: n for o, n, _ in exports}, expected_by_ord)
 
+    def test_phase1a_quick_forwarder_and_empty_dlls(self) -> None:
+        baseline_win = MAIN_REPO_ROOT / "dist/dolphin-proton-0.3.0/files/lib/wine/x86_64-windows"
+        expected_counts = {
+            "icmp.dll": 8,
+            "normaliz.dll": 5,
+            "security.dll": 36,
+            "sfc.dll": 16,
+            "wmi.dll": 45,
+            "usp10.dll": 44,
+            "lz32.dll": 12,
+            "shfolder.dll": 2,
+            "iprop.dll": 8,
+            "psapi.dll": 27,
+            "audioses.dll": 0,
+            "mferror.dll": 0,
+        }
+        for dll_name, count in expected_counts.items():
+            with self.subTest(dll=dll_name):
+                path = self.out_dir / dll_name
+                self.assertTrue(path.is_file(), f"missing {dll_name}")
+                self.assertLess(path.stat().st_size, 8 * 1024)
+                machine, opt_magic, pe_off, sig = _parse_pe_header(path)
+                self.assertEqual((machine, opt_magic, sig), (0x8664, 0x020B, WINE_BUILTIN_SIG))
+                self.assertGreaterEqual(pe_off, 0x60)
+                self.assertEqual(_parse_imports(self.readobj, path), {})
+                exports = _parse_exports(self.readobj, path)
+                self.assertEqual(len(exports), count)
+                if count > 0 and (baseline_win / dll_name).is_file():
+                    base_exports = _parse_exports(self.readobj, baseline_win / dll_name)
+                    if dll_name == "psapi.dll":
+                        expected = [
+                            (o, n, f"kernel32.K32{n}") for o, n, _ in base_exports
+                        ]
+                        self.assertEqual(exports, expected)
+                    else:
+                        self.assertEqual(exports, base_exports)
+
+    def test_phase1a_quick_logic_dlls(self) -> None:
+        # bcryptprimitives.dll
+        bp = self.out_dir / "bcryptprimitives.dll"
+        self.assertTrue(bp.is_file())
+        self.assertLess(bp.stat().st_size, 8 * 1024)
+        machine, opt_magic, pe_off, sig = _parse_pe_header(bp)
+        self.assertEqual((machine, opt_magic, sig), (0x8664, 0x020B, WINE_BUILTIN_SIG))
+        self.assertGreaterEqual(pe_off, 0x60)
+        self.assertEqual(set(_parse_imports(self.readobj, bp).keys()), {"advapi32.dll"})
+        self.assertEqual(
+            {o: n for o, n, _ in _parse_exports(self.readobj, bp)},
+            {1: "ProcessPrng"},
+        )
+
+        # msimg32.dll
+        ms = self.out_dir / "msimg32.dll"
+        self.assertTrue(ms.is_file())
+        self.assertLess(ms.stat().st_size, 8 * 1024)
+        machine, opt_magic, pe_off, sig = _parse_pe_header(ms)
+        self.assertEqual((machine, opt_magic, sig), (0x8664, 0x020B, WINE_BUILTIN_SIG))
+        self.assertGreaterEqual(pe_off, 0x60)
+        self.assertEqual(set(_parse_imports(self.readobj, ms).keys()), {"kernel32.dll"})
+        ms_exp = {o: (n, t) for o, n, t in _parse_exports(self.readobj, ms)}
+        self.assertEqual(ms_exp[1][0], "vSetDdrawflag")
+        self.assertEqual(ms_exp[2], ("AlphaBlend", "gdi32.GdiAlphaBlend"))
+        self.assertEqual(ms_exp[3][0], "DllInitialize")
+        self.assertEqual(ms_exp[4], ("GradientFill", "gdi32.GdiGradientFill"))
+        self.assertEqual(ms_exp[5], ("TransparentBlt", "gdi32.GdiTransparentBlt"))
+
+        # avrt.dll
+        av = self.out_dir / "avrt.dll"
+        self.assertTrue(av.is_file())
+        self.assertLess(av.stat().st_size, 16 * 1024)
+        machine, opt_magic, pe_off, sig = _parse_pe_header(av)
+        self.assertEqual((machine, opt_magic, sig), (0x8664, 0x020B, WINE_BUILTIN_SIG))
+        self.assertGreaterEqual(pe_off, 0x60)
+        self.assertEqual(set(_parse_imports(self.readobj, av).keys()), {"kernel32.dll"})
+        self.assertEqual(
+            {o: n for o, n, _ in _parse_exports(self.readobj, av)},
+            {
+                1: "AvQuerySystemResponsiveness",
+                2: "AvRevertMmThreadCharacteristics",
+                3: "AvRtCreateThreadOrderingGroup",
+                4: "AvRtCreateThreadOrderingGroupExA",
+                5: "AvRtCreateThreadOrderingGroupExW",
+                6: "AvRtDeleteThreadOrderingGroup",
+                7: "AvRtJoinThreadOrderingGroup",
+                8: "AvRtLeaveThreadOrderingGroup",
+                9: "AvRtWaitOnThreadOrderingGroup",
+                10: "AvSetMmMaxThreadCharacteristicsA",
+                11: "AvSetMmMaxThreadCharacteristicsW",
+                12: "AvSetMmThreadCharacteristicsA",
+                13: "AvSetMmThreadCharacteristicsW",
+                14: "AvSetMmThreadPriority",
+            },
+        )
+
     def test_builtin_signature_and_exports_survive_llvm_strip(self) -> None:
         strip_bin = _find_llvm_tool("llvm-strip")
         if not strip_bin:
@@ -443,6 +538,21 @@ class RustPeTests(unittest.TestCase):
                 ("difxapi.dll", 12),
                 ("sensapi.dll", 3),
                 ("wevtsvc.dll", 1),
+                ("icmp.dll", 8),
+                ("normaliz.dll", 5),
+                ("security.dll", 36),
+                ("sfc.dll", 16),
+                ("wmi.dll", 45),
+                ("usp10.dll", 44),
+                ("lz32.dll", 12),
+                ("shfolder.dll", 2),
+                ("iprop.dll", 8),
+                ("psapi.dll", 27),
+                ("audioses.dll", 0),
+                ("mferror.dll", 0),
+                ("bcryptprimitives.dll", 1),
+                ("msimg32.dll", 5),
+                ("avrt.dll", 14),
                 ("opengl32.dll", 361),
                 ("wined3d.dll", 371),
             ):

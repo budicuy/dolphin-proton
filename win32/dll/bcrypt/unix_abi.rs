@@ -552,9 +552,31 @@ mod bridge {
 
     const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002u32 as i32;
 
+    #[cfg(test)]
+    pub type MockHandler = unsafe fn(KeyFuncs, *mut c_void) -> i32;
+
+    #[cfg(test)]
+    static MOCK_FN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+    #[cfg(test)]
+    pub fn set_mock_handler(handler: Option<MockHandler>) {
+        let addr = match handler {
+            Some(f) => f as usize,
+            None => 0,
+        };
+        MOCK_FN.store(addr, core::sync::atomic::Ordering::SeqCst);
+    }
+
     #[inline]
     pub fn is_available() -> bool {
-        false
+        #[cfg(test)]
+        {
+            MOCK_FN.load(core::sync::atomic::Ordering::SeqCst) != 0
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
 
     #[allow(dead_code)]
@@ -563,9 +585,19 @@ mod bridge {
     #[allow(dead_code)]
     pub unsafe fn detach() {}
 
-    pub unsafe fn call(_func_id: KeyFuncs, _args: *mut c_void) -> i32 {
+    pub unsafe fn call(func_id: KeyFuncs, args: *mut c_void) -> i32 {
+        #[cfg(test)]
+        {
+            let addr = MOCK_FN.load(core::sync::atomic::Ordering::SeqCst);
+            if addr != 0 {
+                let func: MockHandler = unsafe { core::mem::transmute(addr) };
+                return unsafe { func(func_id, args) };
+            }
+        }
         STATUS_NOT_IMPLEMENTED
     }
 }
 
 pub use bridge::{call, detach, init, is_available};
+#[cfg(test)]
+pub use bridge::set_mock_handler;

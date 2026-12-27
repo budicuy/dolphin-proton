@@ -506,6 +506,25 @@ unsafe fn mem_eq(a: *const u8, b: *const u8, len: usize) -> bool {
 }
 
 #[inline]
+unsafe fn ct_mem_eq(a: *const u8, b: *const u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if a.is_null() || b.is_null() {
+        return false;
+    }
+    let mut diff = 0u8;
+    let mut i = 0usize;
+    while i < len {
+        let ba = unsafe { ptr::read_volatile(a.add(i)) };
+        let bb = unsafe { ptr::read_volatile(b.add(i)) };
+        diff |= ba ^ bb;
+        i += 1;
+    }
+    diff == 0
+}
+
+#[inline]
 unsafe fn opt_slice<'a>(ptr: *const u8, len: u32) -> Option<&'a [u8]> {
     if len == 0 {
         Some(&[])
@@ -653,6 +672,20 @@ fn is_alg_pseudo_handle(handle: *mut c_void) -> bool {
 }
 
 #[inline]
+fn pseudo_handle_index(handle: *mut c_void) -> Option<usize> {
+    let raw = handle as usize;
+    if (raw & 0xF) != 0x1 {
+        return None;
+    }
+    let idx = raw >> 4;
+    if idx < PSEUDO_ALGORITHMS.len() {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+#[inline]
 fn is_symmetric_key(key: &Key) -> bool {
     let class = alg_info(key.alg_id).class;
     class == BCRYPT_CIPHER_INTERFACE || class == BCRYPT_KEY_DERIVATION_INTERFACE
@@ -684,7 +717,9 @@ unsafe fn get_object(handle: *mut c_void, expected_magic: u32) -> *mut Object {
         }
         return obj;
     }
-    let idx = (handle as usize) >> 4;
+    let Some(idx) = pseudo_handle_index(handle) else {
+        return ptr::null_mut();
+    };
     let Some(alg) = PSEUDO_ALGORITHMS.get(idx) else {
         return ptr::null_mut();
     };
@@ -759,12 +794,13 @@ fn curve_strength(curve_id: EccCurveId) -> u32 {
 #[inline]
 unsafe fn write_u32_prop(buf: *mut u8, size: u32, ret_size: *mut u32, val: u32) -> i32 {
     unsafe { *ret_size = size_of::<u32>() as u32 };
+    if buf.is_null() {
+        return STATUS_SUCCESS;
+    }
     if (size as usize) < size_of::<u32>() {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    if !buf.is_null() {
-        unsafe { ptr::write_unaligned(buf.cast::<u32>(), val) };
-    }
+    unsafe { ptr::write_unaligned(buf.cast::<u32>(), val) };
     STATUS_SUCCESS
 }
 
@@ -777,13 +813,14 @@ unsafe fn write_chain_mode(mode: ChainMode, buf: *mut u8, size: u32, ret_size: *
         ChainMode::Ccm => return STATUS_NOT_IMPLEMENTED,
     };
     unsafe { *ret_size = 64 };
+    if buf.is_null() {
+        return STATUS_SUCCESS;
+    }
     if size < 64 {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    if !buf.is_null() {
-        let bytes = (unsafe { wcslen_volatile(s) } + 1) * 2;
-        unsafe { ptr::copy_nonoverlapping(s.cast::<u8>(), buf, bytes.min(size as usize)) };
-    }
+    let bytes = (unsafe { wcslen_volatile(s) } + 1) * 2;
+    unsafe { ptr::copy_nonoverlapping(s.cast::<u8>(), buf, bytes.min(size as usize)) };
     STATUS_SUCCESS
 }
 
@@ -810,12 +847,13 @@ unsafe fn generic_alg_property(
     if unsafe { wcs_eq(prop, w!("AlgorithmName")) } {
         let req = ((unsafe { wcslen_volatile(info.name) } + 1) * 2) as u32;
         unsafe { *ret_size = req };
+        if buf.is_null() {
+            return STATUS_SUCCESS;
+        }
         if size < req {
             return STATUS_BUFFER_TOO_SMALL;
         }
-        if !buf.is_null() {
-            unsafe { ptr::copy_nonoverlapping(info.name.cast::<u8>(), buf, req as usize) };
-        }
+        unsafe { ptr::copy_nonoverlapping(info.name.cast::<u8>(), buf, req as usize) };
         return STATUS_SUCCESS;
     }
     STATUS_NOT_IMPLEMENTED
@@ -1047,6 +1085,9 @@ unsafe fn set_key_property(key: *mut Key, prop: *const u16, value: *mut u8, size
         return STATUS_INVALID_PARAMETER;
     }
     if unsafe { wcs_eq(prop, w!("ChainingMode")) } {
+        if unsafe { !is_symmetric_key(&*key) } {
+            return STATUS_NOT_SUPPORTED;
+        }
         let mode = if unsafe { wcs_bytes_eq(value, size, w!("ChainingModeECB")) } {
             ChainMode::Ecb
         } else if unsafe { wcs_bytes_eq(value, size, w!("ChainingModeCBC")) } {
@@ -1062,6 +1103,9 @@ unsafe fn set_key_property(key: *mut Key, prop: *const u16, value: *mut u8, size
         return STATUS_SUCCESS;
     }
     if unsafe { wcs_eq(prop, w!("KeyLength")) } {
+        if unsafe { is_symmetric_key(&*key) } {
+            return STATUS_NOT_SUPPORTED;
+        }
         if (size as usize) < size_of::<u32>() {
             return STATUS_INVALID_PARAMETER;
         }
@@ -1069,13 +1113,14 @@ unsafe fn set_key_property(key: *mut Key, prop: *const u16, value: *mut u8, size
         return STATUS_SUCCESS;
     }
     if unsafe { wcs_eq(prop, w!("DHParameters")) } {
+        if unsafe { (*key).alg_id } != AlgId::Dh {
+            return STATUS_INVALID_PARAMETER;
+        }
         let flags = unsafe { (*key).u.a.flags };
         if (flags & KEY_FLAG_FINALIZED) != 0 {
             return STATUS_INVALID_HANDLE;
         }
-        if unsafe { (*key).alg_id } != AlgId::Dh
-            || (size as usize) < size_of::<BcryptDhParameterHeader>()
-        {
+        if (size as usize) < size_of::<BcryptDhParameterHeader>() {
             return STATUS_INVALID_PARAMETER;
         }
         let hdr = unsafe { ptr::read_unaligned(value.cast::<BcryptDhParameterHeader>()) };
@@ -1112,7 +1157,7 @@ unsafe fn get_key_property(
     if unsafe { wcs_eq(prop, w!("KeyStrength")) } {
         let val = unsafe {
             if is_symmetric_key(&*key) {
-                (*key).u.s.block_size.wrapping_mul(8)
+                (*key).u.s.secret_len.wrapping_mul(8)
             } else {
                 (*key).u.a.bitlen
             }
@@ -1656,9 +1701,16 @@ unsafe fn key_symmetric_decrypt_locked(
             )
         };
         if status != STATUS_SUCCESS {
+            unsafe {
+                secure_zero(output, input_len as usize);
+                secure_zero(tag.as_mut_ptr(), tag.len());
+            }
             return status;
         }
-        if unsafe { !mem_eq(tag.as_ptr(), info.pb_tag, info.cb_tag as usize) } {
+        let tag_ok = unsafe { ct_mem_eq(tag.as_ptr(), info.pb_tag, info.cb_tag as usize) };
+        unsafe { secure_zero(tag.as_mut_ptr(), tag.len()) };
+        if !tag_ok {
+            unsafe { secure_zero(output, input_len as usize) };
             return STATUS_AUTH_TAG_MISMATCH;
         }
         return STATUS_SUCCESS;
@@ -1694,6 +1746,31 @@ unsafe fn key_symmetric_decrypt_locked(
         return status;
     }
 
+    // Snapshot the trailing ciphertext block before decrypting so in-place CBC
+    // (`input == output`) preserves the real next IV.
+    let vlen = unsafe { (*key).u.s.vector_len };
+    let has_vec = unsafe { !(*key).u.s.vector.is_null() };
+    let mut last_ct_stack = [0u8; 64];
+    let mut last_ct_heap: *mut u8 = ptr::null_mut();
+    let last_ct_ptr = if has_vec && vlen != 0 && input_len >= vlen && !input.is_null() {
+        let p = if (vlen as usize) <= last_ct_stack.len() {
+            last_ct_stack.as_mut_ptr()
+        } else {
+            last_ct_heap = unsafe { sys::heap_alloc_zero(vlen as usize) };
+            if last_ct_heap.is_null() {
+                return STATUS_NO_MEMORY;
+            }
+            last_ct_heap
+        };
+        unsafe {
+            ptr::copy_nonoverlapping(input.add((input_len - vlen) as usize), p, vlen as usize);
+        }
+        p
+    } else {
+        ptr::null_mut()
+    };
+
+    let mut written = 0usize;
     let mut dec_params = KeySymmetricDecryptParams {
         key,
         input,
@@ -1709,12 +1786,13 @@ unsafe fn key_symmetric_decrypt_locked(
             )
         };
         if status != STATUS_SUCCESS {
-            return status;
+            break;
         }
+        written += block_size as usize;
         if mode == ChainMode::Ecb {
             status = unsafe { key_symmetric_set_vector(key, ptr::null(), 0, true) };
             if status != STATUS_SUCCESS {
-                return status;
+                break;
             }
         }
         bytes_left -= block_size;
@@ -1724,7 +1802,7 @@ unsafe fn key_symmetric_decrypt_locked(
         }
     }
 
-    if (flags & BCRYPT_BLOCK_PADDING) != 0 {
+    if status == STATUS_SUCCESS && (flags & BCRYPT_BLOCK_PADDING) != 0 {
         let bs = block_size as usize;
         let dst = dec_params.output;
         let mut stack_buf = [0u8; 64];
@@ -1734,55 +1812,74 @@ unsafe fn key_symmetric_decrypt_locked(
         } else {
             heap_buf = unsafe { sys::heap_alloc_zero(bs) };
             if heap_buf.is_null() {
-                return STATUS_NO_MEMORY;
-            }
-            heap_buf
-        };
-        dec_params.output = buf;
-        status = unsafe {
-            unix_abi::call(
-                KeyFuncs::KeySymmetricDecrypt,
-                (&mut dec_params as *mut KeySymmetricDecryptParams).cast::<c_void>(),
-            )
-        };
-        let pad = if bs > 0 {
-            unsafe { *buf.add(bs - 1) as u32 }
-        } else {
-            0
-        };
-        if status == STATUS_SUCCESS && pad <= block_size {
-            let trimmed = input_len - pad;
-            unsafe { *ret_len = trimmed };
-            if output_len < trimmed {
-                status = STATUS_BUFFER_TOO_SMALL;
+                status = STATUS_NO_MEMORY;
+                ptr::null_mut()
             } else {
-                unsafe { ptr::copy_nonoverlapping(buf, dst, (block_size - pad) as usize) };
+                heap_buf
             }
-        } else {
-            status = STATUS_UNSUCCESSFUL;
-        }
-        unsafe {
-            secure_zero(buf, bs);
-            if !heap_buf.is_null() {
-                sys::heap_free(heap_buf.cast::<c_void>());
+        };
+        if !buf.is_null() {
+            dec_params.output = buf;
+            status = unsafe {
+                unix_abi::call(
+                    KeyFuncs::KeySymmetricDecrypt,
+                    (&mut dec_params as *mut KeySymmetricDecryptParams).cast::<c_void>(),
+                )
+            };
+            if status == STATUS_SUCCESS {
+                let pad = unsafe { *buf.add(bs - 1) as u32 };
+                let mut valid_pad = pad >= 1 && pad <= block_size;
+                if valid_pad {
+                    let mut pad_diff = 0u8;
+                    let mut pi = bs - (pad as usize);
+                    while pi < bs {
+                        pad_diff |= unsafe { ptr::read_volatile(buf.add(pi)) } ^ (pad as u8);
+                        pi += 1;
+                    }
+                    valid_pad = pad_diff == 0;
+                }
+                if valid_pad {
+                    let trimmed = input_len - pad;
+                    if output_len < trimmed {
+                        status = STATUS_BUFFER_TOO_SMALL;
+                    } else {
+                        unsafe {
+                            *ret_len = trimmed;
+                            ptr::copy_nonoverlapping(buf, dst, (block_size - pad) as usize);
+                        }
+                    }
+                } else {
+                    status = STATUS_UNSUCCESSFUL;
+                }
+            }
+            unsafe {
+                secure_zero(buf, bs);
+                if !heap_buf.is_null() {
+                    sys::heap_free(heap_buf.cast::<c_void>());
+                }
             }
         }
     }
 
-    if status == STATUS_SUCCESS {
+    if status != STATUS_SUCCESS {
+        unsafe { secure_zero(output, written) };
+    } else if !last_ct_ptr.is_null() {
         let vec = unsafe { (*key).u.s.vector };
-        let vlen = unsafe { (*key).u.s.vector_len };
-        if !vec.is_null() && input_len >= vlen {
+        if !vec.is_null() {
             unsafe {
-                ptr::copy_nonoverlapping(
-                    input.add((input_len - vlen) as usize),
-                    vec,
-                    vlen as usize,
-                );
+                ptr::copy_nonoverlapping(last_ct_ptr, vec, vlen as usize);
                 if !iv.is_null() {
                     let copy_len = iv_len.min(vlen) as usize;
                     ptr::copy_nonoverlapping(vec, iv, copy_len);
                 }
+            }
+        }
+    }
+    if !last_ct_ptr.is_null() {
+        unsafe {
+            secure_zero(last_ct_ptr, vlen as usize);
+            if !last_ct_heap.is_null() {
+                sys::heap_free(last_ct_heap.cast::<c_void>());
             }
         }
     }
@@ -1796,7 +1893,7 @@ unsafe fn aes_wrap(
     plain_len: u32,
     cipher: *mut u8,
 ) -> i32 {
-    if plain_len == 0 || (plain_len & 7) != 0 {
+    if plain_len == 0 || (plain_len & 7) != 0 || plain_len.checked_add(8).is_none() {
         return STATUS_INVALID_PARAMETER;
     }
     let key = unsafe { key_symmetric_create(AlgId::Aes, ChainMode::Ecb, 16, secret, secret_len) };
@@ -1804,6 +1901,7 @@ unsafe fn aes_wrap(
         return STATUS_NO_MEMORY;
     }
     let n = plain_len / 8;
+    let cipher_len = (plain_len + 8) as usize;
     let a = cipher;
     unsafe {
         ptr::write_bytes(a, 0xa6, 8);
@@ -1816,10 +1914,10 @@ unsafe fn aes_wrap(
         let mut r = unsafe { cipher.add(8) };
         let mut i = 1u32;
         while i <= n {
-            unsafe {
+            let st = unsafe {
                 ptr::copy_nonoverlapping(a, b.as_mut_ptr(), 8);
                 ptr::copy_nonoverlapping(r, b.as_mut_ptr().add(8), 8);
-                let _ = key_symmetric_encrypt_locked(
+                key_symmetric_encrypt_locked(
                     key,
                     b.as_mut_ptr(),
                     16,
@@ -1830,7 +1928,17 @@ unsafe fn aes_wrap(
                     16,
                     &mut out_len,
                     0,
-                );
+                )
+            };
+            if st != STATUS_SUCCESS {
+                unsafe {
+                    secure_zero(b.as_mut_ptr(), b.len());
+                    secure_zero(cipher, cipher_len);
+                    key_destroy(key);
+                }
+                return st;
+            }
+            unsafe {
                 ptr::copy_nonoverlapping(b.as_ptr(), a, 8);
                 let t = n * j + i;
                 *a.add(7) ^= (t & 0xff) as u8;
@@ -1878,7 +1986,7 @@ unsafe fn aes_unwrap(
         j -= 1;
         let mut i = n;
         while i >= 1 {
-            unsafe {
+            let st = unsafe {
                 let r = plain.add(((i - 1) * 8) as usize);
                 ptr::copy_nonoverlapping(a.as_ptr(), b.as_mut_ptr(), 8);
                 let t = n * (j as u32) + i;
@@ -1887,7 +1995,7 @@ unsafe fn aes_unwrap(
                 b[5] ^= ((t >> 16) & 0xff) as u8;
                 b[4] ^= ((t >> 24) & 0xff) as u8;
                 ptr::copy_nonoverlapping(r, b.as_mut_ptr().add(8), 8);
-                let _ = key_symmetric_decrypt_locked(
+                key_symmetric_decrypt_locked(
                     key,
                     b.as_mut_ptr(),
                     16,
@@ -1898,7 +2006,19 @@ unsafe fn aes_unwrap(
                     16,
                     &mut out_len,
                     0,
-                );
+                )
+            };
+            if st != STATUS_SUCCESS {
+                unsafe {
+                    secure_zero(a.as_mut_ptr(), a.len());
+                    secure_zero(b.as_mut_ptr(), b.len());
+                    secure_zero(plain, plain_len as usize);
+                    key_destroy(key);
+                }
+                return st;
+            }
+            unsafe {
+                let r = plain.add(((i - 1) * 8) as usize);
                 ptr::copy_nonoverlapping(b.as_ptr(), a.as_mut_ptr(), 8);
                 ptr::copy_nonoverlapping(b.as_ptr().add(8), r, 8);
             }
@@ -1909,17 +2029,17 @@ unsafe fn aes_unwrap(
         secure_zero(b.as_mut_ptr(), b.len());
         key_destroy(key);
     }
-    let mut ok = true;
+    let mut diff = 0u8;
     let mut k = 0usize;
     while k < 8 {
-        if a[k] != 0xa6 {
-            ok = false;
-        }
+        diff |= a[k] ^ 0xa6;
         k += 1;
     }
-    if ok {
+    unsafe { secure_zero(a.as_mut_ptr(), a.len()) };
+    if diff == 0 {
         STATUS_SUCCESS
     } else {
+        unsafe { secure_zero(plain, plain_len as usize) };
         STATUS_UNSUCCESSFUL
     }
 }
@@ -2156,8 +2276,8 @@ unsafe fn key_import_pair(
         let hdr = unsafe { ptr::read_unaligned(input.cast::<PublicKeyStruc>()) };
         let expected_type = if is_priv { PRIVATEKEYBLOB } else { PUBLICKEYBLOB };
         if hdr.b_type != expected_type
-            && hdr.b_version != 2
-            && hdr.ai_key_alg != CALG_DSS_SIGN
+            || hdr.b_version != 2
+            || hdr.ai_key_alg != CALG_DSS_SIGN
         {
             return STATUS_NOT_SUPPORTED;
         }
@@ -2587,6 +2707,9 @@ pub unsafe extern "system" fn BCryptGenRandom(
             return STATUS_INVALID_HANDLE;
         }
     } else if is_alg_pseudo_handle(handle) && handle != BCRYPT_RNG_ALG_HANDLE {
+        if pseudo_handle_index(handle).is_none() {
+            return STATUS_INVALID_HANDLE;
+        }
         return STATUS_NOT_IMPLEMENTED;
     } else if alg.is_null() || unsafe { (*alg).id } != AlgId::Rng {
         return STATUS_INVALID_HANDLE;
@@ -2647,7 +2770,11 @@ pub unsafe extern "system" fn BCryptSetProperty(
         return STATUS_INVALID_HANDLE;
     }
     if is_alg_pseudo_handle(handle) {
-        return STATUS_ACCESS_DENIED;
+        return if pseudo_handle_index(handle).is_some() {
+            STATUS_ACCESS_DENIED
+        } else {
+            STATUS_INVALID_HANDLE
+        };
     }
     if prop.is_null() {
         return STATUS_INVALID_PARAMETER;
@@ -2986,7 +3113,9 @@ pub unsafe extern "system" fn BCryptGenerateKeyPair(
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn BCryptFinalizeKeyPair(handle: *mut c_void, _flags: u32) -> i32 {
     let key = unsafe { get_key_object(handle) };
-    if key.is_null() || unsafe { ((*key).u.a.flags & KEY_FLAG_FINALIZED) != 0 } {
+    if key.is_null()
+        || unsafe { is_symmetric_key(&*key) || ((*key).u.a.flags & KEY_FLAG_FINALIZED) != 0 }
+    {
         return STATUS_INVALID_HANDLE;
     }
     let status = unsafe { unix_abi::call(KeyFuncs::KeyAsymmetricGenerate, key.cast::<c_void>()) };
@@ -3066,7 +3195,7 @@ pub unsafe extern "system" fn BCryptImportKey(
         };
     }
     if unsafe { wcs_eq(blob_type, w!("Rfc3565KeyWrapBlob")) } {
-        if decrypt_key.is_null() || input_len < 8 {
+        if decrypt_key.is_null() || unsafe { !is_symmetric_key(&*decrypt_key) } || input_len < 8 {
             return STATUS_INVALID_PARAMETER;
         }
         let len = input_len - 8;
@@ -3127,6 +3256,9 @@ pub unsafe extern "system" fn BCryptExportKey(
     }
 
     if unsafe { wcs_eq(blob_type, w!("KeyDataBlob")) } {
+        if unsafe { !is_symmetric_key(&*key) } {
+            return STATUS_NOT_SUPPORTED;
+        }
         let slen = unsafe { (*key).u.s.secret_len };
         let req = (size_of::<BcryptKeyDataBlobHeader>() as u32).saturating_add(slen);
         unsafe { *size = req };
@@ -3153,6 +3285,9 @@ pub unsafe extern "system" fn BCryptExportKey(
         return STATUS_SUCCESS;
     }
     if unsafe { wcs_eq(blob_type, w!("OpaqueKeyBlob")) } {
+        if unsafe { !is_symmetric_key(&*key) } {
+            return STATUS_NOT_SUPPORTED;
+        }
         let slen = unsafe { (*key).u.s.secret_len };
         let req = (size_of::<u32>() as u32).saturating_add(slen);
         unsafe { *size = req };
@@ -3174,7 +3309,10 @@ pub unsafe extern "system" fn BCryptExportKey(
         return STATUS_SUCCESS;
     }
     if unsafe { wcs_eq(blob_type, w!("Rfc3565KeyWrapBlob")) } {
-        if encrypt_key.is_null() {
+        if unsafe { !is_symmetric_key(&*key) } {
+            return STATUS_NOT_SUPPORTED;
+        }
+        if encrypt_key.is_null() || unsafe { !is_symmetric_key(&*encrypt_key) } {
             return STATUS_INVALID_PARAMETER;
         }
         let slen = unsafe { (*key).u.s.secret_len };
@@ -3218,6 +3356,10 @@ pub unsafe extern "system" fn BCryptExportKey(
     } else {
         return STATUS_NOT_IMPLEMENTED;
     };
+
+    if unsafe { is_symmetric_key(&*key) } {
+        return STATUS_NOT_SUPPORTED;
+    }
 
     let mut params = KeyAsymmetricExportParams {
         key,
@@ -4087,5 +4229,556 @@ mod tests {
             STATUS_SUCCESS
         );
         assert_eq!(out, hex_decode::<20>("0c60c80f961f0e71f3a9b524af6012062fe037a6"));
+    }
+
+    static MOCK_MODE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    static MOCK_TAG: [u8; 16] = [
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    ];
+    static MOCK_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    struct MockGuard;
+
+    impl MockGuard {
+        fn lock() -> Self {
+            while MOCK_LOCK
+                .compare_exchange_weak(
+                    false,
+                    true,
+                    core::sync::atomic::Ordering::Acquire,
+                    core::sync::atomic::Ordering::Relaxed,
+                )
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+            Self
+        }
+    }
+
+    impl Drop for MockGuard {
+        fn drop(&mut self) {
+            unix_abi::set_mock_handler(None);
+            MOCK_LOCK.store(false, core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    unsafe fn mock_unix(func: KeyFuncs, args: *mut c_void) -> i32 {
+        let mode = MOCK_MODE.load(core::sync::atomic::Ordering::SeqCst);
+        match func {
+            KeyFuncs::KeySymmetricVectorReset
+            | KeyFuncs::KeySymmetricSetAuthData
+            | KeyFuncs::KeySymmetricDestroy
+            | KeyFuncs::KeyAsymmetricDestroy => STATUS_SUCCESS,
+            KeyFuncs::KeySymmetricEncrypt => {
+                if mode == 1 {
+                    return STATUS_UNSUCCESSFUL;
+                }
+                let p = unsafe { &*args.cast::<KeySymmetricEncryptParams>() };
+                unsafe {
+                    ptr::copy_nonoverlapping(p.input, p.output, p.input_len as usize);
+                }
+                STATUS_SUCCESS
+            }
+            KeyFuncs::KeySymmetricDecrypt => {
+                if mode == 2 {
+                    return STATUS_UNSUCCESSFUL;
+                }
+                let p = unsafe { &*args.cast::<KeySymmetricDecryptParams>() };
+                let n = p.input_len as usize;
+                // Mode 3: valid two-block CBC with PKCS#7 pad = 3 on final block.
+                // Mode 4: bad inner PKCS#7 byte `[.., 0x01, 0x03, 0x03]`.
+                // Mode 5: zero padding byte `[.., 0x00]`.
+                // Mode 6: oversized padding byte `[.., 0x11]`.
+                // Mode 7: GCM decrypt returning plaintext bytes 0xAA.
+                // Mode 8: in-place CBC decrypt overwriting output with 0x55.
+                // Mode 9: valid full-block PKCS#7 pad = 16.
+                match mode {
+                    3 | 4 | 5 | 6 | 9 => {
+                        let first_byte = unsafe { *p.input };
+                        if first_byte == 0xB0 {
+                            unsafe { ptr::write_bytes(p.output, 0x42, n) };
+                        } else if mode == 3 {
+                            unsafe {
+                                ptr::write_bytes(p.output, 0x41, n);
+                                *p.output.add(n - 3) = 3;
+                                *p.output.add(n - 2) = 3;
+                                *p.output.add(n - 1) = 3;
+                            }
+                        } else if mode == 4 {
+                            unsafe {
+                                ptr::write_bytes(p.output, 0x41, n);
+                                *p.output.add(n - 3) = 1;
+                                *p.output.add(n - 2) = 3;
+                                *p.output.add(n - 1) = 3;
+                            }
+                        } else if mode == 5 {
+                            unsafe {
+                                ptr::write_bytes(p.output, 0x41, n);
+                                *p.output.add(n - 1) = 0;
+                            }
+                        } else if mode == 6 {
+                            unsafe {
+                                ptr::write_bytes(p.output, 0x41, n);
+                                *p.output.add(n - 1) = 17;
+                            }
+                        } else {
+                            unsafe { ptr::write_bytes(p.output, 16, n) };
+                        }
+                    }
+                    7 => unsafe { ptr::write_bytes(p.output, 0xAA, n) },
+                    8 => unsafe { ptr::write_bytes(p.output, 0x55, n) },
+                    _ => unsafe { ptr::copy_nonoverlapping(p.input, p.output, n) },
+                }
+                STATUS_SUCCESS
+            }
+            KeyFuncs::KeySymmetricGetTag => {
+                let p = unsafe { &*args.cast::<KeySymmetricGetTagParams>() };
+                unsafe { ptr::copy_nonoverlapping(MOCK_TAG.as_ptr(), p.tag, p.len as usize) };
+                STATUS_SUCCESS
+            }
+            _ => STATUS_NOT_IMPLEMENTED,
+        }
+    }
+
+    #[test]
+    fn round1_review_fixes_cover_all_8_findings() {
+        let _guard = MockGuard::lock();
+        unix_abi::set_mock_handler(Some(mock_unix));
+
+        // Finding 3: NULL buffer size probes return STATUS_SUCCESS with required length.
+        let mut needed = 0u32;
+        assert_eq!(
+            unsafe {
+                BCryptGetProperty(
+                    BCRYPT_SHA256_ALG_HANDLE,
+                    w!("HashDigestLength"),
+                    ptr::null_mut(),
+                    0,
+                    &mut needed,
+                    0,
+                )
+            },
+            STATUS_SUCCESS
+        );
+        assert_eq!(needed, 4);
+
+        needed = 0;
+        assert_eq!(
+            unsafe {
+                BCryptGetProperty(
+                    BCRYPT_SHA256_ALG_HANDLE,
+                    w!("AlgorithmName"),
+                    ptr::null_mut(),
+                    0,
+                    &mut needed,
+                    0,
+                )
+            },
+            STATUS_SUCCESS
+        );
+        assert_eq!(needed, 14); // "SHA256\0" in UTF-16
+
+        let mut aes_alg: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { BCryptOpenAlgorithmProvider(&mut aes_alg, w!("AES"), ptr::null(), 0) },
+            STATUS_SUCCESS
+        );
+        needed = 0;
+        assert_eq!(
+            unsafe {
+                BCryptGetProperty(aes_alg, w!("ChainingMode"), ptr::null_mut(), 0, &mut needed, 0)
+            },
+            STATUS_SUCCESS
+        );
+        assert_eq!(needed, 64);
+
+        // Finding 7: Malformed odd pseudo-handles like 0x03 or out-of-range 0x1000_0001 rejected.
+        let bad_odd = 0x03usize as *mut c_void;
+        let bad_oob = 0x1000_0001usize as *mut c_void;
+        let mut dummy = 0u8;
+        assert_eq!(
+            unsafe { BCryptGetProperty(bad_odd, w!("ObjectLength"), ptr::null_mut(), 0, &mut needed, 0) },
+            STATUS_INVALID_HANDLE
+        );
+        assert_eq!(
+            unsafe { BCryptGetProperty(bad_oob, w!("ObjectLength"), ptr::null_mut(), 0, &mut needed, 0) },
+            STATUS_INVALID_HANDLE
+        );
+        assert_eq!(
+            unsafe { BCryptSetProperty(bad_odd, w!("ChainingMode"), &mut dummy, 1, 0) },
+            STATUS_INVALID_HANDLE
+        );
+        assert_eq!(
+            unsafe { BCryptSetProperty(BCRYPT_SHA256_ALG_HANDLE, w!("ChainingMode"), &mut dummy, 1, 0) },
+            STATUS_ACCESS_DENIED
+        );
+        assert_eq!(
+            unsafe { BCryptGenRandom(bad_odd, &mut dummy, 1, 0) },
+            STATUS_INVALID_HANDLE
+        );
+        assert_eq!(
+            unsafe { BCryptGenRandom(BCRYPT_SHA256_ALG_HANDLE, &mut dummy, 1, 0) },
+            STATUS_NOT_IMPLEMENTED
+        );
+        assert_eq!(
+            unsafe { BCryptCloseAlgorithmProvider(bad_odd, 0) },
+            STATUS_INVALID_HANDLE
+        );
+
+        // Finding 8: KeyStrength reports secret_len * 8 (e.g., 256 for 32-byte AES key).
+        let mut sym_key: *mut c_void = ptr::null_mut();
+        let secret32 = [0x22u8; 32];
+        assert_eq!(
+            unsafe {
+                BCryptGenerateSymmetricKey(
+                    aes_alg,
+                    &mut sym_key,
+                    ptr::null_mut(),
+                    0,
+                    secret32.as_ptr() as *mut u8,
+                    32,
+                    0,
+                )
+            },
+            STATUS_SUCCESS
+        );
+        let mut strength = 0u32;
+        assert_eq!(
+            unsafe {
+                BCryptGetProperty(
+                    sym_key,
+                    w!("KeyStrength"),
+                    (&mut strength as *mut u32).cast::<u8>(),
+                    4,
+                    &mut needed,
+                    0,
+                )
+            },
+            STATUS_SUCCESS
+        );
+        assert_eq!(strength, 256);
+
+        // Finding 2: KeyUnion mismatch rejection on symmetric and asymmetric handles.
+        let mut rsa_alg: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { BCryptOpenAlgorithmProvider(&mut rsa_alg, w!("RSA"), ptr::null(), 0) },
+            STATUS_SUCCESS
+        );
+        let mut asym_key: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { BCryptGenerateKeyPair(rsa_alg, &mut asym_key, 2048, 0) },
+            STATUS_SUCCESS
+        );
+        let mode_cbc = w!("ChainingModeCBC");
+        let mut key_len_val = 1024u32;
+        let mut dhp = BcryptDhParameterHeader {
+            cb_length: size_of::<BcryptDhParameterHeader>() as u32,
+            dw_magic: BCRYPT_DH_PARAMETERS_MAGIC,
+            cb_key_length: 256,
+        };
+        assert_eq!(
+            unsafe { BCryptSetProperty(asym_key, w!("ChainingMode"), mode_cbc as *mut u8, 32, 0) },
+            STATUS_NOT_SUPPORTED
+        );
+        assert_eq!(
+            unsafe {
+                BCryptSetProperty(
+                    sym_key,
+                    w!("KeyLength"),
+                    (&mut key_len_val as *mut u32).cast::<u8>(),
+                    4,
+                    0,
+                )
+            },
+            STATUS_NOT_SUPPORTED
+        );
+        assert_eq!(
+            unsafe {
+                BCryptSetProperty(
+                    sym_key,
+                    w!("DHParameters"),
+                    (&mut dhp as *mut BcryptDhParameterHeader).cast::<u8>(),
+                    size_of::<BcryptDhParameterHeader>() as u32,
+                    0,
+                )
+            },
+            STATUS_INVALID_PARAMETER
+        );
+        assert_eq!(unsafe { BCryptFinalizeKeyPair(sym_key, 0) }, STATUS_INVALID_HANDLE);
+        let mut wrap_in = [0xAAu8; 24];
+        let mut tmp_key: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                BCryptImportKey(
+                    aes_alg,
+                    asym_key,
+                    w!("Rfc3565KeyWrapBlob"),
+                    &mut tmp_key,
+                    ptr::null_mut(),
+                    0,
+                    wrap_in.as_mut_ptr(),
+                    24,
+                    0,
+                )
+            },
+            STATUS_INVALID_PARAMETER
+        );
+        let mut exp_sz = 0u32;
+        let mut exp_buf = [0u8; 64];
+        assert_eq!(
+            unsafe {
+                BCryptExportKey(asym_key, ptr::null_mut(), w!("KeyDataBlob"), exp_buf.as_mut_ptr(), 64, &mut exp_sz, 0)
+            },
+            STATUS_NOT_SUPPORTED
+        );
+        assert_eq!(
+            unsafe {
+                BCryptExportKey(asym_key, ptr::null_mut(), w!("OpaqueKeyBlob"), exp_buf.as_mut_ptr(), 64, &mut exp_sz, 0)
+            },
+            STATUS_NOT_SUPPORTED
+        );
+        assert_eq!(
+            unsafe {
+                BCryptExportKey(asym_key, sym_key, w!("Rfc3565KeyWrapBlob"), exp_buf.as_mut_ptr(), 64, &mut exp_sz, 0)
+            },
+            STATUS_NOT_SUPPORTED
+        );
+        assert_eq!(
+            unsafe {
+                BCryptExportKey(sym_key, asym_key, w!("Rfc3565KeyWrapBlob"), exp_buf.as_mut_ptr(), 64, &mut exp_sz, 0)
+            },
+            STATUS_INVALID_PARAMETER
+        );
+        assert_eq!(
+            unsafe {
+                BCryptExportKey(sym_key, ptr::null_mut(), w!("RSAPUBLICBLOB"), exp_buf.as_mut_ptr(), 64, &mut exp_sz, 0)
+            },
+            STATUS_NOT_SUPPORTED
+        );
+
+        // Finding 1: aes_wrap / aes_unwrap propagate cipher errors and zero output buffers.
+        let mut cipher = [0xCCu8; 24];
+        let plain = [0x77u8; 16];
+        MOCK_MODE.store(1, core::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            unsafe { aes_wrap(secret32.as_ptr(), 16, plain.as_ptr(), 16, cipher.as_mut_ptr()) },
+            STATUS_UNSUCCESSFUL
+        );
+        assert_eq!(cipher, [0u8; 24]);
+
+        let mut unwrapped = [0xDDu8; 16];
+        let wrapped_in = [0xEEu8; 24];
+        MOCK_MODE.store(2, core::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            unsafe {
+                aes_unwrap(secret32.as_ptr(), 16, wrapped_in.as_ptr(), 16, unwrapped.as_mut_ptr())
+            },
+            STATUS_UNSUCCESSFUL
+        );
+        assert_eq!(unwrapped, [0u8; 16]);
+
+        // Finding 4: Legacy DSA v2 rejects header when ANY field is wrong (not only all 3).
+        let mut dsa_alg: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe { BCryptOpenAlgorithmProvider(&mut dsa_alg, w!("DSA"), ptr::null(), 0) },
+            STATUS_SUCCESS
+        );
+        let mut dsa_blob = [0u8; 256];
+        let bad_hdr = PublicKeyStruc {
+            b_type: PRIVATEKEYBLOB,
+            b_version: 99, // wrong version, right type & alg
+            reserved: 0,
+            ai_key_alg: CALG_DSS_SIGN,
+        };
+        unsafe { ptr::write_unaligned(dsa_blob.as_mut_ptr().cast::<PublicKeyStruc>(), bad_hdr) };
+        let bad_pub = DssPubKey {
+            magic: MAGIC_DSS2,
+            bitlen: 512,
+        };
+        unsafe {
+            ptr::write_unaligned(
+                dsa_blob.as_mut_ptr().add(size_of::<PublicKeyStruc>()).cast::<DssPubKey>(),
+                bad_pub,
+            );
+        }
+        assert_eq!(
+            unsafe {
+                BCryptImportKeyPair(
+                    dsa_alg,
+                    ptr::null_mut(),
+                    w!("V2CAPIDSAPRIVATEBLOB"),
+                    &mut tmp_key,
+                    dsa_blob.as_mut_ptr(),
+                    dsa_blob.len() as u32,
+                    0,
+                )
+            },
+            STATUS_NOT_SUPPORTED
+        );
+
+        // Finding 5: PKCS#7 padding validation + zeroed partial plaintext on error.
+        let mut ct2 = [0u8; 32];
+        ct2[0] = 0xB0; // block 0 -> decrypts to 0x42
+        ct2[16] = 0xC0; // block 1 -> final padded block
+        let mut pt = [0x99u8; 32];
+        let mut out_len = 0u32;
+
+        // Valid pad = 3
+        MOCK_MODE.store(3, core::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            unsafe {
+                BCryptDecrypt(sym_key, ct2.as_mut_ptr(), 32, ptr::null_mut(), ptr::null_mut(), 0, pt.as_mut_ptr(), 32, &mut out_len, BCRYPT_BLOCK_PADDING)
+            },
+            STATUS_SUCCESS
+        );
+        assert_eq!(out_len, 29);
+        assert_eq!(pt[0], 0x42);
+        assert_eq!(pt[28], 0x41);
+
+        // Valid full-block pad = 16
+        MOCK_MODE.store(9, core::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            unsafe {
+                BCryptDecrypt(sym_key, ct2.as_mut_ptr(), 32, ptr::null_mut(), ptr::null_mut(), 0, pt.as_mut_ptr(), 32, &mut out_len, BCRYPT_BLOCK_PADDING)
+            },
+            STATUS_SUCCESS
+        );
+        assert_eq!(out_len, 16);
+
+        // Invalid inner padding byte, pad = 0, pad = 17 -> STATUS_UNSUCCESSFUL and block 0 cleared.
+        for bad_mode in [4u32, 5, 6] {
+            pt.fill(0x99);
+            MOCK_MODE.store(bad_mode, core::sync::atomic::Ordering::SeqCst);
+            assert_eq!(
+                unsafe {
+                    BCryptDecrypt(sym_key, ct2.as_mut_ptr(), 32, ptr::null_mut(), ptr::null_mut(), 0, pt.as_mut_ptr(), 32, &mut out_len, BCRYPT_BLOCK_PADDING)
+                },
+                STATUS_UNSUCCESSFUL
+            );
+            assert_eq!(&pt[..16], &[0u8; 16]);
+        }
+
+        // Finding 5: GCM tag mismatch returns STATUS_AUTH_TAG_MISMATCH and zeros output.
+        let mut gcm_key: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                BCryptSetProperty(aes_alg, w!("ChainingMode"), w!("ChainingModeGCM") as *mut u8, 32, 0)
+            },
+            STATUS_SUCCESS
+        );
+        assert_eq!(
+            unsafe {
+                BCryptGenerateSymmetricKey(
+                    aes_alg,
+                    &mut gcm_key,
+                    ptr::null_mut(),
+                    0,
+                    secret32.as_ptr() as *mut u8,
+                    16,
+                    0,
+                )
+            },
+            STATUS_SUCCESS
+        );
+        let mut nonce = [1u8; 12];
+        let mut bad_tag = MOCK_TAG;
+        bad_tag[15] ^= 0x01;
+        let mut auth_info = BcryptAuthenticatedCipherModeInfo {
+            cb_size: size_of::<BcryptAuthenticatedCipherModeInfo>() as u32,
+            dw_info_version: 1,
+            pb_nonce: nonce.as_mut_ptr(),
+            cb_nonce: 12,
+            pb_auth_data: ptr::null_mut(),
+            cb_auth_data: 0,
+            pb_tag: bad_tag.as_mut_ptr(),
+            cb_tag: 16,
+            pb_mac_context: ptr::null_mut(),
+            cb_mac_context: 0,
+            cb_aad: 0,
+            cb_data: 0,
+            dw_flags: 0,
+        };
+        let mut gcm_in = [0x33u8; 16];
+        let mut gcm_out = [0x99u8; 16];
+        MOCK_MODE.store(7, core::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            unsafe {
+                BCryptDecrypt(
+                    gcm_key,
+                    gcm_in.as_mut_ptr(),
+                    16,
+                    (&mut auth_info as *mut BcryptAuthenticatedCipherModeInfo).cast::<c_void>(),
+                    ptr::null_mut(),
+                    0,
+                    gcm_out.as_mut_ptr(),
+                    16,
+                    &mut out_len,
+                    0,
+                )
+            },
+            STATUS_AUTH_TAG_MISMATCH
+        );
+        assert_eq!(gcm_out, [0u8; 16]);
+
+        // Matching tag succeeds.
+        auth_info.pb_tag = MOCK_TAG.as_ptr() as *mut u8;
+        assert_eq!(
+            unsafe {
+                BCryptDecrypt(
+                    gcm_key,
+                    gcm_in.as_mut_ptr(),
+                    16,
+                    (&mut auth_info as *mut BcryptAuthenticatedCipherModeInfo).cast::<c_void>(),
+                    ptr::null_mut(),
+                    0,
+                    gcm_out.as_mut_ptr(),
+                    16,
+                    &mut out_len,
+                    0,
+                )
+            },
+            STATUS_SUCCESS
+        );
+        assert_eq!(gcm_out, [0xAAu8; 16]);
+
+        // Finding 6: In-place CBC decryption (`input == output`) preserves trailing ciphertext as next IV.
+        let mut iv = [0x01u8; 16];
+        let mut inplace = [0u8; 32];
+        for i in 0..16 {
+            inplace[16 + i] = 0xD0 + (i as u8);
+        }
+        let expected_iv: [u8; 16] = inplace[16..32].try_into().unwrap();
+        MOCK_MODE.store(8, core::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            unsafe {
+                BCryptDecrypt(
+                    sym_key,
+                    inplace.as_mut_ptr(),
+                    32,
+                    ptr::null_mut(),
+                    iv.as_mut_ptr(),
+                    16,
+                    inplace.as_mut_ptr(),
+                    32,
+                    &mut out_len,
+                    0,
+                )
+            },
+            STATUS_SUCCESS
+        );
+        assert_eq!(inplace, [0x55u8; 32]);
+        assert_eq!(iv, expected_iv);
+
+        unsafe {
+            let _ = BCryptDestroyKey(gcm_key);
+            let _ = BCryptDestroyKey(asym_key);
+            let _ = BCryptDestroyKey(sym_key);
+            let _ = BCryptCloseAlgorithmProvider(dsa_alg, 0);
+            let _ = BCryptCloseAlgorithmProvider(rsa_alg, 0);
+            let _ = BCryptCloseAlgorithmProvider(aes_alg, 0);
+        }
+        unix_abi::set_mock_handler(None);
     }
 }

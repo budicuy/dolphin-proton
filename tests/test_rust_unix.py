@@ -3944,10 +3944,17 @@ else:
         self.assertEqual(ep_fill.result, 0)
         self.assertEqual(ep_fill.num, ep_probe.num)
 
-        # Extract first endpoint device string
-        dev_off = int.from_bytes(ep_buf.raw[4:8], "little")
-        nul = ep_buf.raw.index(b"\x00", dev_off)
-        first_dev = ep_buf.raw[dev_off:nul]
+        # Verify default_idx selects an endpoint whose friendly name is "Default Output"
+        self.assertLess(ep_fill.default_idx, ep_fill.num)
+        def_ep_off = ep_fill.default_idx * 8
+        def_name_off = int.from_bytes(ep_buf.raw[def_ep_off : def_ep_off + 4], "little")
+        def_dev_off = int.from_bytes(ep_buf.raw[def_ep_off + 4 : def_ep_off + 8], "little")
+        def_name = ep_buf.raw[def_name_off:def_dev_off].decode("utf-16-le").rstrip("\x00")
+        self.assertEqual(def_name, "Default Output")
+
+        # Extract default endpoint device string
+        nul = ep_buf.raw.index(b"\x00", def_dev_off)
+        first_dev = ep_buf.raw[def_dev_off:nul]
 
         # get_mix_format (slot 16)
         wfx = _WaveFormatExtensible()
@@ -3992,7 +3999,7 @@ else:
         self.assertEqual(funcs[15](ctypes.byref(lb)), 0)
         self.assertEqual(lb.result, 0)
 
-        # wait_endpoint_change (slot 37) with timeout_ms=0
+        # wait_endpoint_change (slot 37) with timeout_ms=0 and short live watch wait
         wec = _WaitEndpointChangeParams(0, 0, 0, 1, 1, 9)
         self.assertEqual(funcs[37](ctypes.byref(wec)), 0)
         self.assertEqual(wec.result, 0)
@@ -4000,6 +4007,10 @@ else:
 
         # Full render stream lifecycle (slots 2, 5, 6, 7, 8, 9, 10, 11, 18, 19, 20, 22, 23, 24, 28, 38, 3)
         self.assertEqual(funcs[2](None), 0)  # main_loop_start
+        wec_wait = _WaitEndpointChangeParams(wec.generation, wec.disconnect_generation, 50, 1, 9, 9)
+        self.assertEqual(funcs[37](ctypes.byref(wec_wait)), 0)
+        self.assertIn(wec_wait.result, (0, 1))  # S_OK (event) or S_FALSE (timeout)
+        self.assertEqual(wec_wait.quit, 0)
         ch_out = ctypes.c_uint32(0)
         sh_out = ctypes.c_uint64(0)
         app_name = ctypes.create_unicode_buffer("rust_pw_test")
@@ -4116,6 +4127,7 @@ expected_label = "PulseAudio Output" if {drv!r} == "pulse" else "ALSA Output"
 assert ep_name == expected_label, f"driver={drv!r} got {{ep_name!r}}"
 maps = open("/proc/self/maps").read()
 if {drv!r} == "pulse":
+    assert "libpulse.so" in maps, "pulse did not dlopen libpulse"
     assert "libpipewire-0.3.so" not in maps, "pulse unexpectedly dlopened libpipewire"
 else:
     assert "libasound.so" in maps, "alsa did not dlopen libasound"

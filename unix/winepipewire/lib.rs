@@ -340,7 +340,7 @@ unsafe fn find_device(flow: u32, name: *const c_char) -> Option<DeviceEntry> {
                 .find(|d| d.pw_name_bytes() == target);
         }
         if res.is_none() && target.is_empty() && !slice.is_empty() {
-            res = Some(slice[slice.len() - 1]);
+            res = Some(slice[0]);
         }
         res
     };
@@ -1159,8 +1159,12 @@ unsafe extern "C" fn pw_get_latency(args: *mut c_void) -> NtStatus {
         return STATUS_SUCCESS;
     }
     let s = unsafe { &*raw };
+    s.lock.lock();
     let lat_frames = (s.period_bytes / s.frame_size) as i64;
-    unsafe { *params.latency = (lat_frames * 10_000_000) / s.info.rate as i64 + s.def_period };
+    let rate = s.info.rate as i64;
+    let def_period = s.def_period;
+    s.lock.unlock();
+    unsafe { *params.latency = (lat_frames * 10_000_000) / rate + def_period };
     params.result = S_OK;
     STATUS_SUCCESS
 }
@@ -1176,7 +1180,10 @@ unsafe extern "C" fn pw_get_current_padding(args: *mut c_void) -> NtStatus {
         return STATUS_SUCCESS;
     }
     let s = unsafe { &*raw };
-    unsafe { *params.padding = (s.ring.len() / s.frame_size) as u32 };
+    s.lock.lock();
+    let pad = (s.ring.len() / s.frame_size) as u32;
+    s.lock.unlock();
+    unsafe { *params.padding = pad };
     params.result = S_OK;
     STATUS_SUCCESS
 }
@@ -1192,11 +1199,13 @@ unsafe extern "C" fn pw_get_next_packet_size(args: *mut c_void) -> NtStatus {
         return STATUS_SUCCESS;
     }
     let s = unsafe { &*raw };
+    s.lock.lock();
     let frames = if s.ring.len() >= s.period_bytes {
         (s.period_bytes / s.frame_size) as u32
     } else {
         0
     };
+    s.lock.unlock();
     unsafe { *params.frames = frames };
     params.result = S_OK;
     STATUS_SUCCESS
@@ -1213,10 +1222,12 @@ unsafe extern "C" fn pw_get_frequency(args: *mut c_void) -> NtStatus {
         return STATUS_SUCCESS;
     }
     let s = unsafe { &*raw };
+    s.lock.lock();
     let mut freq = s.info.rate as u64;
     if s.share == AUDCLNT_SHAREMODE_SHARED {
         freq *= s.frame_size as u64;
     }
+    s.lock.unlock();
     unsafe { *params.freq = freq };
     params.result = S_OK;
     STATUS_SUCCESS
@@ -1233,6 +1244,7 @@ unsafe extern "C" fn pw_get_position(args: *mut c_void) -> NtStatus {
         return STATUS_SUCCESS;
     }
     let s = unsafe { &*raw };
+    s.lock.lock();
     let written = s.clock_written.load(Ordering::Acquire);
     let held = s.ring.len() as u64;
     let mut pos = written.saturating_sub(held);
@@ -1245,6 +1257,7 @@ unsafe extern "C" fn pw_get_position(args: *mut c_void) -> NtStatus {
     } else {
         s.clock_lastpos.store(pos, Ordering::Release);
     }
+    s.lock.unlock();
     unsafe { *params.pos = pos };
     if !params.qpctime.is_null() {
         unsafe { *params.qpctime = query_qpc() };
@@ -1316,11 +1329,37 @@ unsafe extern "C" fn pw_set_sample_rate(args: *mut c_void) -> NtStatus {
     }
     params.result = match s.backend {
         BackendStream::PipeWire(p) => {
-            let hr = pipewire::set_sample_rate(p, params.rate);
-            if hr == S_OK {
-                s.info.rate = params.rate as u32;
+            if !(params.rate >= 1.0 && params.rate <= PW_MAX_RATE as f32) {
+                E_OUTOFMEMORY
+            } else {
+                let new_rate = params.rate as u32;
+                let Some(new_period_bytes) =
+                    calc_period_bytes(s.def_period.max(0) as u64, new_rate, s.frame_size)
+                else {
+                    s.lock.unlock();
+                    params.result = E_INVALIDARG;
+                    return STATUS_SUCCESS;
+                };
+                // Empty the ring first (matches pipewire.c): rate control cannot be undone.
+                let reset_hr = pipewire::reset_stream(p);
+                if reset_hr != S_OK {
+                    reset_hr
+                } else {
+                    s.clock_written.store(0, Ordering::Release);
+                    s.clock_lastpos.store(0, Ordering::Release);
+                    s.locked_bytes = 0;
+                    let hr = pipewire::set_sample_rate(p, params.rate);
+                    if hr == S_OK {
+                        s.period_bytes = new_period_bytes;
+                        s.period_usec = (((new_period_bytes / s.frame_size) as u64)
+                            .saturating_mul(1_000_000)
+                            / new_rate as u64)
+                            .max(1000);
+                        s.info.rate = new_rate;
+                    }
+                    hr
+                }
             }
-            hr
         }
         BackendStream::Pulse(_) | BackendStream::Alsa(_) => E_NOTIMPL,
     };
@@ -1459,6 +1498,11 @@ unsafe extern "C" fn pw_wait_endpoint_change(args: *mut c_void) -> NtStatus {
         params.result = S_OK;
         return STATUS_SUCCESS;
     }
+    if active_backend() == Some(AudioBackend::PipeWire) && !pipewire::watch_start() {
+        params.result = AUDCLNT_E_SERVICE_NOT_RUNNING;
+        return STATUS_SUCCESS;
+    }
+    let start_default_gen = pipewire::watch_default_generation();
     let deadline = monotonic_ms().saturating_add(params.timeout_ms as u64);
     loop {
         if pipewire::watch_quit() {
@@ -1476,6 +1520,9 @@ unsafe extern "C" fn pw_wait_endpoint_change(args: *mut c_void) -> NtStatus {
         if wgen != params.generation {
             params.generation = wgen;
             params.disconnect_generation = dgen;
+            if pipewire::watch_default_generation() != start_default_gen {
+                params.default_changed = 1;
+            }
             params.result = S_OK;
             break;
         }

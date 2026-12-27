@@ -35,6 +35,8 @@ impl SpscRing {
         self.capacity
     }
 
+    /// Reset indices to empty.
+    /// Caller must ensure no concurrent `push`, `pop`, or `len` is in progress.
     #[inline]
     pub fn reset(&self) {
         self.head.store(0, Ordering::Release);
@@ -67,11 +69,28 @@ impl SpscRing {
     }
 
     /// Number of bytes currently readable in the ring.
+    /// Uses a bounded double-read so a concurrent wrap-around cannot produce a torn `~2 * capacity` value.
+    /// (Caller must externally synchronize `reset()`.)
     #[inline]
     pub fn len(&self) -> usize {
-        let head = self.head.load(Ordering::Acquire);
-        let tail = self.tail.load(Ordering::Acquire);
-        self.used_bytes(head, tail)
+        if self.capacity == 0 {
+            return 0;
+        }
+        let mut head = self.head.load(Ordering::Acquire);
+        let mut tail = self.tail.load(Ordering::Acquire);
+        for _ in 0..8 {
+            let head2 = self.head.load(Ordering::Acquire);
+            if head == head2 {
+                return self.used_bytes(head2, tail).min(self.capacity);
+            }
+            let tail2 = self.tail.load(Ordering::Acquire);
+            if tail == tail2 {
+                return self.used_bytes(head2, tail).min(self.capacity);
+            }
+            head = head2;
+            tail = tail2;
+        }
+        self.used_bytes(head, tail).min(self.capacity)
     }
 
     /// Returns `true` when zero bytes are buffered.
@@ -309,8 +328,15 @@ mod tests {
         let mut storage = vec![0u8; CAP];
         let ring = SpscRing::new(CAP);
         let storage_addr = storage.as_mut_ptr() as usize;
+        let done = std::sync::atomic::AtomicBool::new(false);
 
         std::thread::scope(|s| {
+            let obs = s.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    assert!(ring.len() <= CAP, "SpscRing::len() exceeded capacity");
+                }
+            });
+
             let prod = s.spawn(|| {
                 let ptr = storage_addr as *mut u8;
                 let mut sent = 0usize;
@@ -353,6 +379,8 @@ mod tests {
 
             prod.join().unwrap();
             cons.join().unwrap();
+            done.store(true, Ordering::Release);
+            obs.join().unwrap();
         });
         assert!(ring.is_empty());
     }

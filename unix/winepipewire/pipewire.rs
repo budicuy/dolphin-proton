@@ -31,7 +31,6 @@ type PwCoreDisconnectFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type PwProxyDestroyFn = unsafe extern "C" fn(*mut c_void);
 type PwPropertiesNewFn = unsafe extern "C" fn(*const c_char, ...) -> *mut c_void;
 type PwPropertiesSetFn = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
-type PwPropertiesFreeFn = unsafe extern "C" fn(*mut c_void);
 type PwStreamNewFn = unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void;
 type PwStreamDestroyFn = unsafe extern "C" fn(*mut c_void);
 type PwStreamAddListenerFn =
@@ -81,7 +80,6 @@ pub struct PwApi {
     proxy_destroy: PwProxyDestroyFn,
     props_new: PwPropertiesNewFn,
     props_set: PwPropertiesSetFn,
-    props_free: PwPropertiesFreeFn,
     stream_new: PwStreamNewFn,
     stream_destroy: PwStreamDestroyFn,
     stream_add_listener: PwStreamAddListenerFn,
@@ -102,6 +100,10 @@ static mut PW_API: Option<PwApi> = None;
 static mut PW_LOAD_FAILED: bool = false;
 static PW_INITED: AtomicBool = AtomicBool::new(false);
 
+const WATCH_MAX_NODES: usize = 64;
+const SPA_ID_INVALID: u32 = u32::MAX;
+const DISCONNECT_REASON_SERVER_SHUTDOWN: u32 = 1;
+
 static PW_GLOBAL_LOCK: SpinLock = SpinLock::new();
 static mut PW_LOOP_GLOBAL: *mut c_void = ptr::null_mut();
 static mut PW_CTX_GLOBAL: *mut c_void = ptr::null_mut();
@@ -110,14 +112,33 @@ static mut PW_CORE_HOOK: SpaHook = SpaHook::zeroed();
 static mut PW_CORE_HOOK_ADDED: bool = false;
 static PW_CORE_DEAD: AtomicBool = AtomicBool::new(false);
 
+static mut PW_STREAMS_HEAD: *mut PwStream = ptr::null_mut();
+
+static mut PW_WATCH_REGISTRY: *mut c_void = ptr::null_mut();
+static mut PW_WATCH_REG_HOOK: SpaHook = SpaHook::zeroed();
+static mut PW_WATCH_META: *mut c_void = ptr::null_mut();
+static mut PW_WATCH_META_HOOK: SpaHook = SpaHook::zeroed();
+static mut PW_WATCH_META_ID: u32 = SPA_ID_INVALID;
+static mut PW_WATCH_NODE_IDS: [u32; WATCH_MAX_NODES] = [0; WATCH_MAX_NODES];
+static mut PW_WATCH_NODE_COUNT: usize = 0;
+static mut PW_WATCH_OVERFLOW: bool = false;
+static mut PW_WATCH_READY: bool = false;
+static mut PW_WATCH_SYNC_SEQ: c_int = 0;
+
 static WATCH_GEN: AtomicU64 = AtomicU64::new(0);
+static WATCH_DEFAULT_GEN: AtomicU64 = AtomicU64::new(0);
 static DISCONN_GEN: AtomicU64 = AtomicU64::new(0);
 static WATCH_QUIT: AtomicBool = AtomicBool::new(false);
+static WATCH_WANTED: AtomicBool = AtomicBool::new(false);
 static STREAM_SEQ: AtomicU32 = AtomicU32::new(1);
 static HOST_MIN_QUANTUM: AtomicU32 = AtomicU32::new(0);
 
 pub fn watch_generation() -> u64 {
     WATCH_GEN.load(Ordering::Acquire)
+}
+
+pub fn watch_default_generation() -> u64 {
+    WATCH_DEFAULT_GEN.load(Ordering::Acquire)
 }
 
 pub fn disconnect_generation() -> u64 {
@@ -183,7 +204,6 @@ fn load_api() -> Option<PwApi> {
         proxy_destroy: dlopen::sym(lib, c"pw_proxy_destroy")?,
         props_new: dlopen::sym(lib, c"pw_properties_new")?,
         props_set: dlopen::sym(lib, c"pw_properties_set")?,
-        props_free: dlopen::sym(lib, c"pw_properties_free")?,
         stream_new: dlopen::sym(lib, c"pw_stream_new")?,
         stream_destroy: dlopen::sym(lib, c"pw_stream_destroy")?,
         stream_add_listener: dlopen::sym(lib, c"pw_stream_add_listener")?,
@@ -712,6 +732,32 @@ pub fn probe(out: &mut ProbeOutput) -> bool {
     out.default_source = p.default_source;
 
     let mut idx = 0u32;
+    // Place synthetic default endpoints at index 0 so default_idx=0 genuinely selects them.
+    if out.n_render < MAX_DEVICES {
+        let mut d = DeviceEntry::empty();
+        d.display_len = utf8_to_utf16_buf(b"Default Output", &mut d.display);
+        d.form = FORM_SPEAKERS;
+        d.rate = rate;
+        d.def_period = def_period;
+        d.min_period = min_period;
+        d.index = idx;
+        idx += 1;
+        out.render[out.n_render] = d;
+        out.n_render += 1;
+    }
+    if out.n_capture < MAX_DEVICES {
+        let mut d = DeviceEntry::empty();
+        d.display_len = utf8_to_utf16_buf(b"Default Input", &mut d.display);
+        d.form = FORM_MICROPHONE;
+        d.rate = rate;
+        d.def_period = def_period;
+        d.min_period = min_period;
+        d.index = idx;
+        idx += 1;
+        out.capture[out.n_capture] = d;
+        out.n_capture += 1;
+    }
+
     let mut i = 0usize;
     while i < p.n_nodes {
         let node = &p.nodes[i];
@@ -749,36 +795,17 @@ pub fn probe(out: &mut ProbeOutput) -> bool {
         i += 1;
     }
 
-    // Synthetic default endpoints (empty pw_name lets PipeWire route via session default).
-    if out.n_render < MAX_DEVICES {
-        let mut d = DeviceEntry::empty();
-        d.display_len = utf8_to_utf16_buf(b"Default Output", &mut d.display);
-        d.form = FORM_SPEAKERS;
-        d.rate = rate;
-        d.def_period = def_period;
-        d.min_period = min_period;
-        d.index = idx;
-        idx += 1;
-        out.render[out.n_render] = d;
-        out.n_render += 1;
-    }
-    if out.n_capture < MAX_DEVICES {
-        let mut d = DeviceEntry::empty();
-        d.display_len = utf8_to_utf16_buf(b"Default Input", &mut d.display);
-        d.form = FORM_MICROPHONE;
-        d.rate = rate;
-        d.def_period = def_period;
-        d.min_period = min_period;
-        d.index = idx;
-        out.capture[out.n_capture] = d;
-        out.n_capture += 1;
-    }
-
     unsafe { free(state_ptr.cast()) };
     true
 }
 
 // ---------- Global main loop ----------
+
+unsafe extern "C" fn on_global_core_done(_data: *mut c_void, id: u32, seq: c_int) {
+    if id == PW_ID_CORE && seq == unsafe { PW_WATCH_SYNC_SEQ } {
+        unsafe { PW_WATCH_READY = true };
+    }
+}
 
 unsafe extern "C" fn on_global_core_error(
     _data: *mut c_void,
@@ -797,7 +824,7 @@ unsafe extern "C" fn on_global_core_error(
 static GLOBAL_CORE_EVENTS: PwCoreEvents = PwCoreEvents {
     version: PW_VERSION_CORE_EVENTS,
     info: None,
-    done: None,
+    done: Some(on_global_core_done),
     ping: None,
     error: Some(on_global_core_error),
     remove_id: None,
@@ -806,6 +833,282 @@ static GLOBAL_CORE_EVENTS: PwCoreEvents = PwCoreEvents {
     remove_mem: None,
     bound_props: None,
 };
+
+unsafe extern "C" fn on_watch_meta_property(
+    _data: *mut c_void,
+    subject: u32,
+    key: *const c_char,
+    _typ: *const c_char,
+    _value: *const c_char,
+) -> c_int {
+    if subject != PW_ID_CORE || !unsafe { PW_WATCH_READY } {
+        return 0;
+    }
+    let matches = if key.is_null() {
+        true
+    } else {
+        let k = unsafe { cstr_bytes(key) };
+        k == b"default.audio.sink" || k == b"default.audio.source"
+    };
+    if matches {
+        WATCH_DEFAULT_GEN.fetch_add(1, Ordering::Release);
+        WATCH_GEN.fetch_add(1, Ordering::Release);
+    }
+    0
+}
+
+static WATCH_META_EVENTS: PwMetadataEvents = PwMetadataEvents {
+    version: PW_VERSION_METADATA_EVENTS,
+    property: Some(on_watch_meta_property),
+};
+
+unsafe fn watch_meta_release_locked(api: &PwApi) {
+    unsafe {
+        if !PW_WATCH_META.is_null() {
+            (&mut *(&raw mut PW_WATCH_META_HOOK)).remove();
+            (api.proxy_destroy)(PW_WATCH_META);
+            PW_WATCH_META = ptr::null_mut();
+            PW_WATCH_META_ID = SPA_ID_INVALID;
+        }
+    }
+}
+
+unsafe extern "C" fn on_watch_global(
+    data: *mut c_void,
+    id: u32,
+    _perms: u32,
+    iface_type: *const c_char,
+    _version: u32,
+    props: *const SpaDict,
+) {
+    if iface_type.is_null() || props.is_null() {
+        return;
+    }
+    let ty = unsafe { cstr_bytes(iface_type) };
+    if ty == b"PipeWire:Interface:Metadata" {
+        if unsafe { PW_WATCH_META.is_null() } {
+            if let Some(name) = unsafe { spa_dict_lookup(props, b"metadata.name") } {
+                if name == b"default" {
+                    let meta = unsafe {
+                        registry_bind(
+                            PW_WATCH_REGISTRY,
+                            id,
+                            c"PipeWire:Interface:Metadata".as_ptr(),
+                            PW_VERSION_METADATA,
+                        )
+                    };
+                    if !meta.is_null() {
+                        unsafe {
+                            PW_WATCH_META = meta;
+                            PW_WATCH_META_ID = id;
+                            PW_WATCH_META_HOOK = SpaHook::zeroed();
+                            metadata_add_listener(
+                                meta,
+                                &raw mut PW_WATCH_META_HOOK,
+                                &raw const WATCH_META_EVENTS,
+                                data,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if ty != b"PipeWire:Interface:Node" {
+        return;
+    }
+    let Some(mclass) = (unsafe { spa_dict_lookup(props, b"media.class") }) else {
+        return;
+    };
+    if mclass != b"Audio/Sink" && mclass != b"Audio/Source" {
+        return;
+    }
+    unsafe {
+        if PW_WATCH_NODE_COUNT < WATCH_MAX_NODES {
+            PW_WATCH_NODE_IDS[PW_WATCH_NODE_COUNT] = id;
+            PW_WATCH_NODE_COUNT += 1;
+        } else {
+            PW_WATCH_OVERFLOW = true;
+        }
+        if PW_WATCH_READY {
+            WATCH_GEN.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+unsafe extern "C" fn on_watch_global_remove(_data: *mut c_void, id: u32) {
+    unsafe {
+        if id == PW_WATCH_META_ID {
+            if let Some(api) = (*(&raw const PW_API)).as_ref() {
+                watch_meta_release_locked(api);
+            }
+            return;
+        }
+        let mut found = None;
+        for i in 0..PW_WATCH_NODE_COUNT {
+            if PW_WATCH_NODE_IDS[i] == id {
+                found = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = found {
+            PW_WATCH_NODE_COUNT -= 1;
+            PW_WATCH_NODE_IDS[i] = PW_WATCH_NODE_IDS[PW_WATCH_NODE_COUNT];
+        } else if !PW_WATCH_OVERFLOW {
+            return;
+        }
+        if PW_WATCH_READY {
+            WATCH_GEN.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+static WATCH_REGISTRY_EVENTS: PwRegistryEvents = PwRegistryEvents {
+    version: PW_VERSION_REGISTRY_EVENTS,
+    global: Some(on_watch_global),
+    global_remove: Some(on_watch_global_remove),
+};
+
+unsafe fn watch_teardown_locked(api: &PwApi) {
+    unsafe {
+        watch_meta_release_locked(api);
+        if !PW_WATCH_REGISTRY.is_null() {
+            (&mut *(&raw mut PW_WATCH_REG_HOOK)).remove();
+            (api.proxy_destroy)(PW_WATCH_REGISTRY);
+            PW_WATCH_REGISTRY = ptr::null_mut();
+        }
+        PW_WATCH_NODE_COUNT = 0;
+        PW_WATCH_OVERFLOW = false;
+        PW_WATCH_READY = false;
+        PW_WATCH_SYNC_SEQ = 0;
+    }
+}
+
+unsafe fn watch_attach_locked(api: &PwApi) {
+    let _ = api;
+    unsafe {
+        if !PW_WATCH_REGISTRY.is_null() || PW_CORE_GLOBAL.is_null() {
+            return;
+        }
+        let reg = core_get_registry(PW_CORE_GLOBAL, PW_VERSION_REGISTRY);
+        if reg.is_null() {
+            return;
+        }
+        PW_WATCH_REGISTRY = reg;
+        PW_WATCH_REG_HOOK = SpaHook::zeroed();
+        PW_WATCH_NODE_COUNT = 0;
+        PW_WATCH_OVERFLOW = false;
+        PW_WATCH_READY = false;
+        registry_add_listener(
+            reg,
+            &raw mut PW_WATCH_REG_HOOK,
+            &raw const WATCH_REGISTRY_EVENTS,
+            ptr::null_mut(),
+        );
+        PW_WATCH_SYNC_SEQ = core_sync(PW_CORE_GLOBAL, PW_ID_CORE, 0);
+        if PW_WATCH_SYNC_SEQ < 0 {
+            PW_WATCH_READY = true;
+        }
+    }
+}
+
+unsafe fn stream_list_link_locked(stream: *mut PwStream) {
+    unsafe {
+        let s = &mut *stream;
+        if s.in_list {
+            return;
+        }
+        let head = PW_STREAMS_HEAD;
+        s.prev = ptr::null_mut();
+        s.next = head;
+        if !head.is_null() {
+            (*head).prev = stream;
+        }
+        PW_STREAMS_HEAD = stream;
+        s.in_list = true;
+    }
+}
+
+unsafe fn stream_list_unlink_locked(stream: *mut PwStream) {
+    unsafe {
+        let s = &mut *stream;
+        if !s.in_list {
+            return;
+        }
+        let prev = s.prev;
+        let next = s.next;
+        if !prev.is_null() {
+            (*prev).next = next;
+        } else {
+            PW_STREAMS_HEAD = next;
+        }
+        if !next.is_null() {
+            (*next).prev = prev;
+        }
+        s.prev = ptr::null_mut();
+        s.next = ptr::null_mut();
+        s.in_list = false;
+    }
+}
+
+unsafe fn mark_stream_disconnected(s: &PwStream, reason: u32) {
+    if s.disconnect
+        .compare_exchange(0, reason + 1, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
+        bump_disconnect_generation();
+    }
+}
+
+unsafe fn invalidate_all_streams_locked(api: &PwApi) {
+    unsafe {
+        let mut cur = PW_STREAMS_HEAD;
+        while !cur.is_null() {
+            let next = (*cur).next;
+            let s = &mut *cur;
+            mark_stream_disconnected(s, DISCONNECT_REASON_SERVER_SHUTDOWN);
+            s.started.store(false, Ordering::Release);
+            if !s.pw.is_null() {
+                s.hook.remove();
+                (api.stream_destroy)(s.pw);
+                s.pw = ptr::null_mut();
+            }
+            stream_list_unlink_locked(cur);
+            cur = next;
+        }
+    }
+}
+
+pub fn watch_start() -> bool {
+    let Some(api) = get_api() else {
+        return false;
+    };
+    if api.stream_get_data_loop.is_none() {
+        return false;
+    }
+    main_loop_start();
+    PW_GLOBAL_LOCK.lock();
+    let ok = unsafe {
+        let tl = PW_LOOP_GLOBAL;
+        if tl.is_null() {
+            false
+        } else {
+            WATCH_QUIT.store(false, Ordering::Release);
+            WATCH_WANTED.store(true, Ordering::Release);
+            (api.tl_lock)(tl);
+            let connected = ensure_core_connected(api);
+            if connected && PW_WATCH_REGISTRY.is_null() {
+                watch_attach_locked(api);
+            }
+            let ready = connected && !PW_WATCH_REGISTRY.is_null();
+            (api.tl_unlock)(tl);
+            ready
+        }
+    };
+    PW_GLOBAL_LOCK.unlock();
+    ok
+}
 
 pub fn main_loop_start() {
     let Some(api) = get_api() else {
@@ -840,10 +1143,13 @@ pub fn main_loop_stop() {
     };
     PW_GLOBAL_LOCK.lock();
     unsafe {
+        WATCH_WANTED.store(false, Ordering::Release);
         WATCH_QUIT.store(true, Ordering::Release);
         let tl = PW_LOOP_GLOBAL;
         if !tl.is_null() {
             (api.tl_lock)(tl);
+            invalidate_all_streams_locked(api);
+            watch_teardown_locked(api);
             if !PW_CORE_GLOBAL.is_null() {
                 if PW_CORE_HOOK_ADDED {
                     (&mut *(&raw mut PW_CORE_HOOK)).remove();
@@ -874,6 +1180,8 @@ unsafe fn ensure_core_connected(api: &PwApi) -> bool {
     }
     unsafe {
         if !PW_CORE_GLOBAL.is_null() {
+            invalidate_all_streams_locked(api);
+            watch_teardown_locked(api);
             if PW_CORE_HOOK_ADDED {
                 (&mut *(&raw mut PW_CORE_HOOK)).remove();
                 PW_CORE_HOOK_ADDED = false;
@@ -898,6 +1206,9 @@ unsafe fn ensure_core_connected(api: &PwApi) -> bool {
         );
         PW_CORE_HOOK_ADDED = true;
         PW_CORE_GLOBAL = core;
+        if WATCH_WANTED.load(Ordering::Acquire) {
+            watch_attach_locked(api);
+        }
     }
     true
 }
@@ -909,6 +1220,9 @@ pub struct PwStream {
     api: *const PwApi,
     pw: *mut c_void,
     hook: SpaHook,
+    prev: *mut PwStream,
+    next: *mut PwStream,
+    in_list: bool,
     is_capture: bool,
     info: SpaAudioInfoRaw,
     frame_size: usize,
@@ -973,7 +1287,8 @@ unsafe extern "C" fn on_stream_process(data: *mut c_void) {
 
     if s.is_capture {
         let off = (chunk.offset as usize).min(d.maxsize as usize);
-        let len = (chunk.size as usize).min(d.maxsize as usize - off);
+        let mut len = (chunk.size as usize).min(d.maxsize as usize - off);
+        len -= len % s.frame_size;
         if len > 0 && !ring_ptr.is_null() && !ring_buf.is_null() {
             let src = unsafe { core::slice::from_raw_parts(d.data.add(off), len) };
             let wrote = unsafe { (*ring_ptr).push(ring_buf, src) };
@@ -1182,8 +1497,8 @@ pub fn create_stream(
         )
     };
     if stream.is_null() {
+        // pw_stream_new always takes ownership of props, even when returning NULL.
         unsafe {
-            (api.props_free)(props);
             (api.tl_unlock)(tl);
             free(raw.cast());
         }
@@ -1193,12 +1508,14 @@ pub fn create_stream(
     unsafe {
         (*raw).pw = stream;
         (api.stream_add_listener)(stream, &raw mut (*raw).hook, &raw const STREAM_EVENTS, raw.cast());
+        stream_list_link_locked(raw);
     }
 
     let mut pod_buf = [0u8; 512];
     let pod_len = build_audio_enum_format_pod(info, &mut pod_buf);
     if pod_len == 0 {
         unsafe {
+            stream_list_unlink_locked(raw);
             (*raw).hook.remove();
             (api.stream_destroy)(stream);
             (api.tl_unlock)(tl);
@@ -1217,6 +1534,7 @@ pub fn create_stream(
     let rc = unsafe { (api.stream_connect)(stream, dir, PW_ID_ANY, flags, &raw const pod_ptr, 1) };
     if rc < 0 {
         unsafe {
+            stream_list_unlink_locked(raw);
             (*raw).hook.remove();
             (api.stream_destroy)(stream);
             (api.tl_unlock)(tl);
@@ -1260,10 +1578,14 @@ pub fn set_active(stream: *mut PwStream, active: bool) -> HResult {
     let s = unsafe { &*stream };
     let api = unsafe { &*s.api };
     let tl = unsafe { PW_LOOP_GLOBAL };
-    if tl.is_null() || s.pw.is_null() {
+    if tl.is_null() {
         return AUDCLNT_E_DEVICE_INVALIDATED;
     }
     unsafe { (api.tl_lock)(tl) };
+    if s.pw.is_null() {
+        unsafe { (api.tl_unlock)(tl) };
+        return AUDCLNT_E_DEVICE_INVALIDATED;
+    }
     if active {
         s.started.store(true, Ordering::Release);
     }
@@ -1282,10 +1604,14 @@ pub fn reset_stream(stream: *mut PwStream) -> HResult {
     let s = unsafe { &*stream };
     let api = unsafe { &*s.api };
     let tl = unsafe { PW_LOOP_GLOBAL };
-    if tl.is_null() || s.pw.is_null() {
+    if tl.is_null() {
         return AUDCLNT_E_DEVICE_INVALIDATED;
     }
     unsafe { (api.tl_lock)(tl) };
+    if s.pw.is_null() {
+        unsafe { (api.tl_unlock)(tl) };
+        return AUDCLNT_E_DEVICE_INVALIDATED;
+    }
     let _ = unsafe { (api.stream_flush)(s.pw, false) };
     if let Some(get_dl) = api.stream_get_data_loop {
         let dl = unsafe { get_dl(s.pw) };
@@ -1312,11 +1638,15 @@ pub fn set_sample_rate(stream: *mut PwStream, rate: f32) -> HResult {
     }
     let api = unsafe { &*s.api };
     let tl = unsafe { PW_LOOP_GLOBAL };
-    if tl.is_null() || s.pw.is_null() {
+    if tl.is_null() {
         return AUDCLNT_E_DEVICE_INVALIDATED;
     }
     let mut ratio = rate / s.rate_connected as f32;
     unsafe { (api.tl_lock)(tl) };
+    if s.pw.is_null() {
+        unsafe { (api.tl_unlock)(tl) };
+        return AUDCLNT_E_DEVICE_INVALIDATED;
+    }
     let rc = unsafe { (api.stream_set_control)(s.pw, SPA_PROP_RATE, 1, &raw mut ratio, 0) };
     let _ = unsafe { (api.stream_flush)(s.pw, false) };
     unsafe { (api.tl_unlock)(tl) };
@@ -1338,17 +1668,20 @@ pub fn destroy_stream(stream: *mut PwStream) {
     let s = unsafe { &mut *stream };
     let api = unsafe { &*s.api };
     let tl = unsafe { PW_LOOP_GLOBAL };
-    if !tl.is_null() && !s.pw.is_null() {
+    if !tl.is_null() {
         unsafe { (api.tl_lock)(tl) };
         s.started.store(false, Ordering::Release);
         s.ring_ptr.store(0, Ordering::Release);
         s.ring_buf.store(0, Ordering::Release);
         unsafe {
-            s.hook.remove();
-            (api.stream_destroy)(s.pw);
+            stream_list_unlink_locked(stream);
+            if !s.pw.is_null() {
+                s.hook.remove();
+                (api.stream_destroy)(s.pw);
+                s.pw = ptr::null_mut();
+            }
+            (api.tl_unlock)(tl);
         }
-        s.pw = ptr::null_mut();
-        unsafe { (api.tl_unlock)(tl) };
     }
     unsafe { free(stream.cast()) };
 }

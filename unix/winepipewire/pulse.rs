@@ -278,10 +278,12 @@ fn spa_to_pa_format(fmt: u32) -> Option<c_int> {
 pub struct PulseStream {
     api: *const PaApi,
     tml: *mut c_void,
+    tml_started: bool,
     ctx: *mut c_void,
     st: *mut c_void,
     spa_format: u32,
     channels: u32,
+    frame_size: usize,
     ring_ptr: AtomicUsize,
     ring_buf: AtomicUsize,
     vol: *const AtomicU32,
@@ -315,9 +317,17 @@ unsafe extern "C" fn st_write_cb(st: *mut c_void, nbytes: usize, userdata: *mut 
             break;
         }
         let slice = unsafe { core::slice::from_raw_parts_mut(ptr_out.cast::<u8>(), avail) };
-        let read = if s.started.load(Ordering::Acquire) && !ring_ptr.is_null() && !ring_buf.is_null()
+        let pop_cap = if s.frame_size > 0 {
+            avail - (avail % s.frame_size)
+        } else {
+            0
+        };
+        let read = if pop_cap > 0
+            && s.started.load(Ordering::Acquire)
+            && !ring_ptr.is_null()
+            && !ring_buf.is_null()
         {
-            unsafe { (*ring_ptr).pop(ring_buf, slice) }
+            unsafe { (*ring_ptr).pop(ring_buf, &mut slice[..pop_cap]) }
         } else {
             0
         };
@@ -369,8 +379,10 @@ pub fn create_render_stream(
     unsafe {
         (*raw).api = api;
         (*raw).tml = tml;
+        (*raw).tml_started = false;
         (*raw).spa_format = info.format;
         (*raw).channels = info.channels;
+        (*raw).frame_size = frame_size;
         (*raw).ring_ptr = AtomicUsize::new(ring_ptr as usize);
         (*raw).ring_buf = AtomicUsize::new(ring_buf as usize);
         (*raw).vol = vol;
@@ -389,12 +401,15 @@ pub fn create_render_stream(
         (*raw).ctx = ctx;
         (api.ctx_set_state_cb)(ctx, Some(ctx_state_cb), raw.cast());
     }
-    if unsafe { (api.ctx_connect)(ctx, ptr::null(), 0, ptr::null()) } < 0
-        || unsafe { (api.tml_start)(tml) } < 0
-    {
+    if unsafe { (api.ctx_connect)(ctx, ptr::null(), 0, ptr::null()) } < 0 {
         destroy_stream(raw);
         return Err(AUDCLNT_E_SERVICE_NOT_RUNNING);
     }
+    if unsafe { (api.tml_start)(tml) } < 0 {
+        destroy_stream(raw);
+        return Err(AUDCLNT_E_SERVICE_NOT_RUNNING);
+    }
+    unsafe { (*raw).tml_started = true };
 
     unsafe { (api.tml_lock)(tml) };
     loop {
@@ -520,7 +535,10 @@ pub fn destroy_stream(stream: *mut PulseStream) {
                 s.ctx = ptr::null_mut();
             }
             (api.tml_unlock)(s.tml);
-            (api.tml_stop)(s.tml);
+            if s.tml_started {
+                (api.tml_stop)(s.tml);
+                s.tml_started = false;
+            }
             (api.tml_free)(s.tml);
             s.tml = ptr::null_mut();
         }

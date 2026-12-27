@@ -164,11 +164,16 @@ unsafe extern "C" fn pump_thread(arg: *mut c_void) -> *mut c_void {
         let ring_ptr = s.ring_ptr.load(Ordering::Acquire) as *const SpscRing;
         let ring_buf = s.ring_buf.load(Ordering::Acquire) as *const u8;
         let slice = unsafe { core::slice::from_raw_parts_mut(scratch, chunk_bytes) };
-        let read = if !ring_ptr.is_null() && !ring_buf.is_null() {
+        s.pcm_lock.lock();
+        let read = if s.started.load(Ordering::Acquire)
+            && !ring_ptr.is_null()
+            && !ring_buf.is_null()
+        {
             unsafe { (*ring_ptr).pop(ring_buf, slice) }
         } else {
             0
         };
+        s.pcm_lock.unlock();
         if read == 0 {
             unsafe { usleep(1500) };
             continue;

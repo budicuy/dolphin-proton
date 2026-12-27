@@ -5,10 +5,10 @@
 - **Base (`main` untouched):** `b7fe999`
 - **Baseline Reference (C Wine Unixlibs):** `/home/budicuy/Dokumen/PROJEK/PROJEK/dolphin-proton/dist/dolphin-proton-0.3.0` (`mtime=1798366268`)
 - **Total Fase 2 C Wine `.so` Eliminated:** `14` (`12` replaced with `#![no_std]` Rust `cdylib` + `2` permanently deleted: `winepulse.so`, `winealsa.so`)
-- **Size Reduction (14 Fase 2 Unixlibs):** `620,544 B` (`606.0 KiB`) → **`330,144 B` (`322.4 KiB`)**, **`-290,400 B` (`-46.8%`)**
-- **Total Rust ELF Unixlibs (`x86_64-unix`):** `15` (`361,480 B` / `353.0 KiB`; `DT_NEEDED <= {"libc.so.6"}`, max `GLIBC <= 2.34 <= 2.35`)
+- **Size Reduction (14 Fase 2 Unixlibs):** `620,544 B` (`606.0 KiB`) → **`330,480 B` (`322.7 KiB`)**, **`-290,064 B` (`-46.7%`)**
+- **Total Rust ELF Unixlibs (`x86_64-unix`):** `15` (`361,816 B` / `353.3 KiB`; `DT_NEEDED <= {"libc.so.6"}`, max `GLIBC <= 2.34 <= 2.35`)
 - **Remaining C Wine `x86_64-unix`:** `10` files (`6` `.so`: `ntdll.so`, `win32u.so`, `winevulkan.so`, `winewayland.so`, `winex11.so`, `winegstreamer.so` + `4` loaders: `wine`, `wine64`, `wine-preloader`, `wine64-preloader`)
-- **Runtime E2E Status:** **`14/14 PASS`** (30s fresh-prefix batch, `004b62b`), **`wuwa` 5-minute interactive PASS (`304.7s`, `rc=143`, `86,893` lines, `004b62b`)**, and **`wuwa,hsr` audio-fix sanity PASS (`2/2`, `32.6s`/`32.7s`, `0` errors)**
+- **Runtime E2E Status:** **`14/14 PASS`** (30s fresh-prefix batch, `004b62b`), **`wuwa` 10-minute interactive PASS (`603.6s`, `rc=143`, `124,607` lines, smooth audio verified)**, and **`wuwa` `winebus`-fix sanity PASS (`32.7s`, `44,963` lines, `0` errors)**
 
 ---
 
@@ -18,9 +18,9 @@
 |---|---|---:|---:|---:|---:|---:|
 | `2A-Tiny` (`winspool`, `amd_ags_x64`, `msv1_0`, `mmdevapi`, `wineusb`) | `21ce088..7d0824e` | 5 | `52,352 B` | `32,136 B` | `-20,216 B` | `-38.6%` |
 | `2A-Core` (`dwrite`, `mountmgr`, `secur32`) | `8e75e4f..7e56499` *(+`4b9cc32`)* | 3 | `80,576 B` | `62,192 B` | `-18,384 B` | `-22.8%` |
-| `2B-Core` (`bcrypt`, `nsiproxy`, `winebus`) | `4c0ab12..b6c5dc3` | 3 | `209,776 B` | `152,136 B` | `-57,640 B` | `-27.5%` |
-| `2C-Audio` (`winepipewire`, drop `winepulse`+`winealsa`) | `e854e1c..HEAD` | 3 | `277,840 B` | `83,680 B` | `-194,160 B` | `-69.9%` |
-| **Total Fase 2** | **`495e3f4..HEAD`** | **14** | **`620,544 B` (`606.0 KiB`)** | **`330,144 B` (`322.4 KiB`)** | **`-290,400 B` (`-283.6 KiB`)** | **`-46.8%`** |
+| `2B-Core` (`bcrypt`, `nsiproxy`, `winebus`) | `4c0ab12..HEAD` | 3 | `209,776 B` | `152,472 B` | `-57,304 B` | `-27.3%` |
+| `2C-Audio` (`winepipewire`, drop `winepulse`+`winealsa`) | `e854e1c..ba5f47a` | 3 | `277,840 B` | `83,680 B` | `-194,160 B` | `-69.9%` |
+| **Total Fase 2** | **`495e3f4..HEAD`** | **14** | **`620,544 B` (`606.0 KiB`)** | **`330,480 B` (`322.7 KiB`)** | **`-290,064 B` (`-283.3 KiB`)** | **`-46.7%`** |
 
 *(Measured directly from final packaged `dist/dolphin-proton-0.3.0/files/lib/wine/x86_64-unix/` against the untouched C Wine baseline.)*
 
@@ -42,7 +42,7 @@
 | `secur32.so` | `34,640 B` | `24,896 B` | `-9,744 B` | `libc.so.6` | `2.34` | `22/22` funcs, lazy `libgnutls.so.30`; `calloc` + `privkey_export_x509` check (`4b9cc32`) |
 | `bcrypt.so` | `58,576 B` | `55,496 B` | `-3,080 B` | `libc.so.6` | `2.34` | `18/18` funcs, runtime `CPUID` AES-NI/PCLMULQDQ + constant-time SW + 3DES-CBC + lazy GnuTLS/GMP/gcrypt |
 | `nsiproxy.so` | `63,048 B` | `57,520 B` | `-5,528 B` | `libc.so.6` | `2.34` | `7/0` funcs, direct `NETLINK_ROUTE` + `/proc/net/*` + ICMP |
-| `winebus.so` | `88,152 B` | `39,120 B` | `-49,032 B` | `libc.so.6` | `2.14` | `17/0` funcs, zero `libudev`/SDL2; `hidraw`→`evdev`, Xbox/DS4/DS5/Switch Pro, `FF_RUMBLE` |
+| `winebus.so` | `88,152 B` | `39,456 B` | `-48,696 B` | `libc.so.6` | `2.14` | `17/0` funcs, zero `libudev`/SDL2; `hidraw`→`evdev`, netlink groups `1\|2` (`KERNEL\|UDEV` + `libudev` header parse), stops sysfs walk at first `usb_device`, Xbox/DS4/DS5/Switch Pro, `FF_RUMBLE` |
 | `winepipewire.so` | `124,624 B` | `83,680 B` | `-40,944 B` | `libc.so.6` | `2.34` | `39/39` funcs, PipeWire `>= 1.2.0` probe + `PW_STREAM_FLAG_RT_PROCESS` (`RLIMIT_RTTIME` guard) + clock-steered `TimerGrid` (`pw_stream_get_time_n`) + decoupled `held_bytes` / `2×` SPSC ring + render-only Pulse/ALSA fallback + empty MIDI stub |
 | `winepulse.so` | `86,640 B` | **deleted** | `-86,640 B` | — | — | Permanently disabled (`--without-pulse` in Wine `v15`) |
 | `winealsa.so` | `66,576 B` | **deleted** | `-66,576 B` | — | — | Permanently disabled (`--without-alsa` in Wine `v15`) |
@@ -102,9 +102,16 @@
   1. **Relative timer drift:** Added `TimerGrid` in `unix/winepipewire/ring.rs` steered by `pw_stream_get_time_n` (`CLOCK_MONOTONIC` fallback) so OS wakeup overshoot cannot accumulate drift.
   2. **Missing `PW_STREAM_FLAG_RT_PROCESS`:** Enabled `PW_STREAM_FLAG_RT_PROCESS` (`16`) for render streams guarded by raw `SYS_prlimit64` `RLIMIT_RTTIME >= 20,000 us` (both pre-connect and post-connect with disconnect/reconnect fallback) plus `WINEPIPEWIRE_RT=0` opt-out.
   3. **Unused `2×` ring jitter cushion:** Decoupled WASAPI logical `held_bytes` (`<= 1× bufsize_bytes`) from the `2× bufsize_bytes` `SpscRing` when `timer_active` is enabled (all render streams + `EVENTCALLBACK` capture), syncing pre-filled bytes on `pw_start` and keeping `s.ring.len()` fallback for standalone Linux tests without `ntdll.so`.
-- **Verification:** `ring.rs` `7/7`, `test_rust_unix.py` `14/14` (including `RT_PROCESS` gating for default / `WINEPIPEWIRE_RT=0` / `RLIMIT_RTTIME=0` and live pthread timer thread test verifying `EVENTCALLBACK`, `pw_stream_get_time_n`, and decoupled `held_bytes`).
+- **Verification:** `ring.rs` `7/7`, `test_rust_unix.py` `14/14` (including `RT_PROCESS` gating for default / `WINEPIPEWIRE_RT=0` / `RLIMIT_RTTIME=0` and live pthread timer thread test verifying `EVENTCALLBACK`, `pw_stream_get_time_n`, and decoupled `held_bytes`), and **10-minute interactive WuWa (`603.6s, rc=143, 124,607 lines, 0 audio/loader errors`)** confirmed smooth audio with zero crackling.
 
-### 4. Per-Task Review Fixes (All Approved)
+### 4. Hotplug `uaccess` ACL & USB Sysfs Naming Fix (`winebus.so`)
+- **Symptoms:** Controllers plugged in *after* game start failed to appear when the user relies on `systemd-udevd` `uaccess` ACLs (not in the `input` group), and USB product/manufacturer strings were overwritten by the parent xHCI root hub (`xHCI Host Controller`).
+- **Fixes:**
+  1. Subscribed `NETLINK_KOBJECT_UEVENT` to both `KERNEL` (`1`) and `UDEV` (`2`) groups (with fallback to `1`), added `libudev\0` + `0xfeedcafe` 40-byte monitor header parsing (`extract_uevent_payload`) and `/dev/` prefix normalization (`parse_devname_base`), and raised `process_uevent_fd` buffer to `8192` bytes.
+  2. Stopped `read_sysfs_device_info` at the first `DEVTYPE=usb_device` node (`break`) so parent hubs never overwrite controller strings.
+- **Verification:** `mappings.rs` `8/8` (covering raw kernel uevents, valid/malformed `libudev` group-2 packets, and `/dev/input/eventN`/`/dev/hidrawN` normalization), `test_rust_unix.py` `14/14` (`GLIBC_2.14`, `DT_NEEDED=['libc.so.6']`), and live `wuwa` 30s sanity `PASS`.
+
+### 5. Per-Task Review Fixes (All Approved)
 - **Task 2 (`7d0824e`):** `mmdevapi` env OOB read & null slice UB; `wineusb` `EXIT_LOCK` & `close_all_root_handles`/`decref_device`.
 - **Task 3 (`31dd02c`):** `dwrite` `FtOutline` `i16 → u16` / `*mut u16` for FreeType 2.15.0 signedness.
 - **Task 6 (`d727f88`):** `bcrypt` CCM bound, AES-GCM overlapping-buffer UB, DH/ECDH `peer_k` validation, CCM `get_tag` `len==16`/single-shot & block alignment.
@@ -120,28 +127,29 @@
 ## Final Verification Summary (`4b9cc32`)
 
 ### Automated Suite
-- `cargo test --workspace`: **PASS** (`3 + 16 + 1 + 7 + 7 = 34 passed, 0 failed`)
+- `cargo test --workspace`: **PASS** (`3 + 16 + 1 + 8 + 7 = 35 passed, 0 failed`)
 - `cargo clippy --workspace --all-targets -- -D warnings`: **0 warnings**
-- `python3 -m unittest discover -s tests -p "test_*.py"`: **`Ran 76 tests in 12.822s — OK (skipped=2)`**
+- `python3 -m unittest discover -s tests -p "test_*.py"`: **`Ran 76 tests in 13.558s — OK (skipped=2)`**
 - `bash tests/packaging_smoke.sh`: **`ALL CHECKS PASSED`**
 - `./dist/dolphin-proton-0.3.0/proton doctor`: **all `[OK]`** (`sync:tier: active=ntsync`)
 
 ### E2E Game Tests
 - **14-game fresh-prefix batch (`004b62b`, `--duration 30 --keep-logs`):** **`14 PASS, 0 WARN, 0 FAIL`** (`0` `loader_section` / `wine_unix_call` / `page fault` / `failed to load` errors across all logs).
   - `zzz` `32.8s` (`691`), `hi3` `33.4s` (`378`), `genshin` `32.6s` (`368`), `silver_palace` `33.2s` (`500`), `hsr` `32.9s` (`1,074`), `gfl2` `33.0s` (`812`), `pgr` `32.8s` (`796`), `aniimo` `32.7s` (`755`), `stella_sora` `33.1s` (`1,105`), `arknights` `33.9s` (`1,427`), `wuwa` `33.1s` (`44,896`), `endfield` `32.7s` (`788`), `nte` `32.5s` (`724`), `petit_planet` `32.9s` (`1,177`).
-- **Interactive 5-minute WuWa (`004b62b`, `--duration 300 --keep-logs`):** **`PASS` (`304.7s, rc=143, 86,893 lines, dxvk,vkd3d,swapchain`)**.
-- **Final audio-fix sanity E2E (`--games wuwa,hsr --duration 30 --keep-logs`):** **`2 PASS, 0 WARN, 0 FAIL`** (`hsr 32.6s, rc=143, 1,074 lines, dxvk,swapchain`; `wuwa 32.7s, rc=143, 44,974 lines, dxvk,vkd3d,swapchain`, `0` errors).
+- **Interactive 10-minute WuWa (`ba5f47a`, `--duration 600 --keep-logs`):** **`PASS` (`603.6s, rc=143, 124,607 lines, dxvk,vkd3d,swapchain`, smooth audio verified, `0` errors)**.
+- **Audio-fix sanity E2E (`ba5f47a`, `--games wuwa,hsr --duration 30 --keep-logs`):** **`2 PASS, 0 WARN, 0 FAIL`** (`hsr 32.6s`, `wuwa 32.7s`, `0` errors).
+- **Final `winebus`-fix sanity E2E (`--games wuwa --duration 30 --keep-logs`):** **`1 PASS, 0 WARN, 0 FAIL`** (`wuwa 32.7s, rc=143, 44,963 lines, dxvk,vkd3d,swapchain`, `0` errors).
 
 ### Size Trajectory vs Baseline (`f92ad4c`)
 
 | Metric | Baseline (`f92ad4c`) | Fase 0 (`23985bc`) | Fase 1 (`572cac5`, seeded) | Fase 2 Final (seeded) | Total Delta vs `f92ad4c` |
 |---|---:|---:|---:|---:|---:|
-| Total unpacked | `125,069,848 B` (`119.28 MiB`) | `106,371,081 B` (`101.44 MiB`) | `102,434,727 B` (`97.69 MiB`) | **`102,144,056 B` (`97.41 MiB`)** | **`-21.87 MiB` (`-18.3%`)** |
-| Tarball `.tar.zst` | `28,709,148 B` (`27.38 MiB`) | `26,529,281 B` (`25.30 MiB`) | `26,000,702 B` (`24.80 MiB`) | **`25,943,022 B` (`24.74 MiB`)** | **`-2.64 MiB` (`-9.6%`)** |
-| `x86_64-unix` | `27` files (`5,334,192 B`) | `27` files (`5,334,192 B`) | `27` files (`5,334,192 B`) | **`25` files (`5,044,216 B`)** | **`-2` files (`-289,976 B`)** |
+| Total unpacked | `125,069,848 B` (`119.28 MiB`) | `106,371,081 B` (`101.44 MiB`) | `102,434,727 B` (`97.69 MiB`) | **`102,144,416 B` (`97.41 MiB`)** | **`-21.87 MiB` (`-18.3%`)** |
+| Tarball `.tar.zst` | `28,709,148 B` (`27.38 MiB`) | `26,529,281 B` (`25.30 MiB`) | `26,000,702 B` (`24.80 MiB`) | **`25,964,501 B` (`24.76 MiB`)** | **`-2.62 MiB` (`-9.6%`)** |
+| `x86_64-unix` | `27` files (`5,334,192 B`) | `27` files (`5,334,192 B`) | `27` files (`5,334,192 B`) | **`25` files (`5,044,552 B`)** | **`-2` files (`-289,640 B`)** |
 | `x86_64-windows` | `471` files (`59.69 MiB`) | `283` files (`42.05 MiB`) | `283` files (`38.30 MiB`) | `283` files (`40,161,792 B` / `38.30 MiB`) | **`-188` files (`-21.39 MiB`)** |
-| `seed.bin.zlib` | `420,169 B` (`410.3 KiB`) | `328,313 B` (`320.6 KiB`) | `325,477 B` (`317.8 KiB`) | **`324,434 B` (`316.8 KiB`)** | **`-95,735 B` (`-22.8%`)** |
-| Rust ELF Unixlibs | `3` modules | `3` modules | `3` modules | **`15` modules (`361,480 B`)** | **`+12` Rust Unixlibs** |
+| `seed.bin.zlib` | `420,169 B` (`410.3 KiB`) | `328,313 B` (`320.6 KiB`) | `325,477 B` (`317.8 KiB`) | **`324,458 B` (`316.9 KiB`)** | **`-95,711 B` (`-22.8%`)** |
+| Rust ELF Unixlibs | `3` modules | `3` modules | `3` modules | **`15` modules (`361,816 B`)** | **`+12` Rust Unixlibs** |
 
 ---
 

@@ -38,7 +38,7 @@ _FORWARD_RE = re.compile(
     re.IGNORECASE,
 )
 _SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
-_E2E_GAME_RE = re.compile(r"^\s*===\s*\[\d+/\d+\]\s+([A-Za-z0-9_-]+)\b")
+_E2E_GAME_RE = re.compile(r"^\s*\[\d+/\d+\]\s+Running\s+([A-Za-z0-9_-]+)\b")
 _TOKEN_SPLIT_RE = re.compile(r"[/\\\x00\s\"'=,;:|()]+")
 _SEED_MAGIC = b"DPFXSEED\x01"
 
@@ -638,9 +638,9 @@ def run_e2e_with_monitoring(
     known_names: set[str],
     duration: int,
     games_filter: str | None = None,
-    poll_interval: float = 0.075,
-) -> tuple[dict[str, set[str]], int]:
-    """Run e2e-games-test.py while capturing IN_OPEN and /proc hits attributed per game."""
+    poll_interval: float = 0.05,
+) -> tuple[dict[str, set[str]], dict[str, set[str]], int]:
+    """Run e2e-games-test.py capturing separate /proc hits and IN_OPEN hits per game."""
     watch_dirs = [
         runner_dir / "files/lib/wine/x86_64-windows",
         runner_dir / "files/lib/wine/x86_64-unix",
@@ -660,7 +660,8 @@ def run_e2e_with_monitoring(
     if games_filter:
         cmd.extend(["--games", games_filter])
 
-    runtime_hits: dict[str, set[str]] = defaultdict(set)
+    proc_hits_map: dict[str, set[str]] = defaultdict(set)
+    ino_hits_map: dict[str, set[str]] = defaultdict(set)
     current_game = "bootstrap"
     game_lock = threading.Lock()
     stop_poll = threading.Event()
@@ -669,14 +670,15 @@ def run_e2e_with_monitoring(
 
         def _poller() -> None:
             while not stop_poll.is_set():
-                proc_hits = snapshot_proc_hits(known_names)
-                ino_hits = watcher.drain_hits() & known_names
-                combined = proc_hits | ino_hits
-                if combined:
+                p_hits = snapshot_proc_hits(known_names)
+                i_hits = watcher.drain_hits() & known_names
+                if p_hits or i_hits:
                     with game_lock:
                         g = current_game
-                        for name in combined:
-                            runtime_hits[name].add(g)
+                        for name in p_hits:
+                            proc_hits_map[name].add(g)
+                        for name in i_hits:
+                            ino_hits_map[name].add(g)
                 stop_poll.wait(poll_interval)
 
         poll_thread = threading.Thread(target=_poller, name="proc-poller", daemon=True)
@@ -697,12 +699,10 @@ def run_e2e_with_monitoring(
                 sys.stdout.flush()
                 m = _E2E_GAME_RE.match(line)
                 if m:
-                    # Flush previous game's queued events before switching label.
                     leftover = watcher.drain_hits() & known_names
                     with game_lock:
-                        if leftover:
-                            for name in leftover:
-                                runtime_hits[name].add(current_game)
+                        for name in leftover:
+                            ino_hits_map[name].add(current_game)
                         current_game = m.group(1).lower()
             rc = proc.wait()
         finally:
@@ -711,9 +711,9 @@ def run_e2e_with_monitoring(
             tail = watcher.drain_hits() & known_names
             with game_lock:
                 for name in tail:
-                    runtime_hits[name].add(current_game)
+                    ino_hits_map[name].add(current_game)
 
-    return runtime_hits, rc
+    return proc_hits_map, ino_hits_map, rc
 
 
 def classify_entries(
@@ -904,17 +904,30 @@ def main(argv: list[str] | None = None) -> int:
     seed_refs = scan_seed_refs(runner_dir / "files/share/dolphin-prefix-seed/seed.bin.zlib")
     code_refs = scan_code_refs(REPO_ROOT, known_names)
 
-    runtime_hits: dict[str, set[str]] = {}
+    proc_hits_map: dict[str, set[str]] = {}
+    ino_hits_map: dict[str, set[str]] = {}
+    runtime_hits: dict[str, set[str]] = defaultdict(set)
     e2e_rc: int | str = "skipped"
     if args.run_e2e:
         print(f"[audit] running e2e-games-test.py (duration={args.e2e_duration}s) under inotify + /proc...")
-        runtime_hits, e2e_rc = run_e2e_with_monitoring(
+        proc_hits_map, ino_hits_map, e2e_rc = run_e2e_with_monitoring(
             runner_dir=runner_dir,
             known_names=known_names,
             duration=args.e2e_duration,
             games_filter=args.games,
         )
-        print(f"[audit] runtime scan finished (rc={e2e_rc}, {len(runtime_hits)} unique opened/mapped files)")
+        # Exclude bulk seed-copy IN_OPEN events from runtime_hits so dead files copied into
+        # prefix by seed.bin.zlib are NOT falsely treated as executed/loaded.
+        for name, games in proc_hits_map.items():
+            runtime_hits[name].update(games)
+        for name, games in ino_hits_map.items():
+            if name not in seed_refs:
+                runtime_hits[name].update(games)
+        print(
+            f"[audit] runtime scan finished (rc={e2e_rc}, "
+            f"proc_hits={len(proc_hits_map)}, inotify_hits={len(ino_hits_map)}, "
+            f"effective_runtime={len(runtime_hits)})"
+        )
 
     roots = (
         (set(game_hits.keys()) & known_names)
@@ -961,6 +974,8 @@ def main(argv: list[str] | None = None) -> int:
                         "game_hits": r.game_hits,
                         "internal_dependents": r.internal_dependents,
                         "runtime_hits": r.runtime_hits,
+                        "proc_hits": sorted(proc_hits_map.get(r.entry.name, set())),
+                        "inotify_hits": sorted(ino_hits_map.get(r.entry.name, set())),
                         "wine_inf_sections": r.wine_inf_sections,
                         "in_seed": r.in_seed,
                         "code_refs": r.code_refs,

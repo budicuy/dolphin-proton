@@ -33,6 +33,7 @@ mkdir -p \
     "$STAGE_DIR/icu/x86_64-windows" \
     "$STAGE_DIR/shim/x86_64-windows" \
     "$STAGE_DIR/rust-pe/x86_64-windows" \
+    "$STAGE_DIR/rust-unix/x86_64-unix" \
     "$STAGE_DIR/bridges/x86_64-windows"
 
 printf '#!/usr/bin/env bash\nexit 0\n' > "$STAGE_DIR/wine/usr/bin/wine"
@@ -46,6 +47,11 @@ chmod +x \
     "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/wine64-preloader"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/ntdll.so"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/opengl32.so"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/crypt32.so"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/dnsapi.so"
+for dead_so in windows.media.speech.so kerberos.so netapi32.so winedmo.so avicap32.so opencl.so; do
+    touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/$dead_so"
+done
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/kernel32.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/wined3d.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/msxml3.dll"
@@ -136,6 +142,8 @@ printf 'rust-mfwmaaec' > "$STAGE_DIR/rust-pe/x86_64-windows/mfwmaaec.dll"
 printf 'rust-wmvdecod' > "$STAGE_DIR/rust-pe/x86_64-windows/wmvdecod.dll"
 printf 'rust-wmadmod' > "$STAGE_DIR/rust-pe/x86_64-windows/wmadmod.dll"
 printf 'rust-mfasfsrcsnk' > "$STAGE_DIR/rust-pe/x86_64-windows/mfasfsrcsnk.dll"
+printf 'rust-crypt32-so' > "$STAGE_DIR/rust-unix/x86_64-unix/crypt32.so"
+printf 'rust-dnsapi-so' > "$STAGE_DIR/rust-unix/x86_64-unix/dnsapi.so"
 for exe in dolphin-endfield-bridge.exe dolphin-silver-palace-bridge.exe dolphin-xxmi-bridge.exe; do
     printf '%s' "$exe" > "$STAGE_DIR/bridges/x86_64-windows/$exe"
 done
@@ -217,6 +225,14 @@ for exe in dolphin-endfield-bridge.exe dolphin-silver-palace-bridge.exe dolphin-
     [[ -x "$RUNNER_DIR/files/bin/win32/$exe" ]] || { echo "ERROR: missing packaged bridge $exe"; exit 1; }
 done
 [[ ! -e "$RUNNER_DIR/files/lib/wine/x86_64-unix/opengl32.so" ]] || { echo "ERROR: x86_64-unix/opengl32.so should be pruned"; exit 1; }
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-unix/crypt32.so")" == "rust-crypt32-so" ]] || { echo "ERROR: crypt32.so was not overridden by rust-unix"; exit 1; }
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-unix/dnsapi.so")" == "rust-dnsapi-so" ]] || { echo "ERROR: dnsapi.so was not overridden by rust-unix"; exit 1; }
+for dead_so in windows.media.speech.so kerberos.so netapi32.so winedmo.so avicap32.so opencl.so; do
+    if [[ -e "$RUNNER_DIR/files/lib/wine/x86_64-unix/$dead_so" ]]; then
+        echo "ERROR: pruned Unixlib still present: files/lib/wine/x86_64-unix/$dead_so"
+        exit 1
+    fi
+done
 for pruned in msi.dll riched20.dll d3d11.dll d3d12.dll mscoree.dll winsqlite3.dll glu32.dll avifil32.dll dx8vb.dll wuapi.dll dsdmo.dll; do
     if [[ -e "$RUNNER_DIR/files/lib/wine/x86_64-windows/$pruned" ]]; then
         echo "ERROR: pruned Wine module still present: files/lib/wine/x86_64-windows/$pruned"

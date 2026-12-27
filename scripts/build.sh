@@ -12,7 +12,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h|--help)
-            echo "Usage: $0 [--component all|rust|wine|dxvk|vkd3d|nvapi|icu|shim|rust-pe|gstreamer]"
+            echo "Usage: $0 [--component all|rust|wine|dxvk|vkd3d|nvapi|icu|shim|rust-pe|rust-unix|gstreamer]"
             exit 0
             ;;
         *)
@@ -59,6 +59,7 @@ case "$COMPONENT" in
         bash "$SCRIPTS_DIR/build-nvapi.sh"
         bash "$SCRIPTS_DIR/build-icu.sh"
         bash "$SCRIPTS_DIR/build-rust-pe.sh"
+        bash "$SCRIPTS_DIR/build-rust-unix.sh"
         if [[ "${DOLPHIN_PROTON_BUNDLE_GSTREAMER:-1}" == "1" ]]; then
             bash "$SCRIPTS_DIR/build-gstreamer.sh"
         fi
@@ -98,6 +99,10 @@ case "$COMPONENT" in
     rust-pe)
         check_tools rustc lld-link llvm-dlltool python3
         bash "$SCRIPTS_DIR/build-rust-pe.sh"
+        ;;
+    rust-unix)
+        check_tools rustc python3
+        bash "$SCRIPTS_DIR/build-rust-unix.sh"
         ;;
     gstreamer)
         check_tools clang meson ninja pkg-config make

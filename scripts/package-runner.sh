@@ -204,6 +204,28 @@ else
     echo "[package] DOLPHIN_PROTON_NO_RUST_PE=1 set; keeping Wine PE64 DLLs intact"
 fi
 
+# Rust `#![no_std]` ELF Unixlib overrides (opt-out: DOLPHIN_PROTON_NO_RUST_UNIX=1)
+if [[ "${DOLPHIN_PROTON_NO_RUST_UNIX:-0}" != "1" ]]; then
+    RUST_UNIX_DIR="$ARG_STAGE_DIR/rust-unix/x86_64-unix"
+    for so in crypt32.so dnsapi.so; do
+        src="$RUST_UNIX_DIR/$so"
+        [[ -f "$src" ]] || { echo "Missing staged Rust Unixlib: $src" >&2; exit 1; }
+        cp -f "$src" "$RUNNER_DIR/files/lib/wine/x86_64-unix/$so"
+    done
+    # Remove dead/orphan Unixlib modules (DLL pruned, zero unix_funcs, legacy webcam, or --without-opencl)
+    for pruned_so in \
+        windows.media.speech.so \
+        kerberos.so \
+        netapi32.so \
+        winedmo.so \
+        avicap32.so \
+        opencl.so; do
+        rm -f "$RUNNER_DIR/files/lib/wine/x86_64-unix/$pruned_so"
+    done
+else
+    echo "[package] DOLPHIN_PROTON_NO_RUST_UNIX=1 set; keeping Wine Unixlib .so intact"
+fi
+
 # Bundle migrated `#![no_std]` Win32 PE64 game bridges when staged
 BRIDGES_DIR="$ARG_STAGE_DIR/bridges/x86_64-windows"
 if [[ -d "$BRIDGES_DIR" ]]; then

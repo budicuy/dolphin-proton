@@ -40,9 +40,18 @@ Dokumen ini mencatat rencana bertahap untuk mengurangi, mem-reverse, dan menggan
 
 ## Cincin 3 — Lapisan Jembatan Linux (`x86_64-unix/*.so`, ABI `__wine_unix_call`)
 
-- [ ] **PoC pertama Rust ELF `cdylib` yang kompatibel `__wine_unix_call`:**
-  - Kandidat kecil & terisolasi: `bcrypt.so` (`57 KiB`, gunakan crate RustCrypto) atau `nsiproxy.so` (`62 KiB`, netlink Linux)
-- [ ] **Target audio & grafis/WSI lanjutan:**
+- [x] **Pipeline `#![no_std]` Rust ELF Unixlib (`unix/common/runtime.rs`, `scripts/build-rust-unix.{py,sh}`):**
+  - `DT_NEEDED` hanya `libc.so.6` (dibangun di job `build-rust` Ubuntu 22.04 agar tetap kompatibel `glibc >= 2.35`)
+  - Unit & ABI test lengkap (`tests/test_rust_unix.py`) termasuk tabel 64-bit & WoW64 via `ctypes.CDLL`
+- [x] **Penggantian Unixlib pertama ke Rust `#![no_std]`:**
+  - [x] `crypt32.so` (`20.096 B → 9.408 B`, `-53,2%`): hapus ketergantungan `ntdll.so` & runtime `libgnutls`, tetap penuh 7-entry `__wine_unix_call_funcs`/`wow64` dan enumerasi root CA Linux (`WINE_ADDITIONAL_CERTS_DIR` ikut didukung)
+  - [x] `dnsapi.so` (`8.624 B → 9.600 B`): hapus ketergantungan `ntdll.so` & `libresolv.so.2` (`dlsym(RTLD_DEFAULT, "res_query")` + fallback `dlopen("libresolv.so.2")`), parser `/etc/resolv.conf` langsung, packed `DNS_ADDR`/`DNS_ADDR_ARRAY`, dan override `resolv_set_serverlist`
+- [x] **Pemangkasan 6 Unixlib mati/orphan (`-44.216 B`):**
+  - `windows.media.speech.so`, `kerberos.so`, `netapi32.so`, `winedmo.so`, `avicap32.so`, `opencl.so`
+  - Total runner Cincin 3: **`128,24 MiB` (`134.471.372 B`)** unpacked / **`30,13 MiB` (`31.594.199 B`)** `.tar.zst` (hemat `-53.965 B` unpacked / `-5.735 B` zstd vs Cincin 2)
+  - Terverifikasi: `test_rust_unix.py` 3/3 OK, `cargo test` 48/48 OK, `clippy -D warnings` bersih, `packaging_smoke.sh` OK, `proton doctor` OK, load live `crypt32.dll`/`dnsapi.dll`, dan **5/5 smoke test game PASS** (`genshin,arknights,wuwa,endfield,nte`)
+- [ ] **Kandidat Unixlib lanjutan:**
+  - `bcrypt.so` (`57 KiB`, gunakan crate RustCrypto) atau `nsiproxy.so` (`62 KiB`, netlink Linux)
   - `winepipewire.so` (`122 KiB`) / `winepulse.so` (`85 KiB`)
   - `winevulkan.so` (`651 KiB`, Vulkan thunking)
   - `winewayland.so` (`265 KiB`) / `winex11.so` (`439 KiB`)

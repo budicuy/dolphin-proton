@@ -412,11 +412,21 @@ jobs:
       - name: Build dolphin-proton release binary
         run: cargo build --release
 
+      - name: Build Rust Unixlib ELF modules (Ubuntu 22.04 / glibc 2.35)
+        run: ./scripts/build.sh --component rust-unix
+
       - name: Upload dolphin-proton binary
         uses: actions/upload-artifact@v4
         with:
           name: rust-bin
           path: target/release/dolphin-proton
+          retention-days: 1
+
+      - name: Upload Rust Unixlib stage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage-rust-unix
+          path: build/stage/rust-unix
           retention-days: 1
 
   build-gstreamer:
@@ -555,7 +565,9 @@ jobs:
           tar --zstd -xf build/stage/stage-wine/stage-wine.tar.zst -C build/stage
           tar --zstd -xf build/stage/stage-windows-dlls/stage-windows-dlls.tar.zst -C build/stage
           tar --zstd -xf build/stage/stage-gstreamer/stage-gstreamer.tar.zst -C build/stage
-          rm -rf build/stage/rust-bin build/stage/stage-wine build/stage/stage-windows-dlls build/stage/stage-gstreamer
+          mkdir -p build/stage/rust-unix
+          cp -a build/stage/stage-rust-unix/. build/stage/rust-unix/
+          rm -rf build/stage/rust-bin build/stage/stage-wine build/stage/stage-windows-dlls build/stage/stage-gstreamer build/stage/stage-rust-unix
 
       - name: Package runner
         env:

@@ -81,6 +81,13 @@ TARGETS: dict[str, UnixTarget] = {
         expected_funcs=6,
         expected_wow64_funcs=0,
     ),
+    "dwrite": UnixTarget(
+        name="dwrite",
+        source="unix/dwrite/lib.rs",
+        output_name="dwrite.so",
+        expected_funcs=10,
+        expected_wow64_funcs=10,
+    ),
 }
 
 

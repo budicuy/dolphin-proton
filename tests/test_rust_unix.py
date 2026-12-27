@@ -789,6 +789,417 @@ pub extern "C" fn probe_nt_fns_present() -> usize {{
                 0,
             )
 
+    def test_dwrite_live_unixlib_abi_and_freetype(self) -> None:
+        self.assertIn("dwrite", self.built, "target 'dwrite' not registered in build-rust-unix.py")
+        so_path = self.built["dwrite"]
+        self.assertTrue(is_elf64_dyn(so_path), f"{so_path} is not ELF64 ET_DYN")
+        self.assertLess(so_path.stat().st_size, 32 * 1024)
+        self.assertEqual(read_elf_needed(so_path), {"libc.so.6"})
+        max_ver = read_max_glibc_version(so_path)
+        self.assertTrue(
+            max_ver is None or max_ver <= (2, 35),
+            f"dwrite.so requires GLIBC_{max_ver}, exceeding (2, 35)",
+        )
+        syms = read_dynsym_sizes(so_path)
+        self.assertEqual(syms.get("__wine_unix_call_funcs"), 10 * 8)
+        self.assertEqual(syms.get("__wine_unix_call_wow64_funcs"), 10 * 8)
+
+        class _Rect(ctypes.Structure):
+            _fields_ = [
+                ("left", ctypes.c_int32),
+                ("top", ctypes.c_int32),
+                ("right", ctypes.c_int32),
+                ("bottom", ctypes.c_int32),
+            ]
+
+        class _Matrix2x2(ctypes.Structure):
+            _fields_ = [
+                ("m11", ctypes.c_float),
+                ("m12", ctypes.c_float),
+                ("m21", ctypes.c_float),
+                ("m22", ctypes.c_float),
+            ]
+
+        class _Point2F(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_float), ("y", ctypes.c_float)]
+
+        class _GlyphMetrics(ctypes.Structure):
+            _fields_ = [
+                ("leftSideBearing", ctypes.c_int32),
+                ("advanceWidth", ctypes.c_uint32),
+                ("rightSideBearing", ctypes.c_int32),
+                ("topSideBearing", ctypes.c_int32),
+                ("advanceHeight", ctypes.c_uint32),
+                ("bottomSideBearing", ctypes.c_int32),
+                ("verticalOriginY", ctypes.c_int32),
+            ]
+
+        class _OutlineTags(ctypes.Structure):
+            _fields_ = [
+                ("values", ctypes.c_void_p),
+                ("count", ctypes.c_size_t),
+                ("size", ctypes.c_size_t),
+            ]
+
+        class _OutlinePoints(ctypes.Structure):
+            _fields_ = [
+                ("values", ctypes.c_void_p),
+                ("count", ctypes.c_size_t),
+                ("size", ctypes.c_size_t),
+            ]
+
+        class _Outline(ctypes.Structure):
+            _fields_ = [("tags", _OutlineTags), ("points", _OutlinePoints)]
+
+        class _CreateFontObjectParams(ctypes.Structure):
+            _fields_ = [
+                ("data", ctypes.c_void_p),
+                ("size", ctypes.c_uint64),
+                ("index", ctypes.c_uint32),
+                ("object", ctypes.POINTER(ctypes.c_uint64)),
+            ]
+
+        class _ReleaseFontObjectParams(ctypes.Structure):
+            _fields_ = [("object", ctypes.c_uint64)]
+
+        class _GetGlyphOutlineParams(ctypes.Structure):
+            _fields_ = [
+                ("object", ctypes.c_uint64),
+                ("simulations", ctypes.c_uint32),
+                ("glyph", ctypes.c_uint32),
+                ("emsize", ctypes.c_float),
+                ("outline", ctypes.POINTER(_Outline)),
+            ]
+
+        class _GetGlyphCountParams(ctypes.Structure):
+            _fields_ = [
+                ("object", ctypes.c_uint64),
+                ("count", ctypes.POINTER(ctypes.c_uint32)),
+            ]
+
+        class _GetGlyphAdvanceParams(ctypes.Structure):
+            _fields_ = [
+                ("object", ctypes.c_uint64),
+                ("glyph", ctypes.c_uint32),
+                ("mode", ctypes.c_uint32),
+                ("emsize", ctypes.c_float),
+                ("advance", ctypes.POINTER(ctypes.c_int32)),
+                ("has_contours", ctypes.POINTER(ctypes.c_uint32)),
+            ]
+
+        class _GetGlyphBboxParams(ctypes.Structure):
+            _fields_ = [
+                ("object", ctypes.c_uint64),
+                ("simulations", ctypes.c_uint32),
+                ("glyph", ctypes.c_uint32),
+                ("emsize", ctypes.c_float),
+                ("m", _Matrix2x2),
+                ("bbox", ctypes.POINTER(_Rect)),
+            ]
+
+        class _GetGlyphBitmapParams(ctypes.Structure):
+            _fields_ = [
+                ("object", ctypes.c_uint64),
+                ("simulations", ctypes.c_uint32),
+                ("glyph", ctypes.c_uint32),
+                ("mode", ctypes.c_uint32),
+                ("emsize", ctypes.c_float),
+                ("m", _Matrix2x2),
+                ("bbox", _Rect),
+                ("pitch", ctypes.c_int32),
+                ("bitmap", ctypes.c_void_p),
+                ("is_1bpp", ctypes.POINTER(ctypes.c_uint32)),
+            ]
+
+        class _GetDesignGlyphMetricsParams(ctypes.Structure):
+            _fields_ = [
+                ("object", ctypes.c_uint64),
+                ("simulations", ctypes.c_uint32),
+                ("glyph", ctypes.c_uint32),
+                ("upem", ctypes.c_uint32),
+                ("ascent", ctypes.c_uint32),
+                ("metrics", ctypes.POINTER(_GlyphMetrics)),
+            ]
+
+        lib = ctypes.CDLL(str(so_path))
+        funcs = load_entry_table(lib, "__wine_unix_call_funcs", 10)
+        wow = load_entry_table(lib, "__wine_unix_call_wow64_funcs", 10)
+
+        # Calling before process_attach fails cleanly without crashing.
+        obj_pre = ctypes.c_uint64(0x1234)
+        bad_pre = _CreateFontObjectParams(None, 0, 0, ctypes.pointer(obj_pre))
+        self.assertNotEqual(funcs[2](ctypes.byref(bad_pre)), 0)
+        self.assertEqual(obj_pre.value, 0)
+
+        # Lazy dlopen("libfreetype.so.6") via process_attach (idempotent).
+        self.assertEqual(funcs[0](None), 0)
+        self.assertEqual(funcs[0](None), 0)
+
+        try:
+            # Null args return STATUS_INVALID_PARAMETER on all param-taking slots.
+            for idx in range(2, 10):
+                self.assertEqual(funcs[idx](None), 0xC000_000D, f"x64 slot {idx} null args")
+                self.assertEqual(wow[idx](None), 0xC000_000D, f"wow64 slot {idx} null args")
+
+            # Invalid font data / zero size / null data return clean errors without crashing.
+            invalid_data = ctypes.create_string_buffer(b"not a valid font file", 21)
+            out_obj = ctypes.c_uint64(99)
+            self.assertEqual(
+                funcs[2](ctypes.byref(_CreateFontObjectParams(
+                    ctypes.cast(invalid_data, ctypes.c_void_p), 21, 0, ctypes.pointer(out_obj)
+                ))),
+                0xC000_0001,
+            )
+            self.assertEqual(out_obj.value, 0)
+            self.assertEqual(
+                funcs[2](ctypes.byref(_CreateFontObjectParams(None, 0, 0, ctypes.pointer(out_obj)))),
+                0xC000_000D,
+            )
+            self.assertEqual(funcs[3](ctypes.byref(_ReleaseFontObjectParams(0))), 0xC000_000D)
+
+            # Exercise all 10 slots against a real system TrueType font.
+            ttf_candidates = sorted(Path("/usr/share/fonts").rglob("*.ttf"))
+            self.assertTrue(ttf_candidates, "No system .ttf font available for dwrite test")
+            font_bytes = ttf_candidates[0].read_bytes()
+            font_buf = ctypes.create_string_buffer(font_bytes, len(font_bytes))
+
+            face_obj = ctypes.c_uint64(0)
+            self.assertEqual(
+                funcs[2](ctypes.byref(_CreateFontObjectParams(
+                    ctypes.cast(font_buf, ctypes.c_void_p), len(font_bytes), 0, ctypes.pointer(face_obj)
+                ))),
+                0,
+            )
+            self.assertNotEqual(face_obj.value, 0)
+
+            try:
+                glyph_count = ctypes.c_uint32(0)
+                self.assertEqual(
+                    funcs[5](ctypes.byref(_GetGlyphCountParams(face_obj.value, ctypes.pointer(glyph_count)))),
+                    0,
+                )
+                self.assertGreater(glyph_count.value, 10)
+
+                # Find a glyph with outline contours and non-empty bbox.
+                identity = _Matrix2x2(1.0, 0.0, 0.0, 1.0)
+                target_glyph = None
+                target_bbox = _Rect(0, 0, 0, 0)
+                for gid in range(1, min(glyph_count.value, 256)):
+                    adv = ctypes.c_int32(0)
+                    has_c = ctypes.c_uint32(0)
+                    st = funcs[6](ctypes.byref(_GetGlyphAdvanceParams(
+                        face_obj.value, gid, 0, 24.0, ctypes.pointer(adv), ctypes.pointer(has_c)
+                    )))
+                    if st == 0 and has_c.value:
+                        bb = _Rect(0, 0, 0, 0)
+                        st_bb = funcs[7](ctypes.byref(_GetGlyphBboxParams(
+                            face_obj.value, 0, gid, 24.0, identity, ctypes.pointer(bb)
+                        )))
+                        if st_bb == 0 and bb.right > bb.left and bb.bottom > bb.top:
+                            target_glyph = gid
+                            target_bbox = bb
+                            break
+                self.assertIsNotNone(target_glyph, "Could not find a contoured glyph in test font")
+
+                # Design glyph metrics (normal + bold simulation).
+                gm = _GlyphMetrics()
+                self.assertEqual(
+                    funcs[9](ctypes.byref(_GetDesignGlyphMetricsParams(
+                        face_obj.value, 0, target_glyph, 2048, 1600, ctypes.pointer(gm)
+                    ))),
+                    0,
+                )
+                self.assertGreater(gm.advanceWidth, 0)
+                gm_bold = _GlyphMetrics()
+                self.assertEqual(
+                    funcs[9](ctypes.byref(_GetDesignGlyphMetricsParams(
+                        face_obj.value, 1, target_glyph, 2048, 1600, ctypes.pointer(gm_bold)
+                    ))),
+                    0,
+                )
+                self.assertGreater(gm_bold.advanceWidth, gm.advanceWidth)
+
+                # Glyph outline probe + decompose.
+                outline_probe = _Outline()
+                self.assertEqual(
+                    funcs[4](ctypes.byref(_GetGlyphOutlineParams(
+                        face_obj.value, 0, target_glyph, 24.0, ctypes.pointer(outline_probe)
+                    ))),
+                    0,
+                )
+                self.assertGreater(outline_probe.tags.count, 0)
+                self.assertGreater(outline_probe.points.count, 0)
+                tags_buf = (ctypes.c_ubyte * outline_probe.tags.count)()
+                pts_buf = (_Point2F * outline_probe.points.count)()
+                outline_fill = _Outline(
+                    _OutlineTags(ctypes.addressof(tags_buf), 0, outline_probe.tags.count),
+                    _OutlinePoints(ctypes.addressof(pts_buf), 0, outline_probe.points.count),
+                )
+                self.assertEqual(
+                    funcs[4](ctypes.byref(_GetGlyphOutlineParams(
+                        face_obj.value, 0, target_glyph, 24.0, ctypes.pointer(outline_fill)
+                    ))),
+                    0,
+                )
+                self.assertGreater(outline_fill.tags.count, 0)
+                self.assertEqual(tags_buf[0], 0)  # OUTLINE_BEGIN_FIGURE
+                self.assertEqual(tags_buf[outline_fill.tags.count - 1], 1)  # OUTLINE_END_FIGURE
+
+                # Glyph bitmap rendering (AA and aliased).
+                width = target_bbox.right - target_bbox.left
+                height = target_bbox.bottom - target_bbox.top
+                pitch_aa = ((width + 3) // 4) * 4
+                bmp_aa = ctypes.create_string_buffer(pitch_aa * height)
+                is_1bpp = ctypes.c_uint32(99)
+                self.assertEqual(
+                    funcs[8](ctypes.byref(_GetGlyphBitmapParams(
+                        face_obj.value, 0, target_glyph, 4, 24.0, identity,
+                        target_bbox, pitch_aa, ctypes.cast(bmp_aa, ctypes.c_void_p), ctypes.pointer(is_1bpp),
+                    ))),
+                    0,
+                )
+                self.assertEqual(is_1bpp.value, 0)
+                self.assertTrue(any(bmp_aa.raw), "AA glyph bitmap is all zeros")
+
+                pitch_mono = ((width + 31) >> 5) << 2
+                bmp_mono = ctypes.create_string_buffer(pitch_mono * height)
+                self.assertEqual(
+                    funcs[8](ctypes.byref(_GetGlyphBitmapParams(
+                        face_obj.value, 0, target_glyph, 1, 24.0, identity,
+                        target_bbox, pitch_mono, ctypes.cast(bmp_mono, ctypes.c_void_p), ctypes.pointer(is_1bpp),
+                    ))),
+                    0,
+                )
+                self.assertEqual(is_1bpp.value, 1)
+                self.assertTrue(any(bmp_mono.raw), "Aliased glyph bitmap is all zeros")
+
+                # Empty bbox bitmap with null buffer returns STATUS_SUCCESS safely.
+                empty_rect = _Rect(0, 0, 0, 0)
+                self.assertEqual(
+                    funcs[8](ctypes.byref(_GetGlyphBitmapParams(
+                        face_obj.value, 0, target_glyph, 4, 24.0, identity,
+                        empty_rect, 0, None, ctypes.pointer(is_1bpp),
+                    ))),
+                    0,
+                )
+
+                # Missing glyph returns clean error without crashing across glyph ops.
+                missing = 0xFFFF_FFFF
+                adv_m = ctypes.c_int32(7)
+                has_m = ctypes.c_uint32(7)
+                self.assertEqual(
+                    funcs[6](ctypes.byref(_GetGlyphAdvanceParams(
+                        face_obj.value, missing, 0, 24.0, ctypes.pointer(adv_m), ctypes.pointer(has_m)
+                    ))),
+                    0xC000_0001,
+                )
+                self.assertEqual((adv_m.value, has_m.value), (0, 0))
+                bb_m = _Rect(1, 2, 3, 4)
+                self.assertEqual(
+                    funcs[7](ctypes.byref(_GetGlyphBboxParams(
+                        face_obj.value, 0, missing, 24.0, identity, ctypes.pointer(bb_m)
+                    ))),
+                    0xC000_0001,
+                )
+                self.assertEqual((bb_m.left, bb_m.top, bb_m.right, bb_m.bottom), (0, 0, 0, 0))
+                self.assertEqual(
+                    funcs[4](ctypes.byref(_GetGlyphOutlineParams(
+                        face_obj.value, 0, missing, 24.0, ctypes.pointer(outline_probe)
+                    ))),
+                    0xC000_0001,
+                )
+                self.assertEqual(
+                    funcs[8](ctypes.byref(_GetGlyphBitmapParams(
+                        face_obj.value, 0, missing, 4, 24.0, identity,
+                        target_bbox, pitch_aa, ctypes.cast(bmp_aa, ctypes.c_void_p), ctypes.pointer(is_1bpp),
+                    ))),
+                    0xC000_0001,
+                )
+                self.assertEqual(
+                    funcs[9](ctypes.byref(_GetDesignGlyphMetricsParams(
+                        face_obj.value, 0, missing, 2048, 1600, ctypes.pointer(gm)
+                    ))),
+                    0xC000_0001,
+                )
+
+                # Exercise WoW64 wrappers with real 32-bit pointers via MAP_32BIT if available.
+                libc = ctypes.CDLL("libc.so.6")
+                libc.mmap.restype = ctypes.c_void_p
+                libc.mmap.argtypes = [
+                    ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                    ctypes.c_int, ctypes.c_int, ctypes.c_long,
+                ]
+                libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+                map_len = max(65536, ((len(font_bytes) + 4095) // 4096) * 4096 + 8192)
+                # PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANONYMOUS|MAP_32BIT=0x62
+                arena = libc.mmap(None, map_len, 3, 0x62, -1, 0)
+                if arena and arena != ctypes.c_void_p(-1).value and arena + map_len <= 0x1_0000_0000:
+                    try:
+                        ctypes.memmove(arena, font_bytes, len(font_bytes))
+                        scratch = arena + ((len(font_bytes) + 4095) // 4096) * 4096
+
+                        class _Wow64Create(ctypes.Structure):
+                            _fields_ = [
+                                ("data", ctypes.c_uint32),
+                                ("size", ctypes.c_uint64),
+                                ("index", ctypes.c_uint32),
+                                ("object", ctypes.c_uint32),
+                            ]
+
+                        class _Wow64Count(ctypes.Structure):
+                            _fields_ = [("object", ctypes.c_uint64), ("count", ctypes.c_uint32)]
+
+                        class _Wow64OutlinePart(ctypes.Structure):
+                            _fields_ = [
+                                ("values", ctypes.c_uint32),
+                                ("count", ctypes.c_uint32),
+                                ("size", ctypes.c_uint32),
+                            ]
+
+                        class _Wow64Outline32(ctypes.Structure):
+                            _fields_ = [("tags", _Wow64OutlinePart), ("points", _Wow64OutlinePart)]
+
+                        class _Wow64GetOutline(ctypes.Structure):
+                            _fields_ = [
+                                ("object", ctypes.c_uint64),
+                                ("simulations", ctypes.c_uint32),
+                                ("glyph", ctypes.c_uint32),
+                                ("emsize", ctypes.c_float),
+                                ("outline", ctypes.c_uint32),
+                            ]
+
+                        out_obj_ptr = scratch
+                        w_create = _Wow64Create(arena, len(font_bytes), 0, out_obj_ptr)
+                        self.assertEqual(wow[2](ctypes.byref(w_create)), 0)
+                        w_face = ctypes.c_uint64.from_address(out_obj_ptr).value
+                        self.assertNotEqual(w_face, 0)
+
+                        w_cnt_ptr = scratch + 16
+                        self.assertEqual(wow[5](ctypes.byref(_Wow64Count(w_face, w_cnt_ptr))), 0)
+                        self.assertEqual(ctypes.c_uint32.from_address(w_cnt_ptr).value, glyph_count.value)
+
+                        w_ol_ptr = scratch + 32
+                        w_ol = _Wow64Outline32.from_address(w_ol_ptr)
+                        w_ol.tags = _Wow64OutlinePart(0, 0, 0)
+                        w_ol.points = _Wow64OutlinePart(0, 0, 0)
+                        self.assertEqual(wow[4](ctypes.byref(_Wow64GetOutline(w_face, 0, target_glyph, 24.0, w_ol_ptr))), 0)
+                        self.assertEqual(w_ol.tags.count, outline_probe.tags.count)
+                        self.assertEqual(w_ol.points.count, outline_probe.points.count)
+
+                        self.assertEqual(wow[3](ctypes.byref(_ReleaseFontObjectParams(w_face))), 0)
+                    finally:
+                        libc.munmap(arena, map_len)
+            finally:
+                self.assertEqual(funcs[3](ctypes.byref(_ReleaseFontObjectParams(face_obj.value))), 0)
+        finally:
+            # Detach twice to verify clean idempotent shutdown (no double-free/UAF).
+            self.assertEqual(funcs[1](None), 0)
+            self.assertEqual(funcs[1](None), 0)
+
+        # Re-attach and detach cleanly.
+        self.assertEqual(funcs[0](None), 0)
+        self.assertEqual(funcs[1](None), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,9 +2,9 @@ use dolphin_proton::config::{PrefixLayout, load_manifest, resolve_prefix_layout}
 use dolphin_proton::doctor::{CheckSeverity, run_doctor};
 use dolphin_proton::prefix::{
     acquire_prefix_lock, clone_prefix_from_template, ensure_game_drive_mapping,
-    fast_bootstrap_enabled, is_template_ready, mark_template_ready, prefix_needs_wineboot,
-    prune_foreign_runner_symlinks, resolve_prefix_template_dir, sync_prefix_dlls,
-    sync_prefix_fonts,
+    fast_bootstrap_enabled, has_prefix_seed, is_template_ready, mark_template_ready,
+    materialize_prefix_from_seed, prefix_needs_wineboot, prune_foreign_runner_symlinks,
+    resolve_prefix_template_dir, sync_prefix_dlls, sync_prefix_fonts,
 };
 use dolphin_proton::runtime::{
     RuntimeEnv, apply_gstreamer_fallback_env, build_runtime_env_with_caps,
@@ -276,11 +276,28 @@ fn ensure_prefix_ready(
 ) -> Result<(), String> {
     let _lock = acquire_prefix_lock(&layout.lock_file)?;
 
-    // Fast path: clone a fresh prefix from a cached golden template using CoW reflinks
-    // instead of running `wineboot -u` (~2.2s -> <100ms).
+    // Fast path:
+    //   Tier 0: pure-Rust cold prefix seed (`seed.bin.zlib`) — ZERO `wineboot.exe` even on first run!
+    //   Tier 1: CoW golden-template cache (`FICLONE`) — ~5x faster than `wineboot -u`.
     let is_fresh_prefix = !layout.wineprefix.join("system.reg").is_file();
     let mut fast_bootstrapped = false;
-    if is_fresh_prefix && fast_bootstrap_enabled(&rt.env)
+    if is_fresh_prefix && fast_bootstrap_enabled(&rt.env) && has_prefix_seed(runner_root) {
+        match materialize_prefix_from_seed(runner_root, &layout.wineprefix) {
+            Ok(_) => {
+                let _ = sync_prefix_fonts(runner_root, layout)?;
+                fast_bootstrapped = true;
+            }
+            Err(err) => {
+                eprintln!(
+                    "dolphin-proton: warning: pure-Rust prefix seed failed ({err}); falling back"
+                );
+                let _ = fs::remove_file(layout.wineprefix.join("system.reg"));
+            }
+        }
+    }
+    if !fast_bootstrapped
+        && is_fresh_prefix
+        && fast_bootstrap_enabled(&rt.env)
         && let Some(template_dir) =
             resolve_prefix_template_dir(runner_root, manifest_version, &rt.env)
     {

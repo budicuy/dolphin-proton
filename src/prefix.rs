@@ -1,10 +1,12 @@
 use crate::config::PrefixLayout;
+use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::ffi::CStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 /// Linux `FICLONE` ioctl request code (`_IOW(0x94, 9, int)`).
@@ -909,4 +911,248 @@ pub fn clone_prefix_from_template(
         let _ = fs::remove_file(target_wineprefix.join("system.reg"));
     }
     result
+}
+
+/// Relative path of the optional precomputed Wine prefix seed inside the runner.
+pub const PREFIX_SEED_REL_PATH: &str = "files/share/dolphin-prefix-seed/seed.bin.zlib";
+
+const SEED_MAGIC: &[u8] = b"DPFXSEED\x01";
+
+#[derive(Deserialize)]
+struct PrefixSeedFile {
+    path: String,
+    len: usize,
+    #[serde(default)]
+    template: bool,
+}
+
+#[derive(Deserialize)]
+struct PrefixSeedManifest {
+    schema_version: u32,
+    dirs: Vec<String>,
+    symlinks: Vec<(String, String)>,
+    copies: Vec<(String, String, String)>,
+    files: Vec<PrefixSeedFile>,
+}
+
+/// Returns true if the runner ships a precomputed pure-Rust prefix seed.
+pub fn has_prefix_seed(runner_root: &Path) -> bool {
+    runner_root.join(PREFIX_SEED_REL_PATH).is_file()
+}
+
+fn validate_safe_rel_path(rel: &str) -> Result<&Path, String> {
+    if rel.is_empty() || rel.contains('\0') {
+        return Err(format!("invalid empty/NUL path in prefix seed: {rel:?}"));
+    }
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return Err(format!("absolute path forbidden in prefix seed: {rel}"));
+    }
+    for comp in p.components() {
+        if matches!(comp, Component::ParentDir | Component::RootDir | Component::Prefix(_)) {
+            return Err(format!("unsafe path traversal in prefix seed: {rel}"));
+        }
+    }
+    Ok(p)
+}
+
+fn host_nodename() -> String {
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len() - 1) };
+    if rc != 0 {
+        return "localhost".to_string();
+    }
+    buf[buf.len() - 1] = 0;
+    CStr::from_bytes_until_nul(&buf)
+        .ok()
+        .and_then(|c| c.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("localhost")
+        .to_string()
+}
+
+fn format_runner_win_path_escaped(runner_root: &Path) -> String {
+    let canon = fs::canonicalize(runner_root).unwrap_or_else(|_| runner_root.to_path_buf());
+    format!("Z:{}", canon.to_string_lossy().replace('/', "\\\\"))
+}
+
+fn render_seed_template(raw: &[u8], runner_win_esc: &str, hostname: &str) -> Vec<u8> {
+    let text = String::from_utf8_lossy(raw);
+    let rendered = text
+        .replace("@RUNNER_WIN_PATH@", runner_win_esc)
+        .replace("@HOSTNAME_UPPER@", &hostname.to_ascii_uppercase())
+        .replace("@HOSTNAME@", hostname);
+    rendered.into_bytes()
+}
+
+/// Materializes a complete fresh Wine prefix purely in Rust from
+/// `files/share/dolphin-prefix-seed/seed.bin.zlib` — zero `wineboot.exe` invocations.
+///
+/// Writes `system.reg` and `.update-timestamp` last so an interrupted run never looks
+/// initialized. On error, removes any partial `system.reg`.
+pub fn materialize_prefix_from_seed(
+    runner_root: &Path,
+    target_wineprefix: &Path,
+) -> Result<usize, String> {
+    let seed_path = runner_root.join(PREFIX_SEED_REL_PATH);
+    let compressed = fs::read(&seed_path)
+        .map_err(|err| format!("failed to read prefix seed {}: {err}", seed_path.display()))?;
+    let payload = miniz_oxide::inflate::decompress_to_vec_zlib(&compressed)
+        .map_err(|err| format!("failed to decompress prefix seed: {err:?}"))?;
+
+    if payload.len() < SEED_MAGIC.len() + 4 || &payload[..SEED_MAGIC.len()] != SEED_MAGIC {
+        return Err("invalid prefix seed magic header".to_string());
+    }
+    let len_off = SEED_MAGIC.len();
+    let manifest_len =
+        u32::from_le_bytes(payload[len_off..len_off + 4].try_into().unwrap()) as usize;
+    let manifest_start = len_off + 4;
+    let manifest_end = manifest_start
+        .checked_add(manifest_len)
+        .ok_or_else(|| "prefix seed manifest length overflow".to_string())?;
+    if manifest_end > payload.len() {
+        return Err("prefix seed truncated inside manifest".to_string());
+    }
+
+    let manifest: PrefixSeedManifest = serde_json::from_slice(&payload[manifest_start..manifest_end])
+        .map_err(|err| format!("invalid prefix seed manifest JSON: {err}"))?;
+    if manifest.schema_version != 1 {
+        return Err(format!(
+            "unsupported prefix seed schema_version: {}",
+            manifest.schema_version
+        ));
+    }
+
+    let res = (|| -> Result<usize, String> {
+        fs::create_dir_all(target_wineprefix).map_err(|err| {
+            format!(
+                "failed to create prefix root {}: {err}",
+                target_wineprefix.display()
+            )
+        })?;
+
+        for dir in &manifest.dirs {
+            let rel = validate_safe_rel_path(dir)?;
+            fs::create_dir_all(target_wineprefix.join(rel)).map_err(|err| {
+                format!("failed to create seed dir {}: {err}", rel.display())
+            })?;
+        }
+
+        let mut count = 0usize;
+        for (link_rel, target) in &manifest.symlinks {
+            let rel = validate_safe_rel_path(link_rel)?;
+            let dst = target_wineprefix.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    format!(
+                        "failed to create symlink parent {}: {err}",
+                        parent.display()
+                    )
+                })?;
+            }
+            remove_existing_if_present(&dst)?;
+            std::os::unix::fs::symlink(target, &dst).map_err(|err| {
+                format!(
+                    "failed to create seed symlink {} -> {}: {err}",
+                    dst.display(),
+                    target
+                )
+            })?;
+            count += 1;
+        }
+
+        let x64_dir = runner_root.join("files/lib/wine/x86_64-windows");
+        let i386_dir = runner_root.join("files/lib/wine/i386-windows");
+        let nls_dir = runner_root.join("files/share/wine/nls");
+        for (dst_rel, bucket, src_name) in &manifest.copies {
+            let rel = validate_safe_rel_path(dst_rel)?;
+            let src_file = validate_safe_rel_path(src_name)?;
+            let src_base = match bucket.as_str() {
+                "x64" => &x64_dir,
+                "i386" => &i386_dir,
+                "nls" => &nls_dir,
+                other => return Err(format!("unknown prefix seed bucket: {other}")),
+            };
+            let src = src_base.join(src_file);
+            if !src.is_file() {
+                return Err(format!(
+                    "prefix seed source missing: {}",
+                    src.display()
+                ));
+            }
+            let dst = target_wineprefix.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    format!(
+                        "failed to create copy parent {}: {err}",
+                        parent.display()
+                    )
+                })?;
+            }
+            reflink_or_copy(&src, &dst)?;
+            count += 1;
+        }
+
+        let runner_win_esc = format_runner_win_path_escaped(runner_root);
+        let hostname = host_nodename();
+        let mut cursor = manifest_end;
+        let mut deferred_system_reg: Option<(PathBuf, Vec<u8>)> = None;
+
+        for entry in &manifest.files {
+            let rel = validate_safe_rel_path(&entry.path)?;
+            let end = cursor
+                .checked_add(entry.len)
+                .ok_or_else(|| "prefix seed file offset overflow".to_string())?;
+            if end > payload.len() {
+                return Err(format!("prefix seed truncated at {}", entry.path));
+            }
+            let raw = &payload[cursor..end];
+            cursor = end;
+
+            let bytes = if entry.template {
+                render_seed_template(raw, &runner_win_esc, &hostname)
+            } else {
+                raw.to_vec()
+            };
+            let dst = target_wineprefix.join(rel);
+            if entry.path == "system.reg" {
+                deferred_system_reg = Some((dst, bytes));
+                continue;
+            }
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).map_err(|err| {
+                    format!("failed to create file parent {}: {err}", parent.display())
+                })?;
+            }
+            write_file_atomic(&dst, &bytes)?;
+            count += 1;
+        }
+
+        // Write `.update-timestamp` matching `wine.inf` mtime so Wine never triggers wineboot -u.
+        let wine_inf = runner_root.join("files/share/wine/wine.inf");
+        if let Ok(meta) = fs::metadata(&wine_inf)
+            && let Ok(mtime) = meta.modified().and_then(|t| {
+                t.duration_since(UNIX_EPOCH)
+                    .map_err(|_| io::Error::other("clock before epoch"))
+            })
+        {
+            write_file_atomic(
+                &target_wineprefix.join(".update-timestamp"),
+                format!("{}\n", mtime.as_secs()).as_bytes(),
+            )?;
+        }
+
+        // Write `system.reg` last so an interrupted run never marks the prefix initialized.
+        if let Some((dst, bytes)) = deferred_system_reg {
+            write_file_atomic(&dst, &bytes)?;
+            count += 1;
+        }
+
+        Ok(count)
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_file(target_wineprefix.join("system.reg"));
+    }
+    res
 }

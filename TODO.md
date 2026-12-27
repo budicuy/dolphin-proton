@@ -18,20 +18,23 @@ Dokumen ini mencatat rencana bertahap untuk mengurangi, mem-reverse, dan menggan
 
 ## Cincin 2 — Komponen Win32 Fungsional Nyata di Rust (`#![no_std]` PE64 + Host Rust)
 
-- [ ] **Migrasi Win32 PE64 Bridges dari `dolphin-launcher`:**
-  - Pindahkan `dolphin-endfield-bridge.exe`, `dolphin-silver-palace-bridge.exe`, dan `dolphin-xxmi-bridge.exe` dari `dolphin-launcher/crates/win32-bridges/` ke `dolphin-proton/win32/exe/`
-  - Pakai ulang `win32/common/{cmdline.rs,runtime.rs}` dan `scripts/build-rust-pe.py`
-- [ ] **Pure-Rust Prefix & Registry Generator (pengganti `wineboot.exe` saat cold start):**
-  - Generate `drive_c/`, `dosdevices/`, `.update-timestamp`, dan `system.reg` / `user.reg` / `userdef.reg` langsung dari Rust (menggantikan cold `wineboot -u` sepenuhnya)
-  - Setelah cold `wineboot` tidak dibutuhkan lagi, audit apakah `wineboot.exe`, `atl100.dll`, dan bagian `setupapi.dll` bisa dipangkas
-- [ ] **Rewrite fungsional nyata DLL Win32 kecil–menengah di `#![no_std]` Rust:**
-  - `version.dll` (query versi file PE)
-  - `xinput1_3.dll` / `xinput1_4.dll` / `xinput9_1_0.dll` (gamepad input)
-  - `bcrypt.dll` (cryptography API)
-  - `shlwapi.dll` (string/path helpers)
-  - Subset fungsi game dari `shell32.dll` (`SHGetKnownFolderPath`, `CommandLineToArgvW`, `ShellExecuteW`, dll.)
-- [ ] **Audit runtime (`LoadLibrary` / `CoCreateInstance`) untuk kandidat konservatif:**
-  - `comctl32_v6.dll` (`1,03 MiB`), `windowscodecs.dll` (`1,24 MiB`), `msvcp90.dll`/`msvcr90.dll` (`1,46 MiB`), `d2d1.dll` (`464 KiB`), `mscms.dll` (`316 KiB`), `xaudio2_7/8/9.dll` (`1,20 MiB`), serta decoder Media Foundation (`mf*`, `wmvdecod`, `wmadmod`, `msmpeg2vdec`, dll.)
+- [x] **Migrasi Win32 PE64 Bridges dari `dolphin-launcher`:**
+  - `dolphin-endfield-bridge.exe` (`6,0 KiB`), `dolphin-silver-palace-bridge.exe` (`7,0 KiB`), dan `dolphin-xxmi-bridge.exe` (`8,5 KiB`) kini dikompilasi di `dolphin-proton/win32/exe/` lewat `scripts/build-rust-pe.py` dan dipaketkan ke `files/bin/win32/`
+  - (Sisa opsional di repo `dolphin-launcher`: arahkan launcher agar memakai bridge dari `files/bin/win32/` saat siap)
+- [x] **Pure-Rust Cold Prefix Seed (`seed.bin.zlib`, `410 KiB`):**
+  - `scripts/generate-prefix-seed.py` + `materialize_prefix_from_seed` (`miniz_oxide`) di `src/prefix.rs` — memangkas cold start fresh prefix **`2.712 ms → 591 ms`**, **0** pemanggilan `wineboot.exe`, **0** folder template cache
+  - (Lanjutan: setelah `wineboot.exe` tidak dipakai untuk upgrade prefix lagi, audit pelepasan `wineboot.exe`, `atl100.dll`, dan bagian `setupapi.dll`)
+- [x] **Rewrite fungsional nyata DLL Win32 pertama di `#![no_std]` Rust:**
+  - [x] `version.dll` (`36 KiB → 2,0 KiB`, 14 forwarder `kernelbase`/`kernel32` + `VerInstallFileA`/`W` Rust)
+  - [x] `xinput9_1_0.dll` (`36 KiB → 3,5 KiB`, port penuh `dlls/xinput9_1_0/main.c` via `InitOnceExecuteOnce` → `xinput1_4.dll`)
+  - [ ] `xinput1_3.dll` / `xinput1_4.dll` (gamepad HID/evdev backend)
+  - [ ] `bcrypt.dll` (cryptography API)
+  - [ ] `shlwapi.dll` (string/path helpers)
+  - [ ] Subset fungsi game dari `shell32.dll` (`SHGetKnownFolderPath`, `CommandLineToArgvW`, `ShellExecuteW`, dll.)
+- [x] **Audit & pangkas Cincin 2C ([docs/ring2-runtime-dll-audit.md](docs/ring2-runtime-dll-audit.md)):**
+  - 4 Rust `com_stub` baru: `mfwmaaec.dll`, `wmvdecod.dll`, `wmadmod.dll`, `mfasfsrcsnk.dll` (`1.108 KiB → 6 KiB`)
+  - 1 prune: `dsdmo.dll` (`-248 KiB`)
+  - Konservatif tetap dijaga (butuh `strace -e trace=openat` gameplay+cutscene sebelum dipangkas): `comctl32_v6.dll`, `windowscodecs.dll`, `msvcp90`/`msvcr90`, `d2d1.dll`, `mscms.dll`, `xaudio2_7/8/9.dll`, serta pipeline cutscene MP4/H.264/AAC
 
 ---
 

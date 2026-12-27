@@ -1,5 +1,6 @@
 use dolphin_proton::prefix::{
-    clone_prefix_from_template, fast_bootstrap_enabled, is_template_ready, mark_template_ready,
+    PREFIX_SEED_REL_PATH, clone_prefix_from_template, fast_bootstrap_enabled, has_prefix_seed,
+    is_template_ready, mark_template_ready, materialize_prefix_from_seed,
     resolve_prefix_template_dir,
 };
 use std::collections::BTreeMap;
@@ -195,4 +196,67 @@ fn cli_warm_template_skips_wineboot_for_fresh_prefixes() {
     );
     let log4 = fs::read_to_string(&log_file).unwrap();
     assert_eq!(log4.matches("wineboot -u").count(), 3, "log4:\n{log4}");
+}
+
+#[test]
+fn pure_rust_cold_seed_materializes_prefix_with_zero_wineboot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let runner = tmp.path().join("runner");
+    let log_file = tmp.path().join("calls.log");
+    create_fast_boot_stub_runner(&runner);
+
+    // Build a valid zlib-compressed DPFXSEED v1 blob using python3 zlib (matches generate-prefix-seed.py)
+    let seed_out = runner.join(PREFIX_SEED_REL_PATH);
+    let status = Command::new("python3")
+        .args([
+            "-c",
+            r#"
+import json, pathlib, struct, sys, zlib
+out = pathlib.Path(sys.argv[1])
+out.parent.mkdir(parents=True, exist_ok=True)
+sys_reg = b'REGEDIT4\n"Font"="@RUNNER_WIN_PATH@\\\\files\\\\share\\\\wine\\\\fonts\\\\tahoma.ttf"\n"Host"="@HOSTNAME@"\n"HostU"="@HOSTNAME_UPPER@"\n'
+manifest = {
+    "schema_version": 1,
+    "dirs": ["drive_c/windows/system32", "dosdevices"],
+    "symlinks": [["dosdevices/c:", "../drive_c"], ["dosdevices/z:", "/"]],
+    "copies": [["drive_c/windows/system32/ntdll.dll", "x64", "ntdll.dll"]],
+    "files": [{"path": "system.reg", "len": len(sys_reg), "template": True}],
+}
+mb = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
+payload = b"DPFXSEED\x01" + struct.pack("<I", len(mb)) + mb + sys_reg
+out.write_bytes(zlib.compress(payload, 9))
+"#,
+            seed_out.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(has_prefix_seed(&runner));
+
+    let pfx_direct = tmp.path().join("pfx-seed-direct");
+    let count = materialize_prefix_from_seed(&runner, &pfx_direct).unwrap();
+    assert_eq!(count, 4);
+    let reg = fs::read_to_string(pfx_direct.join("system.reg")).unwrap();
+    assert!(!reg.contains("@RUNNER_WIN_PATH@"), "unexpanded token: {reg}");
+    assert!(!reg.contains("@HOSTNAME@"), "unexpanded token: {reg}");
+    assert!(!reg.contains("@HOSTNAME_UPPER@"), "unexpanded token: {reg}");
+    assert!(pfx_direct.join(".update-timestamp").is_file());
+
+    // CLI cold launch with empty cache must invoke wineboot ZERO times!
+    let pfx_cli = tmp.path().join("pfx-seed-cli");
+    let bin = env!("CARGO_BIN_EXE_dolphin-proton");
+    let st = Command::new(bin)
+        .args(["runinprefix", "cmd", "/c", "exit", "0"])
+        .env("DOLPHIN_PROTON_ROOT", &runner)
+        .env("DOLPHIN_PROTON_PREFIX_CACHE_DIR", tmp.path().join("empty-cache"))
+        .env("WINEPREFIX", &pfx_cli)
+        .env("TEST_CALL_LOG", &log_file)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    assert!(pfx_cli.join("system.reg").is_file());
+    assert!(pfx_cli.join("drive_c/windows/system32/d3d11.dll").is_file());
+    assert!(pfx_cli.join("dosdevices/c:").symlink_metadata().is_ok());
+    let log = fs::read_to_string(&log_file).unwrap();
+    assert_eq!(log.matches("wineboot -u").count(), 0, "expected 0 wineboot calls, log:\n{log}");
 }

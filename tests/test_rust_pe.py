@@ -625,12 +625,11 @@ class RustPeTests(unittest.TestCase):
                 self.assertTrue(set(imports.keys()).issubset(allowed_dlls), imports.keys())
                 exports = _parse_exports(self.readobj, path)
                 self.assertEqual(len(exports), expected_count)
-                if (baseline_win / dll_name).is_file():
-                    base_exps = _parse_exports(self.readobj, baseline_win / dll_name)
-                    self.assertEqual(
-                        [(o, n) for o, n, _ in exports],
-                        [(o, n) for o, n, _ in base_exps],
-                    )
+                base_exps = _parse_exports(self.readobj, baseline_win / dll_name)
+                self.assertEqual(
+                    [(o, n) for o, n, _ in exports],
+                    [(o, n) for o, n, _ in base_exps],
+                )
 
     def test_builtin_signature_and_exports_survive_llvm_strip(self) -> None:
         strip_bin = _find_llvm_tool("llvm-strip")

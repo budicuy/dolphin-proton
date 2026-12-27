@@ -4,7 +4,6 @@ EXPORTS
     RegCreateKeyExW
     RegEnumKeyExW
     RegEnumKeyW
-    RegEnumValueW
     RegGetValueW
     RegOpenKeyExW
     RegQueryValueExA

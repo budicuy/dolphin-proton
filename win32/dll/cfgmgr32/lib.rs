@@ -75,8 +75,8 @@ pub(crate) const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002usize as *mut c_vo
 pub(crate) const HKEY_CURRENT_CONFIG: *mut c_void = 0x8000_0005usize as *mut c_void;
 
 pub(crate) const KEY_QUERY_VALUE: u32 = 0x0001;
+pub(crate) const KEY_CREATE_SUB_KEY: u32 = 0x0004;
 pub(crate) const KEY_READ: u32 = 0x0002_0019;
-pub(crate) const KEY_ALL_ACCESS: u32 = 0x000F_003F;
 pub(crate) const REG_OPTION_VOLATILE: u32 = 0x0001;
 pub(crate) const RRF_RT_DWORD: u32 = 0x0000_0018;
 
@@ -419,16 +419,6 @@ unsafe extern "system" {
         name: *mut u16,
         cch_name: u32,
     ) -> i32;
-    pub(crate) fn RegEnumValueW(
-        hkey: *mut c_void,
-        index: u32,
-        name: *mut u16,
-        cch_name: *mut u32,
-        reserved: *const u32,
-        kind: *mut u32,
-        data: *mut u8,
-        cb_data: *mut u32,
-    ) -> i32;
     pub(crate) fn RegGetValueW(
         hkey: *mut c_void,
         subkey: *const u16,
@@ -471,6 +461,7 @@ unsafe extern "system" {
     ) -> *mut c_void;
     #[cfg(not(test))]
     pub(crate) fn DisableThreadLibraryCalls(hinst: *mut c_void) -> i32;
+    pub(crate) fn GetCurrentThreadId() -> u32;
     pub(crate) fn GetLastError() -> u32;
     pub(crate) fn GetProcessHeap() -> *mut c_void;
     pub(crate) fn HeapAlloc(heap: *mut c_void, flags: u32, size: usize) -> *mut u8;
@@ -843,8 +834,18 @@ extern "system" fn cfgmgr32_stub_zero() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::devobject::devprop_type_validate;
-    use crate::pnp::{append_multi_sz_entry, fmt_guid, map_cr_to_win32_err, map_cr_to_win32_err_or, parse_hex_ptr};
+    use crate::devobject::{
+        DEVPROP_OPERATOR_EQUALS, DEVPROP_OPERATOR_GREATER_THAN,
+        DEVPROP_OPERATOR_GREATER_THAN_EQUALS, DEVPROP_OPERATOR_LESS_THAN,
+        DEVPROP_OPERATOR_LESS_THAN_EQUALS, DEVPROP_OPERATOR_MODIFIER_IGNORE_CASE,
+        DEVPROP_OPERATOR_MODIFIER_NOT, devprop_filter_eval_compare, devprop_type_validate,
+    };
+    use crate::notification::dev_broadcast_handle_data_size;
+    use crate::pnp::{
+        append_multi_sz_entry, fmt_guid, format_interface_symlink, map_cr_to_win32_err,
+        map_cr_to_win32_err_or, parse_hex_ptr, relations_byte_size_to_wchars,
+        relations_wchars_to_bytes,
+    };
 
     #[test]
     fn test_map_cr_to_win32_err_core_mappings() {
@@ -935,5 +936,171 @@ mod tests {
         assert!(!devprop_type_validate(DEVPROP_TYPE_STRING, 0));
         assert!(devprop_type_validate(DEVPROP_TYPE_BINARY, 1));
         assert!(devprop_type_validate(DEVPROP_TYPE_GUID, 16));
+    }
+
+    fn make_prop(key: DevPropKey, prop_type: u32, buf: *mut c_void, size: u32) -> DevProperty {
+        DevProperty {
+            comp_key: DevPropCompKey {
+                key,
+                store: 0,
+                locale_name: ptr::null(),
+            },
+            prop_type,
+            buffer_size: size,
+            buffer: buf,
+        }
+    }
+
+    #[test]
+    fn test_devprop_filter_eval_compare_numeric_string_and_guid() {
+        let key = devpropkey(0x1111_2222, 0x3333, 0x4444, [1, 2, 3, 4, 5, 6, 7, 8], 2);
+
+        // UINT32 little-endian ordering: 0x0000_0100 (256) > 0x0000_00FF (255).
+        let mut lhs_u32 = 256u32.to_le_bytes();
+        let mut rhs_u32 = 255u32.to_le_bytes();
+        let props_u32 = [make_prop(key, DEVPROP_TYPE_UINT32, lhs_u32.as_mut_ptr() as *mut c_void, 4)];
+        let mut eval_u32 = |op: u32| {
+            let filter = DevPropFilterExpression {
+                operator: op,
+                property: make_prop(key, DEVPROP_TYPE_UINT32, rhs_u32.as_mut_ptr() as *mut c_void, 4),
+            };
+            unsafe { devprop_filter_eval_compare(props_u32.as_ptr(), props_u32.len(), &filter) }
+        };
+        assert!(!eval_u32(DEVPROP_OPERATOR_EQUALS));
+        assert!(eval_u32(DEVPROP_OPERATOR_EQUALS | DEVPROP_OPERATOR_MODIFIER_NOT));
+        assert!(eval_u32(DEVPROP_OPERATOR_GREATER_THAN));
+        assert!(!eval_u32(DEVPROP_OPERATOR_LESS_THAN));
+        assert!(eval_u32(DEVPROP_OPERATOR_GREATER_THAN_EQUALS));
+        assert!(!eval_u32(DEVPROP_OPERATOR_LESS_THAN_EQUALS));
+
+        // Equal UINT32 checks boundary for >= and <=.
+        let mut eq_u32 = 256u32.to_le_bytes();
+        let mut eval_u32_eq = |op: u32| {
+            let filter = DevPropFilterExpression {
+                operator: op,
+                property: make_prop(key, DEVPROP_TYPE_UINT32, eq_u32.as_mut_ptr() as *mut c_void, 4),
+            };
+            unsafe { devprop_filter_eval_compare(props_u32.as_ptr(), props_u32.len(), &filter) }
+        };
+        assert!(eval_u32_eq(DEVPROP_OPERATOR_EQUALS));
+        assert!(!eval_u32_eq(DEVPROP_OPERATOR_GREATER_THAN));
+        assert!(!eval_u32_eq(DEVPROP_OPERATOR_LESS_THAN));
+        assert!(eval_u32_eq(DEVPROP_OPERATOR_GREATER_THAN_EQUALS));
+        assert!(eval_u32_eq(DEVPROP_OPERATOR_LESS_THAN_EQUALS));
+
+        // Signed INT32: -5 < 3.
+        let mut lhs_i32 = (-5i32).to_le_bytes();
+        let mut rhs_i32 = 3i32.to_le_bytes();
+        let props_i32 = [make_prop(key, DEVPROP_TYPE_INT32, lhs_i32.as_mut_ptr() as *mut c_void, 4)];
+        let mut eval_i32 = |op: u32| {
+            let filter = DevPropFilterExpression {
+                operator: op,
+                property: make_prop(key, DEVPROP_TYPE_INT32, rhs_i32.as_mut_ptr() as *mut c_void, 4),
+            };
+            unsafe { devprop_filter_eval_compare(props_i32.as_ptr(), props_i32.len(), &filter) }
+        };
+        assert!(eval_i32(DEVPROP_OPERATOR_LESS_THAN));
+        assert!(eval_i32(DEVPROP_OPERATOR_LESS_THAN_EQUALS));
+        assert!(!eval_i32(DEVPROP_OPERATOR_GREATER_THAN));
+        assert!(!eval_i32(DEVPROP_OPERATOR_GREATER_THAN_EQUALS));
+
+        // UINT64 / FILETIME ordering.
+        let mut lhs_u64 = 0x0000_0001_0000_0000u64.to_le_bytes();
+        let mut rhs_u64 = 0x0000_0000_FFFF_FFFFu64.to_le_bytes();
+        let props_ft = [make_prop(key, DEVPROP_TYPE_FILETIME, lhs_u64.as_mut_ptr() as *mut c_void, 8)];
+        let filter_ft = DevPropFilterExpression {
+            operator: DEVPROP_OPERATOR_GREATER_THAN,
+            property: make_prop(key, DEVPROP_TYPE_FILETIME, rhs_u64.as_mut_ptr() as *mut c_void, 8),
+        };
+        assert!(unsafe { devprop_filter_eval_compare(props_ft.as_ptr(), 1, &filter_ft) });
+
+        // STRING with ignore-case modifier.
+        let mut lhs_s: [u16; 4] = [b'A' as u16, b'b' as u16, b'C' as u16, 0];
+        let mut rhs_s: [u16; 4] = [b'a' as u16, b'B' as u16, b'c' as u16, 0];
+        let props_s = [make_prop(key, DEVPROP_TYPE_STRING, lhs_s.as_mut_ptr() as *mut c_void, 8)];
+        let filter_cs = DevPropFilterExpression {
+            operator: DEVPROP_OPERATOR_EQUALS,
+            property: make_prop(key, DEVPROP_TYPE_STRING, rhs_s.as_mut_ptr() as *mut c_void, 8),
+        };
+        let filter_ci = DevPropFilterExpression {
+            operator: DEVPROP_OPERATOR_EQUALS | DEVPROP_OPERATOR_MODIFIER_IGNORE_CASE,
+            property: make_prop(key, DEVPROP_TYPE_STRING, rhs_s.as_mut_ptr() as *mut c_void, 8),
+        };
+        assert!(!unsafe { devprop_filter_eval_compare(props_s.as_ptr(), 1, &filter_cs) });
+        assert!(unsafe { devprop_filter_eval_compare(props_s.as_ptr(), 1, &filter_ci) });
+
+        // GUID supports equality only; >, <, >=, <= all return false.
+        let mut g1 = Guid {
+            data1: 0x0000_0001,
+            data2: 0,
+            data3: 0,
+            data4: [0; 8],
+        };
+        let mut g2 = Guid {
+            data1: 0x0000_0002,
+            data2: 0,
+            data3: 0,
+            data4: [0; 8],
+        };
+        let props_g = [make_prop(key, DEVPROP_TYPE_GUID, &mut g1 as *mut Guid as *mut c_void, 16)];
+        let eval_g = |op: u32, rhs: *mut Guid| {
+            let filter = DevPropFilterExpression {
+                operator: op,
+                property: make_prop(key, DEVPROP_TYPE_GUID, rhs as *mut c_void, 16),
+            };
+            unsafe { devprop_filter_eval_compare(props_g.as_ptr(), 1, &filter) }
+        };
+        let mut g1_eq = g1;
+        assert!(eval_g(DEVPROP_OPERATOR_EQUALS, &mut g1_eq));
+        assert!(!eval_g(DEVPROP_OPERATOR_EQUALS, &mut g2));
+        assert!(!eval_g(DEVPROP_OPERATOR_GREATER_THAN, &mut g2));
+        assert!(!eval_g(DEVPROP_OPERATOR_LESS_THAN, &mut g2));
+        assert!(!eval_g(DEVPROP_OPERATOR_GREATER_THAN_EQUALS, &mut g1_eq));
+        assert!(!eval_g(DEVPROP_OPERATOR_LESS_THAN_EQUALS, &mut g1_eq));
+    }
+
+    #[test]
+    fn test_format_interface_symlink_and_relations_helpers() {
+        fn to_u16(s: &str) -> [u16; 64] {
+            let mut a = [0u16; 64];
+            for (i, b) in s.bytes().enumerate() {
+                a[i] = b as u16;
+            }
+            a
+        }
+        fn eq_str(buf: &[u16], expected: &str) {
+            for (i, b) in expected.bytes().enumerate() {
+                assert_eq!(buf[i], b as u16, "mismatch at {i}");
+            }
+            assert_eq!(buf[expected.len()], 0);
+        }
+
+        let inst = to_u16("HID#VID_1234#5678");
+        let cls = to_u16("{4d1e55b2-f16f-11cf-88cb-001111000030}");
+        let empty_ref = to_u16("#");
+        let named_ref = to_u16("#myref");
+        let mut out = [0u16; 128];
+
+        let len1 = format_interface_symlink(&inst, &cls, &empty_ref, &mut out);
+        assert_eq!(len1, r"\\?\HID#VID_1234#5678#{4d1e55b2-f16f-11cf-88cb-001111000030}".len());
+        eq_str(&out, r"\\?\HID#VID_1234#5678#{4d1e55b2-f16f-11cf-88cb-001111000030}");
+
+        let len2 = format_interface_symlink(&inst, &cls, &named_ref, &mut out);
+        assert_eq!(
+            len2,
+            r"\\?\HID#VID_1234#5678#{4d1e55b2-f16f-11cf-88cb-001111000030}\myref".len()
+        );
+        eq_str(&out, r"\\?\HID#VID_1234#5678#{4d1e55b2-f16f-11cf-88cb-001111000030}\myref");
+
+        assert_eq!(relations_byte_size_to_wchars(0), 0);
+        assert_eq!(relations_byte_size_to_wchars(12), 6);
+        assert_eq!(relations_byte_size_to_wchars(13), 7);
+        assert_eq!(relations_wchars_to_bytes(6), Some(12));
+        assert_eq!(relations_wchars_to_bytes(u32::MAX), None);
+
+        assert_eq!(offset_of!(DevBroadcastHandle, dbch_data), 52);
+        assert_eq!(dev_broadcast_handle_data_size(40), 0);
+        assert_eq!(dev_broadcast_handle_data_size(52), 0);
+        assert_eq!(dev_broadcast_handle_data_size(60), 8);
     }
 }

@@ -24,10 +24,10 @@ use crate::{
     ERROR_INVALID_USER_BUFFER, ERROR_MORE_DATA, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_FOUND,
     ERROR_NO_MATCH, ERROR_NO_MORE_ITEMS, ERROR_OUTOFMEMORY, ERROR_REGISTRY_CORRUPT,
     ERROR_SERVICE_NOT_ACTIVE, ERROR_SUCCESS, ERROR_UNKNOWN_PROPERTY, GetLastError, Guid,
-    HKEY_CURRENT_CONFIG, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HeapBuf, KEY_ALL_ACCESS,
+    HKEY_CURRENT_CONFIG, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HeapBuf, KEY_CREATE_SUB_KEY,
     KEY_QUERY_VALUE, KEY_READ, MAX_DEVICE_ID_LEN, MAX_PATH, MultiByteToWideChar,
     REG_OPTION_VOLATILE, RRF_RT_DWORD, RegCloseKey, RegCreateKeyExW, RegEnumKeyExW, RegEnumKeyW,
-    RegEnumValueW, RegGetValueW, RegOpenKeyExW, RegQueryValueExA, RegQueryValueExW,
+    RegGetValueW, RegOpenKeyExW, RegQueryValueExA, RegQueryValueExW,
     RtlGUIDFromString, RtlInitUnicodeString, SpinLock, UnicodeString, WAIT_OBJECT_0,
     WideCharToMultiByte, devpropkey, heap_realloc_zero, mem_eq, w, wcs_append, wcschr,
     wcscpy_bounded, wcsicmp_ascii, wcslen, wcsncmp, wcsnicmp_ascii, wcsrchr,
@@ -372,24 +372,6 @@ unsafe fn guid_from_string(s: *const u16, guid: *mut Guid) -> u32 {
     }
 }
 
-unsafe fn propkey_from_string(s: *const u16, key: *mut DevPropKey) -> u32 {
-    let pid = unsafe { wcsrchr(s, b'\\' as u16) };
-    if pid.is_null() {
-        return ERROR_INVALID_DATA;
-    }
-    let mut guid_buf = [0u16; 39];
-    unsafe { wcscpy_bounded(guid_buf.as_mut_ptr(), 39, s) };
-    let err = unsafe { guid_from_string(guid_buf.as_ptr(), &mut (*key).fmtid) };
-    if err != ERROR_SUCCESS {
-        return err;
-    }
-    let Some(pid_val) = (unsafe { parse_hex_ptr(pid.add(1)) }) else {
-        return ERROR_INVALID_DATA;
-    };
-    unsafe { (*key).pid = pid_val };
-    ERROR_SUCCESS
-}
-
 unsafe fn propkey_string(key: &DevPropKey, prefix: *const u16, out: *mut u16, cap: usize) -> *const u16 {
     let mut guid_buf = [0u16; 39];
     fmt_guid(&key.fmtid, &mut guid_buf, true);
@@ -453,7 +435,7 @@ unsafe fn cache_root_key(
                     return cached;
                 }
                 let mut hkey: *mut c_void = ptr::null_mut();
-                if unsafe { RegOpenKeyExW(root, prefix, 0, KEY_ALL_ACCESS, &mut hkey) } != 0 {
+                if unsafe { RegOpenKeyExW(root, prefix, 0, KEY_READ, &mut hkey) } != 0 {
                     return INVALID_HKEY;
                 }
                 return match slot.compare_exchange(
@@ -752,7 +734,7 @@ unsafe fn query_named_property(
     } else if prop_type == DEVPROP_TYPE_GUID && (prop.flags & PROP_FLAG_BINARY) != 0 {
         let mut buf = [0u16; 39];
         let mut len = if unsafe { *prop.size } >= size_of::<Guid>() as u32 {
-            size_of::<[u16; 39]>() as u32
+            ((buf.len() - 1) * 2) as u32
         } else {
             0
         };
@@ -766,6 +748,7 @@ unsafe fn query_named_property(
                 &mut len,
             ) as u32
         };
+        buf[38] = 0;
         if err == ERROR_SUCCESS {
             err = unsafe { guid_from_string(buf.as_ptr(), prop.buffer as *mut Guid) };
         }
@@ -873,8 +856,8 @@ unsafe fn get_class_properties() -> &'static [PropertyDesc] {
         pdesc_named(DEVPKEY_DeviceClass_ClassName, DEVPROP_TYPE_STRING, ws!("Class")),
         pdesc_named(DEVPKEY_DeviceClass_Name, DEVPROP_TYPE_STRING, ws!("")),
         pdesc_named(DEVPKEY_NAME, DEVPROP_TYPE_STRING, ws!("")),
-        pdesc_named(DEVPKEY_DeviceClass_UpperFilters, DEVPROP_TYPE_STRING, ws!("UpperFilters")),
-        pdesc_named(DEVPKEY_DeviceClass_LowerFilters, DEVPROP_TYPE_STRING, ws!("LowerFilters")),
+        pdesc_named(DEVPKEY_DeviceClass_UpperFilters, DEVPROP_TYPE_STRING_LIST, ws!("UpperFilters")),
+        pdesc_named(DEVPKEY_DeviceClass_LowerFilters, DEVPROP_TYPE_STRING_LIST, ws!("LowerFilters")),
         pdesc_named(DEVPKEY_DeviceClass_Security, DEVPROP_TYPE_SECURITY_DESCRIPTOR, ws!("Security")),
         pdesc_named(
             DEVPKEY_DeviceClass_SecuritySDS,
@@ -883,7 +866,7 @@ unsafe fn get_class_properties() -> &'static [PropertyDesc] {
         ),
         pdesc_named(DEVPKEY_DeviceClass_DevType, DEVPROP_TYPE_UINT32, ws!("DevType")),
         pdesc_named(DEVPKEY_DeviceClass_Exclusive, DEVPROP_TYPE_BOOLEAN, ws!("Exclusive")),
-        pdesc_named(DEVPKEY_DeviceClass_Characteristics, DEVPROP_TYPE_INT32, ws!("Characteristics")),
+        pdesc_named(DEVPKEY_DeviceClass_Characteristics, DEVPROP_TYPE_UINT32, ws!("Characteristics")),
         pdesc_unnamed(DEVPKEY_DeviceClass_Icon, DEVPROP_TYPE_STRING),
         pdesc_named(DEVPKEY_DeviceClass_ClassInstaller, DEVPROP_TYPE_STRING, ws!("Installer32")),
         pdesc_named(DEVPKEY_DeviceClass_DefaultService, DEVPROP_TYPE_STRING, ws!("Default Service")),
@@ -1072,38 +1055,55 @@ unsafe fn enum_props_subkey(
     if unsafe { open_key(hkey, subkey_path, KEY_READ, true, &mut props_key) } != ERROR_SUCCESS {
         return;
     }
-    let Some(name_buf) = HeapBuf::alloc_zero(MAX_PATH * 2) else {
-        unsafe {
-            let _ = RegCloseKey(props_key);
-        }
-        return;
-    };
-    let name = name_buf.as_mut_ptr::<u16>();
-    let mut i = 0u32;
+    let mut guid_name = [0u16; 39];
+    let mut pid_name = [0u16; 16];
+    let mut gi = 0u32;
     loop {
-        let mut len = MAX_PATH as u32;
-        if unsafe {
-            RegEnumValueW(
-                props_key,
-                i,
-                name,
-                &mut len,
-                ptr::null(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-        } != 0
-        {
+        guid_name[0] = 0;
+        if unsafe { RegEnumKeyW(props_key, gi, guid_name.as_mut_ptr(), 39) } != 0 {
             break;
         }
-        *count += 1;
-        if capacity < *count || buffer.is_null() {
-            *err = ERROR_MORE_DATA;
-        } else {
-            *err = unsafe { propkey_from_string(name, buffer.add((*count - 1) as usize)) };
+        guid_name[38] = 0;
+        let mut fmtid = Guid::ZERO;
+        if unsafe { guid_from_string(guid_name.as_ptr(), &mut fmtid) } != ERROR_SUCCESS {
+            gi += 1;
+            continue;
         }
-        i += 1;
+        let mut guid_key: *mut c_void = ptr::null_mut();
+        if unsafe { open_key(props_key, guid_name.as_ptr(), KEY_READ, true, &mut guid_key) }
+            != ERROR_SUCCESS
+        {
+            gi += 1;
+            continue;
+        }
+        let mut pi = 0u32;
+        loop {
+            pid_name[0] = 0;
+            if unsafe { RegEnumKeyW(guid_key, pi, pid_name.as_mut_ptr(), 16) } != 0 {
+                break;
+            }
+            pid_name[15] = 0;
+            let Some(pid_val) = (unsafe { parse_hex_ptr(pid_name.as_ptr()) }) else {
+                pi += 1;
+                continue;
+            };
+            *count += 1;
+            if capacity < *count || buffer.is_null() {
+                *err = ERROR_MORE_DATA;
+            } else {
+                unsafe {
+                    *buffer.add((*count - 1) as usize) = DevPropKey {
+                        fmtid,
+                        pid: pid_val,
+                    };
+                }
+            }
+            pi += 1;
+        }
+        unsafe {
+            let _ = RegCloseKey(guid_key);
+        }
+        gi += 1;
     }
     unsafe {
         let _ = RegCloseKey(props_key);
@@ -1185,7 +1185,7 @@ unsafe fn get_class_property_keys(class: &Guid, buffer: *mut DevPropKey, size: *
     let mut path = [0u16; 39];
     fmt_guid(class, &mut path, false);
     let mut hkey: *mut c_void = ptr::null_mut();
-    let err = unsafe { open_class_key(HKEY_LOCAL_MACHINE, path.as_ptr(), KEY_ALL_ACCESS, true, &mut hkey) };
+    let err = unsafe { open_class_key(HKEY_LOCAL_MACHINE, path.as_ptr(), KEY_READ, true, &mut hkey) };
     if err != ERROR_SUCCESS {
         return err;
     }
@@ -1213,6 +1213,76 @@ pub(crate) struct DeviceInterface {
 
 pub(crate) type EnumObjectsCb =
     unsafe fn(*mut c_void, *const c_void, *const u16, u32, *mut c_void) -> u32;
+
+/// Formats a device interface symbolic link as `\\?\<instance>#<class>[\<ref>]`,
+/// matching `init_device_interface` parsing and Wine's `cfgmgr32` tests.
+pub(crate) fn format_interface_symlink(
+    instance: &[u16],
+    class: &[u16],
+    refstr: &[u16],
+    out: &mut [u16],
+) -> usize {
+    fn trimmed_len(s: &[u16]) -> usize {
+        let mut n = 0usize;
+        let p = s.as_ptr();
+        while n < s.len() && unsafe { *p.add(n) } != 0 {
+            n += 1;
+        }
+        n
+    }
+    if out.is_empty() {
+        return 0;
+    }
+    let dst = out.as_mut_ptr();
+    let cap = out.len();
+    let mut pos = 0usize;
+    let push_slice = |dst: *mut u16, pos: &mut usize, s: *const u16, n: usize| {
+        let mut i = 0usize;
+        while i < n && *pos + 1 < cap {
+            unsafe { *dst.add(*pos) = *s.add(i) };
+            *pos += 1;
+            i += 1;
+        }
+    };
+    let push_ch = |dst: *mut u16, pos: &mut usize, ch: u16| {
+        if *pos + 1 < cap {
+            unsafe { *dst.add(*pos) = ch };
+            *pos += 1;
+        }
+    };
+
+    let prefix = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    push_slice(dst, &mut pos, prefix.as_ptr(), prefix.len());
+    let inst_n = trimmed_len(instance);
+    push_slice(dst, &mut pos, instance.as_ptr(), inst_n);
+    push_ch(dst, &mut pos, b'#' as u16);
+    let cls_n = trimmed_len(class);
+    push_slice(dst, &mut pos, class.as_ptr(), cls_n);
+    let mut ref_ptr = refstr.as_ptr();
+    let mut ref_n = trimmed_len(refstr);
+    if ref_n > 0 && unsafe { *ref_ptr } == b'#' as u16 {
+        ref_ptr = unsafe { ref_ptr.add(1) };
+        ref_n -= 1;
+    }
+    if ref_n > 0 {
+        push_ch(dst, &mut pos, b'\\' as u16);
+        push_slice(dst, &mut pos, ref_ptr, ref_n);
+    }
+    unsafe { *dst.add(pos) = 0 };
+    pos
+}
+
+unsafe fn enum_objects_size_w(
+    _hkey: *mut c_void,
+    _obj: *const c_void,
+    _path: *const u16,
+    path_len: u32,
+    context: *mut c_void,
+) -> u32 {
+    let total = context as *mut u32;
+    unsafe { *total = (*total).wrapping_add(path_len) };
+    ERROR_SUCCESS
+}
 
 unsafe fn enum_objects_size(
     _hkey: *mut c_void,
@@ -1357,33 +1427,26 @@ unsafe fn enum_class_device_interfaces(
     };
     let instance = scratch.as_mut_ptr::<u16>();
     let path = unsafe { instance.add(MAX_PATH) };
-    let mut err = ERROR_SUCCESS;
     let mut i = 0u32;
 
     loop {
-        if err != ERROR_SUCCESS {
-            break;
+        let enum_err =
+            unsafe { RegEnumKeyW(root, i, (*iface).name.as_mut_ptr(), MAX_PATH as u32) as u32 };
+        if enum_err == ERROR_NO_MORE_ITEMS {
+            return ERROR_SUCCESS;
         }
-        err = unsafe { RegEnumKeyW(root, i, (*iface).name.as_mut_ptr(), MAX_PATH as u32) as u32 };
-        if err != ERROR_SUCCESS {
-            break;
+        if enum_err != ERROR_SUCCESS {
+            return enum_err;
         }
         let mut iface_key: *mut c_void = ptr::null_mut();
-        err = unsafe {
-            open_key(
-                root,
-                (*iface).name.as_ptr(),
-                KEY_READ,
-                true,
-                &mut iface_key,
-            )
-        };
-        if err != ERROR_SUCCESS {
+        let open_err = unsafe { open_key(root, (*iface).name.as_ptr(), KEY_READ, true, &mut iface_key) };
+        if open_err != ERROR_SUCCESS {
             i += 1;
             continue;
         }
-        let mut val_len = (MAX_PATH * 2) as u32;
-        err = unsafe {
+        unsafe { ptr::write_bytes(instance, 0, MAX_PATH) };
+        let mut val_len = ((MAX_PATH - 1) * 2) as u32;
+        let qerr = unsafe {
             RegQueryValueExW(
                 iface_key,
                 w!("DeviceInstance"),
@@ -1393,9 +1456,10 @@ unsafe fn enum_class_device_interfaces(
                 &mut val_len,
             ) as u32
         };
-        if err == ERROR_SUCCESS
+        if qerr == ERROR_SUCCESS
             && (instance_id.is_null() || unsafe { wcsicmp_ascii(instance_id, instance) } == 0)
         {
+            unsafe { *instance.add(MAX_PATH - 1) = 0 };
             let mut tmp = unsafe { wcschr(instance, b'\\' as u16) } as *mut u16;
             while !tmp.is_null() {
                 unsafe {
@@ -1404,35 +1468,47 @@ unsafe fn enum_class_device_interfaces(
                 }
             }
             let mut j = 0u32;
-            while err == ERROR_SUCCESS {
-                err = unsafe {
+            loop {
+                let ref_err = unsafe {
                     RegEnumKeyW(iface_key, j, (*iface).refstr.as_mut_ptr(), MAX_PATH as u32) as u32
                 };
-                if err != ERROR_SUCCESS {
+                if ref_err == ERROR_NO_MORE_ITEMS {
                     break;
                 }
-                let mut pos = unsafe { wcscpy_bounded(path, MAX_PATH, w!("\\\\?\\")) };
-                pos = unsafe { wcs_append(path, MAX_PATH, pos, instance) };
-                pos = unsafe { wcs_append(path, MAX_PATH, pos, (*iface).refstr.as_ptr()) };
-                pos = unsafe { wcs_append(path, MAX_PATH, pos, (*iface).class.as_ptr()) };
+                if ref_err != ERROR_SUCCESS {
+                    j += 1;
+                    continue;
+                }
+                let inst_slice = unsafe { core::slice::from_raw_parts(instance, MAX_PATH) };
+                let cls_slice = unsafe { core::slice::from_raw_parts((*iface).class.as_ptr(), 39) };
+                let ref_slice =
+                    unsafe { core::slice::from_raw_parts((*iface).refstr.as_ptr(), MAX_PATH) };
+                let path_slice = unsafe { core::slice::from_raw_parts_mut(path, MAX_PATH) };
+                let pos = format_interface_symlink(inst_slice, cls_slice, ref_slice, path_slice);
                 if all || unsafe { device_interface_enabled(iface_key, iface) } != DEVPROP_FALSE {
-                    err = unsafe { callback(iface_key, iface as *const c_void, path, (pos + 1) as u32, context) };
+                    let cb_err = unsafe {
+                        callback(
+                            iface_key,
+                            iface as *const c_void,
+                            path,
+                            (pos + 1) as u32,
+                            context,
+                        )
+                    };
+                    if cb_err != ERROR_SUCCESS {
+                        unsafe {
+                            let _ = RegCloseKey(iface_key);
+                        }
+                        return cb_err;
+                    }
                 }
                 j += 1;
-            }
-            if err == ERROR_NO_MORE_ITEMS {
-                err = ERROR_SUCCESS;
             }
         }
         unsafe {
             let _ = RegCloseKey(iface_key);
         }
         i += 1;
-    }
-    if err == ERROR_NO_MORE_ITEMS {
-        ERROR_SUCCESS
-    } else {
-        err
     }
 }
 
@@ -1441,7 +1517,13 @@ pub(crate) unsafe fn enum_device_interfaces(
     callback: EnumObjectsCb,
     context: *mut c_void,
 ) -> u32 {
-    let root = unsafe { cache_root_key(HKEY_LOCAL_MACHINE, w!("System\\CurrentControlSet\\Control\\DeviceClasses\\"), ptr::null_mut()) };
+    let root = unsafe {
+        cache_root_key(
+            HKEY_LOCAL_MACHINE,
+            w!("System\\CurrentControlSet\\Control\\DeviceClasses\\"),
+            ptr::null_mut(),
+        )
+    };
     if root == INVALID_HKEY {
         return ERROR_FILE_NOT_FOUND;
     }
@@ -1449,34 +1531,38 @@ pub(crate) unsafe fn enum_device_interfaces(
         return ERROR_OUTOFMEMORY;
     };
     let iface = iface_buf.as_mut_ptr::<DeviceInterface>();
-    let mut err = ERROR_SUCCESS;
     let mut i = 0u32;
-    while err == ERROR_SUCCESS {
-        err = unsafe { RegEnumKeyW(root, i, (*iface).class.as_mut_ptr(), 39) as u32 };
-        if err != ERROR_SUCCESS {
-            break;
+    loop {
+        let enum_err = unsafe { RegEnumKeyW(root, i, (*iface).class.as_mut_ptr(), 39) as u32 };
+        if enum_err == ERROR_NO_MORE_ITEMS {
+            return ERROR_SUCCESS;
         }
-        err = unsafe { guid_from_string((*iface).class.as_ptr(), &mut (*iface).class_guid) };
-        if err != ERROR_SUCCESS {
+        if enum_err != ERROR_SUCCESS {
+            return enum_err;
+        }
+        if unsafe { guid_from_string((*iface).class.as_ptr(), &mut (*iface).class_guid) }
+            != ERROR_SUCCESS
+        {
             i += 1;
             continue;
         }
         let mut class_key: *mut c_void = ptr::null_mut();
-        err = unsafe { open_key(root, (*iface).class.as_ptr(), KEY_READ, true, &mut class_key) };
-        if err != ERROR_SUCCESS {
+        if unsafe { open_key(root, (*iface).class.as_ptr(), KEY_READ, true, &mut class_key) }
+            != ERROR_SUCCESS
+        {
             i += 1;
             continue;
         }
-        err = unsafe { enum_class_device_interfaces(class_key, iface, ptr::null(), all, callback, context) };
+        let err = unsafe {
+            enum_class_device_interfaces(class_key, iface, ptr::null(), all, callback, context)
+        };
         unsafe {
             let _ = RegCloseKey(class_key);
         }
+        if err != ERROR_SUCCESS {
+            return err;
+        }
         i += 1;
-    }
-    if err == ERROR_NO_MORE_ITEMS {
-        ERROR_SUCCESS
-    } else {
-        err
     }
 }
 
@@ -1624,7 +1710,7 @@ unsafe fn get_device_interface_property_keys(
     size: *mut u32,
 ) -> u32 {
     let mut hkey: *mut c_void = ptr::null_mut();
-    let err = unsafe { open_device_interface_key(iface, KEY_ALL_ACCESS, true, &mut hkey) };
+    let err = unsafe { open_device_interface_key(iface, KEY_READ, true, &mut hkey) };
     if err != ERROR_SUCCESS {
         return err;
     }
@@ -1698,7 +1784,12 @@ unsafe fn open_device_key(
 
 unsafe fn query_device_property(hkey: *mut c_void, dev: *const Device, prop: &mut Property) -> u32 {
     if unsafe { key_eq(&DEVPKEY_Device_InstanceId, &prop.key) } {
-        return unsafe { return_property_string(prop, (*dev).instance.as_ptr()) };
+        let Some(path_buf) = HeapBuf::alloc_zero(MAX_PATH * 2) else {
+            return ERROR_OUTOFMEMORY;
+        };
+        let path = path_buf.as_mut_ptr::<u16>();
+        let _ = unsafe { format_device_path(dev, path, MAX_PATH) };
+        return unsafe { return_property_string(prop, path) };
     }
     let table = unsafe { get_device_properties() };
     let mut i = 0usize;
@@ -1786,11 +1877,7 @@ unsafe fn get_device_strings(
     if err != ERROR_SUCCESS {
         return err;
     }
-    let err = unsafe { get_device_property(HKEY_LOCAL_MACHINE, dev, &mut prop) };
-    if err == ERROR_SUCCESS {
-        unsafe { *size = (*size).wrapping_mul(3) };
-    }
-    err
+    unsafe { get_device_property(HKEY_LOCAL_MACHINE, dev, &mut prop) }
 }
 
 unsafe fn matches_device_property(
@@ -1816,7 +1903,7 @@ unsafe fn matches_device_property(
     }
     let err = unsafe { query_device_property(hkey, dev, &mut prop) };
     if err != ERROR_SUCCESS {
-        return if err == ERROR_FILE_NOT_FOUND {
+        return if err == ERROR_FILE_NOT_FOUND || err == ERROR_NOT_FOUND {
             ERROR_NO_MATCH
         } else {
             err
@@ -2542,13 +2629,24 @@ pub unsafe extern "system" fn CM_Get_Class_Property_Keys(
     unsafe { CM_Get_Class_Property_Keys_Ex(class, keys, count, flags, ptr::null_mut()) }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn CM_Get_Device_Interface_List_Size_ExW(
+/// Converts a `REG_MULTI_SZ` byte size into UTF-16 code unit count.
+#[inline]
+pub(crate) fn relations_byte_size_to_wchars(size_bytes: u32) -> u32 {
+    size_bytes.div_ceil(2)
+}
+
+/// Converts a UTF-16 code unit buffer capacity into `cbData` bytes.
+#[inline]
+pub(crate) fn relations_wchars_to_bytes(len: u32) -> Option<u32> {
+    len.checked_mul(2)
+}
+
+unsafe fn get_device_interface_list_size_common(
     len: *mut u32,
     class: *mut Guid,
     instance_id: *const u16,
     flags: u32,
-    _machine: *mut c_void,
+    ansi: bool,
 ) -> u32 {
     if class.is_null() {
         return CR_FAILURE;
@@ -2561,9 +2659,19 @@ pub unsafe extern "system" fn CM_Get_Device_Interface_List_Size_ExW(
     }
     unsafe { *len = 0 };
     let all = flags == CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES;
-    map_error(unsafe {
-        enum_device_interface_list(&*class, instance_id, all, enum_objects_size, len as *mut c_void)
-    })
+    let cb: EnumObjectsCb = if ansi { enum_objects_size } else { enum_objects_size_w };
+    map_error(unsafe { enum_device_interface_list(&*class, instance_id, all, cb, len as *mut c_void) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CM_Get_Device_Interface_List_Size_ExW(
+    len: *mut u32,
+    class: *mut Guid,
+    instance_id: *const u16,
+    flags: u32,
+    _machine: *mut c_void,
+) -> u32 {
+    unsafe { get_device_interface_list_size_common(len, class, instance_id, flags, false) }
 }
 
 #[unsafe(no_mangle)]
@@ -2572,11 +2680,11 @@ pub unsafe extern "system" fn CM_Get_Device_Interface_List_Size_ExA(
     class: *mut Guid,
     instance_id_a: *const u8,
     flags: u32,
-    machine: *mut c_void,
+    _machine: *mut c_void,
 ) -> u32 {
     if instance_id_a.is_null() {
         return unsafe {
-            CM_Get_Device_Interface_List_Size_ExW(len, class, ptr::null(), flags, machine)
+            get_device_interface_list_size_common(len, class, ptr::null(), flags, true)
         };
     }
     let Some(buf) = HeapBuf::alloc_zero(MAX_PATH * 2) else {
@@ -2585,7 +2693,7 @@ pub unsafe extern "system" fn CM_Get_Device_Interface_List_Size_ExA(
     let bw = buf.as_mut_ptr::<u16>();
     unsafe {
         ansi_to_wide_buf(instance_id_a, bw, MAX_PATH);
-        CM_Get_Device_Interface_List_Size_ExW(len, class, bw, flags, machine)
+        get_device_interface_list_size_common(len, class, bw, flags, true)
     }
 }
 
@@ -2755,8 +2863,16 @@ pub unsafe extern "system" fn CM_Open_Device_Interface_Key_ExW(
     if flags != 0 {
         return CR_INVALID_FLAG;
     }
+    let open = disposition == REG_DISPOSITION_OPEN_EXISTING;
+    let parent_access = if open {
+        KEY_READ
+    } else {
+        KEY_READ | KEY_CREATE_SUB_KEY
+    };
     let mut iface_key: *mut c_void = ptr::null_mut();
-    if unsafe { open_device_interface_key(iface, KEY_ALL_ACCESS, true, &mut iface_key) } != ERROR_SUCCESS {
+    if unsafe { open_device_interface_key(iface, parent_access, true, &mut iface_key) }
+        != ERROR_SUCCESS
+    {
         return CR_NO_SUCH_DEVICE_INTERFACE;
     }
     let Some(path_buf) = HeapBuf::alloc_zero(MAX_PATH * 2) else {
@@ -2770,7 +2886,6 @@ pub unsafe extern "system" fn CM_Open_Device_Interface_Key_ExW(
     unsafe {
         let _ = wcs_append(path, MAX_PATH, pos, w!("\\Device Parameters"));
     }
-    let open = disposition == REG_DISPOSITION_OPEN_EXISTING;
     let err = unsafe { open_key(iface_key, path, access, open, hkey) };
     unsafe {
         let _ = RegCloseKey(iface_key);
@@ -2930,12 +3045,11 @@ pub extern "system" fn CM_Get_Device_Interface_AliasA(
     CR_FAILURE
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn CM_Get_Device_ID_List_Size_ExW(
+unsafe fn get_device_id_list_size_common(
     len: *mut u32,
     mut filter: *const u16,
     mut flags: u32,
-    _machine: *mut c_void,
+    ansi: bool,
 ) -> u32 {
     if len.is_null() {
         return CR_INVALID_POINTER;
@@ -2957,34 +3071,60 @@ pub unsafe extern "system" fn CM_Get_Device_ID_List_Size_ExW(
     if flags == 0 {
         filter = ptr::null();
     }
-    let err = match flags {
+    let size_cb: EnumObjectsCb = if ansi { enum_objects_size } else { enum_objects_size_w };
+    let mut is_relations = false;
+    let mut size_bytes = 0u32;
+    let mut err = match flags {
         0 | CM_GETIDLIST_FILTER_ENUMERATOR => unsafe {
-            enum_devices(filter, ptr::null(), ptr::null(), enum_objects_size, len as *mut c_void)
+            enum_devices(filter, ptr::null(), ptr::null(), size_cb, len as *mut c_void)
         },
         CM_GETIDLIST_FILTER_CLASS => unsafe {
-            enum_devices(ptr::null(), &DEVPKEY_Device_ClassGuid, filter, enum_objects_size, len as *mut c_void)
+            enum_devices(ptr::null(), &DEVPKEY_Device_ClassGuid, filter, size_cb, len as *mut c_void)
         },
         CM_GETIDLIST_FILTER_SERVICE => unsafe {
-            enum_devices(ptr::null(), &DEVPKEY_Device_Service, filter, enum_objects_size, len as *mut c_void)
+            enum_devices(ptr::null(), &DEVPKEY_Device_Service, filter, size_cb, len as *mut c_void)
         },
-        CM_GETIDLIST_FILTER_BUSRELATIONS => unsafe {
-            get_device_strings(filter, &DEVPKEY_Device_BusRelations, len, ptr::null_mut())
-        },
-        CM_GETIDLIST_FILTER_TRANSPORTRELATIONS => unsafe {
-            get_device_strings(filter, &DEVPKEY_Device_TransportRelations, len, ptr::null_mut())
-        },
-        CM_GETIDLIST_FILTER_EJECTRELATIONS => unsafe {
-            get_device_strings(filter, &DEVPKEY_Device_EjectionRelations, len, ptr::null_mut())
-        },
-        CM_GETIDLIST_FILTER_POWERRELATIONS => unsafe {
-            get_device_strings(filter, &DEVPKEY_Device_PowerRelations, len, ptr::null_mut())
-        },
-        CM_GETIDLIST_FILTER_REMOVALRELATIONS => unsafe {
-            get_device_strings(filter, &DEVPKEY_Device_RemovalRelations, len, ptr::null_mut())
-        },
+        CM_GETIDLIST_FILTER_BUSRELATIONS => {
+            is_relations = true;
+            unsafe { get_device_strings(filter, &DEVPKEY_Device_BusRelations, &mut size_bytes, ptr::null_mut()) }
+        }
+        CM_GETIDLIST_FILTER_TRANSPORTRELATIONS => {
+            is_relations = true;
+            unsafe { get_device_strings(filter, &DEVPKEY_Device_TransportRelations, &mut size_bytes, ptr::null_mut()) }
+        }
+        CM_GETIDLIST_FILTER_EJECTRELATIONS => {
+            is_relations = true;
+            unsafe { get_device_strings(filter, &DEVPKEY_Device_EjectionRelations, &mut size_bytes, ptr::null_mut()) }
+        }
+        CM_GETIDLIST_FILTER_POWERRELATIONS => {
+            is_relations = true;
+            unsafe { get_device_strings(filter, &DEVPKEY_Device_PowerRelations, &mut size_bytes, ptr::null_mut()) }
+        }
+        CM_GETIDLIST_FILTER_REMOVALRELATIONS => {
+            is_relations = true;
+            unsafe { get_device_strings(filter, &DEVPKEY_Device_RemovalRelations, &mut size_bytes, ptr::null_mut()) }
+        }
         _ => return CR_INVALID_FLAG,
     };
+    if is_relations {
+        if err == ERROR_MORE_DATA {
+            err = ERROR_SUCCESS;
+        }
+        if err == ERROR_SUCCESS {
+            unsafe { *len = relations_byte_size_to_wchars(size_bytes) };
+        }
+    }
     map_error(err)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CM_Get_Device_ID_List_Size_ExW(
+    len: *mut u32,
+    filter: *const u16,
+    flags: u32,
+    _machine: *mut c_void,
+) -> u32 {
+    unsafe { get_device_id_list_size_common(len, filter, flags, false) }
 }
 
 #[unsafe(no_mangle)]
@@ -2992,10 +3132,10 @@ pub unsafe extern "system" fn CM_Get_Device_ID_List_Size_ExA(
     len: *mut u32,
     filter_a: *const u8,
     flags: u32,
-    machine: *mut c_void,
+    _machine: *mut c_void,
 ) -> u32 {
     if filter_a.is_null() {
-        return unsafe { CM_Get_Device_ID_List_Size_ExW(len, ptr::null(), flags, machine) };
+        return unsafe { get_device_id_list_size_common(len, ptr::null(), flags, true) };
     }
     let Some(buf) = HeapBuf::alloc_zero(MAX_PATH * 2) else {
         return CR_OUT_OF_MEMORY;
@@ -3003,7 +3143,7 @@ pub unsafe extern "system" fn CM_Get_Device_ID_List_Size_ExA(
     let fw = buf.as_mut_ptr::<u16>();
     unsafe {
         ansi_to_wide_buf(filter_a, fw, MAX_PATH);
-        CM_Get_Device_ID_List_Size_ExW(len, fw, flags, machine)
+        get_device_id_list_size_common(len, fw, flags, true)
     }
 }
 
@@ -3029,7 +3169,7 @@ pub unsafe extern "system" fn CM_Get_Device_ID_List_SizeA(
 pub unsafe extern "system" fn CM_Get_Device_ID_List_ExW(
     mut filter: *const u16,
     buffer: *mut u16,
-    mut len: u32,
+    len: u32,
     mut flags: u32,
     _machine: *mut c_void,
 ) -> u32 {
@@ -3059,32 +3199,32 @@ pub unsafe extern "system" fn CM_Get_Device_ID_List_ExW(
         used: 0,
     };
     let ctx = &mut params as *mut EnumObjectsAppendParams as *mut c_void;
-    let err = match flags {
-        0 | CM_GETIDLIST_FILTER_ENUMERATOR => unsafe {
-            enum_devices(filter, ptr::null(), ptr::null(), enum_objects_append, ctx)
-        },
-        CM_GETIDLIST_FILTER_CLASS => unsafe {
-            enum_devices(ptr::null(), &DEVPKEY_Device_ClassGuid, filter, enum_objects_append, ctx)
-        },
-        CM_GETIDLIST_FILTER_SERVICE => unsafe {
-            enum_devices(ptr::null(), &DEVPKEY_Device_Service, filter, enum_objects_append, ctx)
-        },
-        CM_GETIDLIST_FILTER_BUSRELATIONS => unsafe {
-            get_device_strings(filter, &DEVPKEY_Device_BusRelations, &mut len, buffer)
-        },
-        CM_GETIDLIST_FILTER_TRANSPORTRELATIONS => unsafe {
-            get_device_strings(filter, &DEVPKEY_Device_TransportRelations, &mut len, buffer)
-        },
-        CM_GETIDLIST_FILTER_EJECTRELATIONS => unsafe {
-            get_device_strings(filter, &DEVPKEY_Device_EjectionRelations, &mut len, buffer)
-        },
-        CM_GETIDLIST_FILTER_POWERRELATIONS => unsafe {
-            get_device_strings(filter, &DEVPKEY_Device_PowerRelations, &mut len, buffer)
-        },
-        CM_GETIDLIST_FILTER_REMOVALRELATIONS => unsafe {
-            get_device_strings(filter, &DEVPKEY_Device_RemovalRelations, &mut len, buffer)
-        },
-        _ => return CR_INVALID_FLAG,
+    let rel_key = match flags {
+        CM_GETIDLIST_FILTER_BUSRELATIONS => Some(&DEVPKEY_Device_BusRelations),
+        CM_GETIDLIST_FILTER_TRANSPORTRELATIONS => Some(&DEVPKEY_Device_TransportRelations),
+        CM_GETIDLIST_FILTER_EJECTRELATIONS => Some(&DEVPKEY_Device_EjectionRelations),
+        CM_GETIDLIST_FILTER_POWERRELATIONS => Some(&DEVPKEY_Device_PowerRelations),
+        CM_GETIDLIST_FILTER_REMOVALRELATIONS => Some(&DEVPKEY_Device_RemovalRelations),
+        _ => None,
+    };
+    let err = if let Some(key) = rel_key {
+        let Some(mut size_bytes) = relations_wchars_to_bytes(len) else {
+            return CR_OUT_OF_MEMORY;
+        };
+        unsafe { get_device_strings(filter, key, &mut size_bytes, buffer) }
+    } else {
+        match flags {
+            0 | CM_GETIDLIST_FILTER_ENUMERATOR => unsafe {
+                enum_devices(filter, ptr::null(), ptr::null(), enum_objects_append, ctx)
+            },
+            CM_GETIDLIST_FILTER_CLASS => unsafe {
+                enum_devices(ptr::null(), &DEVPKEY_Device_ClassGuid, filter, enum_objects_append, ctx)
+            },
+            CM_GETIDLIST_FILTER_SERVICE => unsafe {
+                enum_devices(ptr::null(), &DEVPKEY_Device_Service, filter, enum_objects_append, ctx)
+            },
+            _ => return CR_INVALID_FLAG,
+        }
     };
     map_error(err)
 }
@@ -3201,7 +3341,7 @@ pub unsafe extern "system" fn CM_Locate_DevNode_ExW(
         return CR_SUCCESS;
     }
     let mut hkey: *mut c_void = ptr::null_mut();
-    let err = unsafe { open_device_key(HKEY_LOCAL_MACHINE, dev, KEY_ALL_ACCESS, true, &mut hkey) };
+    let err = unsafe { open_device_key(HKEY_LOCAL_MACHINE, dev, KEY_READ, true, &mut hkey) };
     if err != ERROR_SUCCESS {
         return map_error_node(err);
     }
@@ -3270,7 +3410,7 @@ pub unsafe extern "system" fn CM_Get_Parent_Ex(
         return CR_INVALID_DEVNODE;
     }
     let mut prop_type = 0u32;
-    let mut size = (MAX_DEVICE_ID_LEN * 2) as u32;
+    let mut size = ((MAX_DEVICE_ID_LEN - 1) * 2) as u32;
     let mut prop = Property::zero();
     unsafe {
         let _ = init_property(
@@ -3285,6 +3425,7 @@ pub unsafe extern "system" fn CM_Get_Parent_Ex(
     if unsafe { get_device_property(HKEY_LOCAL_MACHINE, dev, &mut prop) } != ERROR_SUCCESS {
         return CR_NO_SUCH_DEVNODE;
     }
+    unsafe { *parent_id.add(MAX_DEVICE_ID_LEN - 1) = 0 };
     unsafe { CM_Locate_DevNodeW(parent, parent_id, 0) }
 }
 
@@ -3348,14 +3489,12 @@ pub unsafe extern "system" fn CM_Get_Device_ID_ExW(
         return CR_INVALID_DEVNODE;
     }
     let path_len = unsafe { format_device_path(dev, path, MAX_PATH) };
-    if path_len > len as usize {
+    if len == 0 || path_len >= len as usize {
         return CR_BUFFER_SMALL;
     }
     unsafe {
         ptr::copy_nonoverlapping(path, buffer, path_len);
-        if path_len < len as usize {
-            *buffer.add(path_len) = 0;
-        }
+        *buffer.add(path_len) = 0;
     }
     CR_SUCCESS
 }
@@ -3465,11 +3604,11 @@ pub unsafe extern "system" fn CM_Open_DevNode_Key_Ex(
         };
         let driver = drv_buf.as_mut_ptr::<u16>();
         let mut dev_key: *mut c_void = ptr::null_mut();
-        let mut err = unsafe { open_device_key(HKEY_LOCAL_MACHINE, dev, access, open, &mut dev_key) };
+        let mut err = unsafe { open_device_key(HKEY_LOCAL_MACHINE, dev, KEY_READ, true, &mut dev_key) };
         if err != ERROR_SUCCESS {
             return map_error(err);
         }
-        let mut len = (MAX_PATH * 2) as u32;
+        let mut len = ((MAX_PATH - 1) * 2) as u32;
         if unsafe {
             RegQueryValueExW(
                 dev_key,
@@ -3482,6 +3621,8 @@ pub unsafe extern "system" fn CM_Open_DevNode_Key_Ex(
         } != 0
         {
             err = ERROR_NOT_FOUND;
+        } else {
+            unsafe { *driver.add(MAX_PATH - 1) = 0 };
         }
         unsafe {
             let _ = RegCloseKey(dev_key);
@@ -3495,8 +3636,13 @@ pub unsafe extern "system" fn CM_Open_DevNode_Key_Ex(
     if root != HKEY_LOCAL_MACHINE {
         return map_error(unsafe { open_device_key(root, dev, access, open, hkey) });
     }
+    let parent_access = if open {
+        KEY_READ
+    } else {
+        KEY_READ | KEY_CREATE_SUB_KEY
+    };
     let mut dev_key: *mut c_void = ptr::null_mut();
-    let err = unsafe { open_device_key(root, dev, access, open, &mut dev_key) };
+    let err = unsafe { open_device_key(root, dev, parent_access, true, &mut dev_key) };
     if err != ERROR_SUCCESS {
         return map_error(err);
     }
@@ -3666,7 +3812,7 @@ pub unsafe extern "system" fn CM_Get_DevNode_Property_Keys_Ex(
         unsafe { *count = 0 };
     }
     if err == ERROR_FILE_NOT_FOUND {
-        return CR_NO_SUCH_DEVICE_INTERFACE;
+        return CR_NO_SUCH_DEVNODE;
     }
     map_error(err)
 }

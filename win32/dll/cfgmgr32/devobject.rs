@@ -1,29 +1,30 @@
 //! DevObject query APIs ported from Wine's `dlls/cfgmgr32/devobject.c`.
 
+use core::cmp::Ordering as CmpOrdering;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use core::ptr;
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
-use crate::notification::CM_Register_Notification;
-use crate::notification::CM_Unregister_Notification;
+use crate::notification::{CM_Register_Notification, CM_Unregister_Notification};
 use crate::pnp::{
-    DEVPKEY_DeviceInterface_Enabled, DeviceInterface, Property, copy_device_interface_property_keys_raw,
-    enum_device_interfaces, init_device_interface, init_property, open_device_interface_key,
-    query_device_interface_property,
+    DEVPKEY_DeviceInterface_Enabled, DeviceInterface, Property,
+    copy_device_interface_property_keys_raw, enum_device_interfaces, init_device_interface,
+    init_property, open_device_interface_key, query_device_interface_property,
 };
 use crate::{
-    CR_SUCCESS, CmNotifyEventData, CmNotifyFilter, DEVPROP_MASK_TYPE, DEVPROP_MASK_TYPEMOD,
-    DEVPROP_TRUE, DEVPROP_FALSE, DEVPROP_TYPEMOD_ARRAY, DEVPROP_TYPEMOD_LIST, DEVPROP_TYPE_BOOLEAN,
-    DEVPROP_TYPE_EMPTY, DEVPROP_TYPE_GUID, DEVPROP_TYPE_NTSTATUS, DEVPROP_TYPE_NULL,
+    CR_SUCCESS, CloseHandle, CmNotifyEventData, CmNotifyFilter, CreateEventW, DEVPROP_FALSE,
+    DEVPROP_MASK_TYPE, DEVPROP_MASK_TYPEMOD, DEVPROP_TRUE, DEVPROP_TYPEMOD_ARRAY,
+    DEVPROP_TYPEMOD_LIST, DEVPROP_TYPE_BOOLEAN, DEVPROP_TYPE_EMPTY, DEVPROP_TYPE_FILETIME,
+    DEVPROP_TYPE_GUID, DEVPROP_TYPE_INT32, DEVPROP_TYPE_NTSTATUS, DEVPROP_TYPE_NULL,
     DEVPROP_TYPE_SECURITY_DESCRIPTOR, DEVPROP_TYPE_SECURITY_DESCRIPTOR_STRING, DEVPROP_TYPE_STRING,
-    DEVPROP_TYPE_STRING_INDIRECT, DevObject, DevPropCompKey, DevPropFilterExpression, DevPropKey,
-    DevProperty, DevQueryParameter, DevQueryResultActionData, ERROR_CANCELLED,
-    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_OUTOFMEMORY, ERROR_SUCCESS, E_INVALIDARG,
-    E_OUTOFMEMORY, HeapBuf, INFINITE, INVALID_HANDLE_VALUE, KEY_ALL_ACCESS, S_OK, SpinLock,
-    TrySubmitThreadpoolCallback, WaitForSingleObject, CloseHandle, CreateEventW, RegCloseKey,
-    SetEvent, GetLastError, heap_alloc_zero, heap_free, heap_realloc_zero, hresult_from_win32,
-    mem_cmp, wcscmp, wcsdup, wcsicmp_ascii,
+    DEVPROP_TYPE_STRING_INDIRECT, DEVPROP_TYPE_UINT32, DEVPROP_TYPE_UINT64, DevObject,
+    DevPropCompKey, DevPropFilterExpression, DevPropKey, DevProperty, DevQueryParameter,
+    DevQueryResultActionData, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA,
+    ERROR_OUTOFMEMORY, ERROR_SUCCESS, E_INVALIDARG, E_OUTOFMEMORY, GetCurrentThreadId,
+    GetLastError, HeapBuf, INFINITE, INVALID_HANDLE_VALUE, KEY_READ, RegCloseKey, S_OK, SetEvent,
+    SpinLock, TrySubmitThreadpoolCallback, WaitForSingleObject, heap_alloc_zero, heap_free,
+    heap_realloc_zero, hresult_from_win32, mem_cmp, wcscmp, wcsdup, wcsicmp_ascii,
 };
 
 const DEV_OBJECT_TYPE_UNKNOWN: u32 = 0;
@@ -50,15 +51,25 @@ const CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE: u32 = 0;
 const CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL: u32 = 0;
 const CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL: u32 = 1;
 
-const DEVPROP_OPERATOR_MODIFIER_NOT: u32 = 0x0001_0000;
-const DEVPROP_OPERATOR_MODIFIER_IGNORE_CASE: u32 = 0x0002_0000;
-const DEVPROP_OPERATOR_NONE: u32 = 0x0000_0000;
-const DEVPROP_OPERATOR_EXISTS: u32 = 0x0000_0001;
-const DEVPROP_OPERATOR_EQUALS: u32 = 0x0000_0002;
-const DEVPROP_OPERATOR_GREATER_THAN: u32 = 0x0000_0003;
-const DEVPROP_OPERATOR_LESS_THAN: u32 = 0x0000_0004;
-const DEVPROP_OPERATOR_GREATER_THAN_EQUALS: u32 = 0x0000_0005;
-const DEVPROP_OPERATOR_LESS_THAN_EQUALS: u32 = 0x0000_0006;
+const DEVPROP_TYPE_SBYTE: u32 = 0x02;
+const DEVPROP_TYPE_BYTE: u32 = 0x03;
+const DEVPROP_TYPE_INT16: u32 = 0x04;
+const DEVPROP_TYPE_UINT16: u32 = 0x05;
+const DEVPROP_TYPE_INT64: u32 = 0x08;
+const DEVPROP_TYPE_FLOAT: u32 = 0x0a;
+const DEVPROP_TYPE_DOUBLE: u32 = 0x0b;
+const DEVPROP_TYPE_DEVPROPTYPE: u32 = 0x16;
+const DEVPROP_TYPE_ERROR: u32 = 0x17;
+
+pub(crate) const DEVPROP_OPERATOR_MODIFIER_NOT: u32 = 0x0001_0000;
+pub(crate) const DEVPROP_OPERATOR_MODIFIER_IGNORE_CASE: u32 = 0x0002_0000;
+pub(crate) const DEVPROP_OPERATOR_NONE: u32 = 0x0000_0000;
+pub(crate) const DEVPROP_OPERATOR_EXISTS: u32 = 0x0000_0001;
+pub(crate) const DEVPROP_OPERATOR_EQUALS: u32 = 0x0000_0002;
+pub(crate) const DEVPROP_OPERATOR_GREATER_THAN: u32 = 0x0000_0003;
+pub(crate) const DEVPROP_OPERATOR_LESS_THAN: u32 = 0x0000_0004;
+pub(crate) const DEVPROP_OPERATOR_GREATER_THAN_EQUALS: u32 = 0x0000_0005;
+pub(crate) const DEVPROP_OPERATOR_LESS_THAN_EQUALS: u32 = 0x0000_0006;
 const DEVPROP_OPERATOR_CONTAINS: u32 = 0x0000_000b;
 const DEVPROP_OPERATOR_LIST_CONTAINS: u32 = 0x0000_1000;
 const DEVPROP_OPERATOR_LIST_ELEMENT_BEGINS_WITH: u32 = 0x0000_2000;
@@ -110,9 +121,7 @@ unsafe fn sort_devproperties(props: *mut DevProperty, len: usize) {
     while i < len {
         let cur = unsafe { *props.add(i) };
         let mut j = i;
-        while j > 0
-            && unsafe { comp_key_cmp(&(*props.add(j - 1)).comp_key, &cur.comp_key) } > 0
-        {
+        while j > 0 && unsafe { comp_key_cmp(&(*props.add(j - 1)).comp_key, &cur.comp_key) } > 0 {
             unsafe { *props.add(j) = *props.add(j - 1) };
             j -= 1;
         }
@@ -163,22 +172,22 @@ pub(crate) fn devprop_type_validate(prop_type: u32, buf_size: u32) -> bool {
         return false;
     }
     let elem_size = match base {
-        0x02 | 0x03 => 1u32,  // SBYTE, BYTE
-        0x04 | 0x05 => 2,     // INT16, UINT16
-        0x06 | 0x07 => 4,     // INT32, UINT32
-        0x08 | 0x09 => 8,     // INT64, UINT64
-        0x0a => 4,            // FLOAT
-        0x0b => 8,            // DOUBLE
-        0x0c => 16,           // DECIMAL
-        0x0d => 16,           // GUID
-        0x0e => 8,            // CURRENCY
-        0x0f => 8,            // DATE
-        0x10 => 8,            // FILETIME
-        0x11 => 1,            // BOOLEAN
-        0x15 => 20,           // DEVPROPKEY
-        0x16 => 4,            // DEVPROPTYPE
-        0x17 => 4,            // ERROR
-        0x18 => 4,            // NTSTATUS
+        0x02 | 0x03 => 1u32,
+        0x04 | 0x05 => 2,
+        0x06 | 0x07 => 4,
+        0x08 | 0x09 => 8,
+        0x0a => 4,
+        0x0b => 8,
+        0x0c => 16,
+        0x0d => 16,
+        0x0e => 8,
+        0x0f => 8,
+        0x10 => 8,
+        0x11 => 1,
+        0x15 => 20,
+        0x16 => 4,
+        0x17 => 4,
+        0x18 => 4,
         _ => return false,
     };
     if modifier == DEVPROP_TYPEMOD_ARRAY {
@@ -278,7 +287,73 @@ unsafe fn devprop_filters_validate(
     true
 }
 
-unsafe fn devprop_filter_eval_compare(
+#[inline]
+unsafe fn read_le_u16(p: *const u8) -> u16 {
+    let mut b = [0u8; 2];
+    unsafe { ptr::copy_nonoverlapping(p, b.as_mut_ptr(), 2) };
+    u16::from_le_bytes(b)
+}
+
+#[inline]
+unsafe fn read_le_u32(p: *const u8) -> u32 {
+    let mut b = [0u8; 4];
+    unsafe { ptr::copy_nonoverlapping(p, b.as_mut_ptr(), 4) };
+    u32::from_le_bytes(b)
+}
+
+#[inline]
+unsafe fn read_le_u64(p: *const u8) -> u64 {
+    let mut b = [0u8; 8];
+    unsafe { ptr::copy_nonoverlapping(p, b.as_mut_ptr(), 8) };
+    u64::from_le_bytes(b)
+}
+
+unsafe fn compare_devprop_order(
+    prop_type: u32,
+    a: *const u8,
+    b: *const u8,
+    size: usize,
+    ignore_case: bool,
+) -> Option<CmpOrdering> {
+    unsafe {
+        match prop_type {
+            DEVPROP_TYPE_STRING => {
+                let c = if ignore_case {
+                    wcsicmp_ascii(a as *const u16, b as *const u16)
+                } else {
+                    wcscmp(a as *const u16, b as *const u16)
+                };
+                Some(c.cmp(&0))
+            }
+            DEVPROP_TYPE_SBYTE if size == 1 => Some((*a as i8).cmp(&(*b as i8))),
+            DEVPROP_TYPE_BYTE if size == 1 => Some((*a).cmp(&*b)),
+            DEVPROP_TYPE_BOOLEAN if size == 1 => Some((*a != 0).cmp(&(*b != 0))),
+            DEVPROP_TYPE_INT16 if size == 2 => Some((read_le_u16(a) as i16).cmp(&(read_le_u16(b) as i16))),
+            DEVPROP_TYPE_UINT16 if size == 2 => Some(read_le_u16(a).cmp(&read_le_u16(b))),
+            DEVPROP_TYPE_INT32 | DEVPROP_TYPE_NTSTATUS if size == 4 => {
+                Some((read_le_u32(a) as i32).cmp(&(read_le_u32(b) as i32)))
+            }
+            DEVPROP_TYPE_UINT32 | DEVPROP_TYPE_DEVPROPTYPE | DEVPROP_TYPE_ERROR if size == 4 => {
+                Some(read_le_u32(a).cmp(&read_le_u32(b)))
+            }
+            DEVPROP_TYPE_INT64 if size == 8 => {
+                Some((read_le_u64(a) as i64).cmp(&(read_le_u64(b) as i64)))
+            }
+            DEVPROP_TYPE_UINT64 | DEVPROP_TYPE_FILETIME if size == 8 => {
+                Some(read_le_u64(a).cmp(&read_le_u64(b)))
+            }
+            DEVPROP_TYPE_FLOAT if size == 4 => {
+                f32::from_bits(read_le_u32(a)).partial_cmp(&f32::from_bits(read_le_u32(b)))
+            }
+            DEVPROP_TYPE_DOUBLE if size == 8 => {
+                f64::from_bits(read_le_u64(a)).partial_cmp(&f64::from_bits(read_le_u64(b)))
+            }
+            _ => Some(mem_cmp(a, b, size).cmp(&0)),
+        }
+    }
+}
+
+pub(crate) unsafe fn devprop_filter_eval_compare(
     props: *const DevProperty,
     props_len: usize,
     filter: *const DevPropFilterExpression,
@@ -286,6 +361,7 @@ unsafe fn devprop_filter_eval_compare(
     let cmp_prop = unsafe { &(*filter).property };
     let op = unsafe { (*filter).operator };
     let eval = op & DEVPROP_OPERATOR_MASK_EVAL;
+    let ignore_case = (op & DEVPROP_OPERATOR_MODIFIER_IGNORE_CASE) != 0;
     let mut ret = false;
 
     match eval {
@@ -294,46 +370,35 @@ unsafe fn devprop_filter_eval_compare(
             ret = !prop.is_null() && unsafe { (*prop).prop_type } != DEVPROP_TYPE_EMPTY;
         }
         DEVPROP_OPERATOR_EQUALS
-        | DEVPROP_OPERATOR_LESS_THAN
         | DEVPROP_OPERATOR_GREATER_THAN
-        | DEVPROP_OPERATOR_LESS_THAN_EQUALS
-        | DEVPROP_OPERATOR_GREATER_THAN_EQUALS => {
+        | DEVPROP_OPERATOR_LESS_THAN
+        | DEVPROP_OPERATOR_GREATER_THAN_EQUALS
+        | DEVPROP_OPERATOR_LESS_THAN_EQUALS => {
             let prop = unsafe { bsearch_devproperty(&cmp_prop.comp_key, props, props_len) };
             if !prop.is_null()
                 && unsafe { (*prop).prop_type } == cmp_prop.prop_type
                 && unsafe { (*prop).buffer_size } == cmp_prop.buffer_size
             {
-                let cmp = unsafe {
-                    match (*prop).prop_type {
-                        DEVPROP_TYPE_STRING => {
-                            if (op & DEVPROP_OPERATOR_MODIFIER_IGNORE_CASE) != 0 {
-                                wcsicmp_ascii(
-                                    (*prop).buffer as *const u16,
-                                    cmp_prop.buffer as *const u16,
-                                )
-                            } else {
-                                wcscmp(
-                                    (*prop).buffer as *const u16,
-                                    cmp_prop.buffer as *const u16,
-                                )
-                            }
-                        }
-                        DEVPROP_TYPE_GUID if (op & DEVPROP_OPERATOR_EQUALS) == 0 => {
-                            return (op & DEVPROP_OPERATOR_MODIFIER_NOT) != 0;
-                        }
-                        _ => mem_cmp(
-                            (*prop).buffer as *const u8,
-                            cmp_prop.buffer as *const u8,
-                            (*prop).buffer_size as usize,
-                        ),
+                let a = unsafe { (*prop).buffer as *const u8 };
+                let b = cmp_prop.buffer as *const u8;
+                let size = unsafe { (*prop).buffer_size as usize };
+                if unsafe { (*prop).prop_type } == DEVPROP_TYPE_GUID {
+                    if eval == DEVPROP_OPERATOR_EQUALS {
+                        ret = unsafe { mem_cmp(a, b, size) == 0 };
+                    } else {
+                        return false;
                     }
-                };
-                if (op & DEVPROP_OPERATOR_EQUALS) != 0 {
-                    ret = cmp == 0;
-                } else if (op & DEVPROP_OPERATOR_LESS_THAN) != 0 {
-                    ret = cmp < 0;
-                } else {
-                    ret = cmp > 0;
+                } else if let Some(ord) =
+                    unsafe { compare_devprop_order((*prop).prop_type, a, b, size, ignore_case) }
+                {
+                    ret = match eval {
+                        DEVPROP_OPERATOR_EQUALS => ord == CmpOrdering::Equal,
+                        DEVPROP_OPERATOR_GREATER_THAN => ord == CmpOrdering::Greater,
+                        DEVPROP_OPERATOR_LESS_THAN => ord == CmpOrdering::Less,
+                        DEVPROP_OPERATOR_GREATER_THAN_EQUALS => ord != CmpOrdering::Less,
+                        DEVPROP_OPERATOR_LESS_THAN_EQUALS => ord != CmpOrdering::Greater,
+                        _ => false,
+                    };
                 }
             }
         }
@@ -400,6 +465,72 @@ unsafe fn devprop_filter_matches_properties(
         ret = !ret;
     }
     ret
+}
+
+unsafe fn free_cloned_filters(filters: *mut DevPropFilterExpression, len: u32) {
+    if filters.is_null() {
+        return;
+    }
+    let mut i = 0u32;
+    while i < len {
+        unsafe {
+            let f = &*filters.add(i as usize);
+            heap_free(f.property.buffer);
+            heap_free(f.property.comp_key.locale_name as *mut c_void);
+        }
+        i += 1;
+    }
+    unsafe { heap_free(filters as *mut c_void) };
+}
+
+unsafe fn clone_filters(
+    src: *const DevPropFilterExpression,
+    len: u32,
+) -> Result<*mut DevPropFilterExpression, u32> {
+    if len == 0 || src.is_null() {
+        return Ok(ptr::null_mut());
+    }
+    let Some(bytes) = (len as usize).checked_mul(size_of::<DevPropFilterExpression>()) else {
+        return Err(ERROR_OUTOFMEMORY);
+    };
+    let dst = unsafe { heap_alloc_zero(bytes) } as *mut DevPropFilterExpression;
+    if dst.is_null() {
+        return Err(ERROR_OUTOFMEMORY);
+    }
+    let mut i = 0u32;
+    while i < len {
+        unsafe {
+            let s = &*src.add(i as usize);
+            let d = &mut *dst.add(i as usize);
+            d.operator = s.operator;
+            d.property = s.property;
+            d.property.buffer = ptr::null_mut();
+            d.property.comp_key.locale_name = ptr::null();
+            if !s.property.buffer.is_null() && s.property.buffer_size != 0 {
+                let buf = heap_alloc_zero(s.property.buffer_size as usize) as *mut c_void;
+                if buf.is_null() {
+                    free_cloned_filters(dst, i + 1);
+                    return Err(ERROR_OUTOFMEMORY);
+                }
+                ptr::copy_nonoverlapping(
+                    s.property.buffer as *const u8,
+                    buf as *mut u8,
+                    s.property.buffer_size as usize,
+                );
+                d.property.buffer = buf;
+            }
+            if !s.property.comp_key.locale_name.is_null() {
+                let loc = wcsdup(s.property.comp_key.locale_name);
+                if loc.is_null() {
+                    free_cloned_filters(dst, i + 1);
+                    return Err(ERROR_OUTOFMEMORY);
+                }
+                d.property.comp_key.locale_name = loc;
+            }
+        }
+        i += 1;
+    }
+    Ok(dst)
 }
 
 unsafe fn copy_device_interface_property(
@@ -590,30 +721,27 @@ unsafe fn enum_dev_objects_device_interface(
     if params.all_props || !params.filters.is_null() {
         err = unsafe { copy_device_interface_property_keys(hkey, iface, &mut keys, &mut keys_len) };
     }
-    if err == ERROR_SUCCESS {
-        if keys_len != 0 {
-            let Some(bytes) = (keys_len as usize).checked_mul(size_of::<DevProperty>()) else {
-                err = ERROR_OUTOFMEMORY;
-                if params.all_props || !params.filters.is_null() {
-                    unsafe { heap_free(keys as *mut c_void) };
-                }
-                return err;
-            };
-            properties = unsafe { heap_alloc_zero(bytes) } as *mut DevProperty;
-            if properties.is_null() {
-                err = ERROR_OUTOFMEMORY;
-            } else {
-                err = unsafe {
-                    copy_device_interface_properties(
-                        hkey,
-                        iface,
-                        keys,
-                        keys_len,
-                        properties,
-                        &mut properties_len,
-                    )
-                };
+    if err == ERROR_SUCCESS && keys_len != 0 {
+        let Some(bytes) = (keys_len as usize).checked_mul(size_of::<DevProperty>()) else {
+            if params.all_props || !params.filters.is_null() {
+                unsafe { heap_free(keys as *mut c_void) };
             }
+            return ERROR_OUTOFMEMORY;
+        };
+        properties = unsafe { heap_alloc_zero(bytes) } as *mut DevProperty;
+        if properties.is_null() {
+            err = ERROR_OUTOFMEMORY;
+        } else {
+            err = unsafe {
+                copy_device_interface_properties(
+                    hkey,
+                    iface,
+                    keys,
+                    keys_len,
+                    properties,
+                    &mut properties_len,
+                )
+            };
         }
     }
 
@@ -901,11 +1029,13 @@ impl PathSet {
 
 struct DeviceQueryContext {
     ref_count: AtomicI32,
+    worker_tid: AtomicU32,
     obj_type: u32,
     flags: u32,
     prop_keys_len: u32,
     prop_keys: *mut DevPropCompKey,
-    filters: bool,
+    filters_len: u32,
+    filters: *mut DevPropFilterExpression,
 
     lock: SpinLock,
     callback: DevQueryResultCallback,
@@ -925,6 +1055,7 @@ unsafe fn query_release(ctx: *mut DeviceQueryContext) {
     if unsafe { (*ctx).ref_count.fetch_sub(1, Ordering::AcqRel) } == 1 {
         unsafe {
             heap_free((*ctx).prop_keys as *mut c_void);
+            free_cloned_filters((*ctx).filters, (*ctx).filters_len);
             if !(*ctx).closed.is_null() {
                 let _ = CloseHandle((*ctx).closed);
             }
@@ -985,6 +1116,18 @@ extern "system" fn query_notify_dev_async(_inst: *mut c_void, notify_data: *mut 
     }
 }
 
+unsafe fn submit_state_async(
+    ctx: *mut DeviceQueryContext,
+    cb: extern "system" fn(*mut c_void, *mut c_void),
+) {
+    unsafe {
+        query_addref(ctx);
+        if TrySubmitThreadpoolCallback(cb, ctx as *mut c_void, ptr::null_mut()) == 0 {
+            query_release(ctx);
+        }
+    }
+}
+
 unsafe fn query_add_object(
     obj_type: u32,
     id: *const u16,
@@ -1036,130 +1179,222 @@ extern "system" fn query_cm_notify_callback(
         return 0;
     }
     let ctx = data as *mut DeviceQueryContext;
-    let prop_flags = unsafe { (*ctx).flags } & (DEV_QUERY_FLAG_ALL_PROPERTIES | DEV_QUERY_FLAG_LOCALIZE);
     let iface_path = unsafe { (*event).u.device_interface.symbolic_link.as_ptr() };
 
-    let _g = unsafe { (*ctx).lock.lock() };
-    if unsafe { (*ctx).state } == DEV_QUERY_STATE_CLOSED
-        || unsafe { (*ctx).state } == DEV_QUERY_STATE_ABORTED
-    {
-        return 0;
-    }
-
-    let notify_data = unsafe { heap_alloc_zero(size_of::<DevQueryNotifyData>()) } as *mut DevQueryNotifyData;
-    if notify_data.is_null() {
+    let (obj_type, flags, prop_keys_len, prop_keys, filters_len, filters, existing) = {
+        let _g = unsafe { (*ctx).lock.lock() };
+        if unsafe { (*ctx).state } == DEV_QUERY_STATE_CLOSED
+            || unsafe { (*ctx).state } == DEV_QUERY_STATE_ABORTED
+        {
+            return 0;
+        }
         unsafe {
-            (*ctx).state = DEV_QUERY_STATE_ABORTED;
-            query_addref(ctx);
-            if TrySubmitThreadpoolCallback(query_notify_aborted_async, ctx as *mut c_void, ptr::null_mut()) == 0 {
-                query_release(ctx);
+            (
+                (*ctx).obj_type,
+                (*ctx).flags,
+                (*ctx).prop_keys_len,
+                (*ctx).prop_keys,
+                (*ctx).filters_len,
+                (*ctx).filters,
+                !(*ctx).known_ifaces.get(iface_path).is_null(),
+            )
+        }
+    };
+
+    // Perform all heap allocations and registry I/O outside `(*ctx).lock`.
+    let notify_data =
+        unsafe { heap_alloc_zero(size_of::<DevQueryNotifyData>()) } as *mut DevQueryNotifyData;
+    if notify_data.is_null() {
+        let should_abort = {
+            let _g = unsafe { (*ctx).lock.lock() };
+            if unsafe { (*ctx).state } != DEV_QUERY_STATE_CLOSED {
+                unsafe { (*ctx).state = DEV_QUERY_STATE_ABORTED };
+                true
+            } else {
+                false
             }
+        };
+        if should_abort {
+            unsafe { submit_state_async(ctx, query_notify_aborted_async) };
         }
         return 0;
     }
 
-    unsafe {
-        (*notify_data).ctx = ctx;
-        (*notify_data).action_data.data.device_object.object_type = (*ctx).obj_type;
-
-        let existing = (*ctx).known_ifaces.get(iface_path);
-        if !existing.is_null() {
-            let enabled: i8 = if action == CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL {
-                DEVPROP_TRUE
-            } else {
-                DEVPROP_FALSE
-            };
-            let prop = heap_alloc_zero(size_of::<DevProperty>()) as *mut DevProperty;
-            let buf = heap_alloc_zero(size_of::<i8>()) as *mut i8;
-            if prop.is_null() || buf.is_null() {
+    let mut fetched_props: *const DevProperty = ptr::null();
+    let mut fetched_count = 0u32;
+    let is_update = existing;
+    if is_update {
+        let enabled: i8 = if action == CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL {
+            DEVPROP_TRUE
+        } else {
+            DEVPROP_FALSE
+        };
+        let prop = unsafe { heap_alloc_zero(size_of::<DevProperty>()) } as *mut DevProperty;
+        let buf = unsafe { heap_alloc_zero(size_of::<i8>()) } as *mut i8;
+        if prop.is_null() || buf.is_null() {
+            unsafe {
                 heap_free(buf as *mut c_void);
                 heap_free(prop as *mut c_void);
                 heap_free(notify_data as *mut c_void);
-                (*ctx).state = DEV_QUERY_STATE_ABORTED;
-                query_addref(ctx);
-                if TrySubmitThreadpoolCallback(query_notify_aborted_async, ctx as *mut c_void, ptr::null_mut()) == 0 {
-                    query_release(ctx);
-                }
-                return 0;
             }
+            let _g = unsafe { (*ctx).lock.lock() };
+            if unsafe { (*ctx).state } != DEV_QUERY_STATE_CLOSED {
+                unsafe { (*ctx).state = DEV_QUERY_STATE_ABORTED };
+                unsafe { submit_state_async(ctx, query_notify_aborted_async) };
+            }
+            return 0;
+        }
+        unsafe {
             *buf = enabled;
             (*prop).comp_key.key = DEVPKEY_DeviceInterface_Enabled;
             (*prop).prop_type = DEVPROP_TYPE_BOOLEAN;
             (*prop).buffer_size = size_of::<i8>() as u32;
             (*prop).buffer = buf as *mut c_void;
-            (*notify_data).action_data.action = DEV_QUERY_RESULT_UPDATE;
-            (*notify_data).action_data.data.device_object.psz_object_id = existing;
-            (*notify_data).action_data.data.device_object.c_property_count = 1;
-            (*notify_data).action_data.data.device_object.p_properties = prop;
-        } else {
-            let Ok(inserted) = (*ctx).known_ifaces.insert(iface_path) else {
-                heap_free(notify_data as *mut c_void);
-                (*ctx).state = DEV_QUERY_STATE_ABORTED;
-                query_addref(ctx);
-                if TrySubmitThreadpoolCallback(query_notify_aborted_async, ctx as *mut c_void, ptr::null_mut()) == 0 {
-                    query_release(ctx);
-                }
-                return 0;
-            };
-            let mut props_count = 0u32;
-            let mut props_ptr: *const DevProperty = ptr::null();
-            let hr = DevGetObjectProperties(
-                (*ctx).obj_type,
-                iface_path,
-                prop_flags,
-                (*ctx).prop_keys_len,
-                (*ctx).prop_keys,
-                &mut props_count,
-                &mut props_ptr,
-            );
-            if hr < 0 {
-                heap_free(notify_data as *mut c_void);
-                (*ctx).state = DEV_QUERY_STATE_ABORTED;
-                query_addref(ctx);
-                if TrySubmitThreadpoolCallback(query_notify_aborted_async, ctx as *mut c_void, ptr::null_mut()) == 0 {
-                    query_release(ctx);
-                }
-                return 0;
-            }
-            (*notify_data).action_data.action = DEV_QUERY_RESULT_ADD;
-            (*notify_data).action_data.data.device_object.psz_object_id = inserted;
-            (*notify_data).action_data.data.device_object.c_property_count = props_count;
-            (*notify_data).action_data.data.device_object.p_properties = props_ptr;
         }
+        fetched_props = prop;
+        fetched_count = 1;
+    } else {
+        let prop_flags = flags & (DEV_QUERY_FLAG_ALL_PROPERTIES | DEV_QUERY_FLAG_LOCALIZE);
+        let hr = unsafe {
+            if filters_len != 0 {
+                DevGetObjectProperties(
+                    obj_type,
+                    iface_path,
+                    DEV_QUERY_FLAG_ALL_PROPERTIES | (flags & DEV_QUERY_FLAG_LOCALIZE),
+                    0,
+                    ptr::null(),
+                    &mut fetched_count,
+                    &mut fetched_props,
+                )
+            } else {
+                DevGetObjectProperties(
+                    obj_type,
+                    iface_path,
+                    prop_flags,
+                    prop_keys_len,
+                    prop_keys,
+                    &mut fetched_count,
+                    &mut fetched_props,
+                )
+            }
+        };
+        if hr < 0 {
+            unsafe { heap_free(notify_data as *mut c_void) };
+            let _g = unsafe { (*ctx).lock.lock() };
+            if unsafe { (*ctx).state } != DEV_QUERY_STATE_CLOSED {
+                unsafe { (*ctx).state = DEV_QUERY_STATE_ABORTED };
+                unsafe { submit_state_async(ctx, query_notify_aborted_async) };
+            }
+            return 0;
+        }
+        if filters_len != 0 {
+            unsafe {
+                sort_devproperties(fetched_props as *mut DevProperty, fetched_count as usize);
+                let matches = devprop_filter_matches_properties(
+                    fetched_props,
+                    fetched_count as usize,
+                    DEVPROP_OPERATOR_AND_OPEN,
+                    filters,
+                    filters.add(filters_len as usize),
+                );
+                if !matches {
+                    DevFreeObjectProperties(fetched_count, fetched_props);
+                    heap_free(notify_data as *mut c_void);
+                    return 0;
+                }
+                if (flags & DEV_QUERY_FLAG_ALL_PROPERTIES) == 0 {
+                    let mut p = fetched_props as *mut DevProperty;
+                    select_properties(prop_keys, prop_keys_len, &mut p, &mut fetched_count);
+                    fetched_props = p;
+                }
+            }
+        }
+    }
 
-        query_addref(ctx);
-        if TrySubmitThreadpoolCallback(query_notify_dev_async, notify_data as *mut c_void, ptr::null_mut()) == 0 {
-            if (*notify_data).action_data.action != DEV_QUERY_RESULT_STATE_CHANGE {
-                let d = (*notify_data).action_data.data.device_object;
-                DevFreeObjectProperties(d.c_property_count, d.p_properties);
+    let mut aborted = false;
+    {
+        let _g = unsafe { (*ctx).lock.lock() };
+        if unsafe { (*ctx).state } == DEV_QUERY_STATE_CLOSED
+            || unsafe { (*ctx).state } == DEV_QUERY_STATE_ABORTED
+        {
+            unsafe {
+                DevFreeObjectProperties(fetched_count, fetched_props);
+                heap_free(notify_data as *mut c_void);
             }
-            heap_free(notify_data as *mut c_void);
-            query_release(ctx);
+            return 0;
         }
+        match unsafe { (*ctx).known_ifaces.insert(iface_path) } {
+            Ok(path_ptr) => unsafe {
+                (*notify_data).ctx = ctx;
+                (*notify_data).action_data.action = if is_update {
+                    DEV_QUERY_RESULT_UPDATE
+                } else {
+                    DEV_QUERY_RESULT_ADD
+                };
+                (*notify_data).action_data.data.device_object = DevObject {
+                    object_type: obj_type,
+                    psz_object_id: path_ptr,
+                    c_property_count: fetched_count,
+                    p_properties: fetched_props,
+                };
+                query_addref(ctx);
+                if TrySubmitThreadpoolCallback(
+                    query_notify_dev_async,
+                    notify_data as *mut c_void,
+                    ptr::null_mut(),
+                ) == 0
+                {
+                    query_release(ctx);
+                    DevFreeObjectProperties(fetched_count, fetched_props);
+                    heap_free(notify_data as *mut c_void);
+                }
+            },
+            Err(_) => {
+                unsafe {
+                    DevFreeObjectProperties(fetched_count, fetched_props);
+                    heap_free(notify_data as *mut c_void);
+                    (*ctx).state = DEV_QUERY_STATE_ABORTED;
+                }
+                aborted = true;
+            }
+        }
+    }
+    if aborted {
+        unsafe { submit_state_async(ctx, query_notify_aborted_async) };
     }
     0
 }
 
 extern "system" fn query_enum_objects_async(_inst: *mut c_void, data: *mut c_void) {
     let ctx = data as *mut DeviceQueryContext;
-    let mut err = ERROR_SUCCESS;
-    if unsafe { !(*ctx).filters } {
-        err = unsafe {
-            enum_dev_objects(
-                (*ctx).obj_type,
-                (*ctx).prop_keys,
-                (*ctx).prop_keys_len,
-                ((*ctx).flags & DEV_QUERY_FLAG_ALL_PROPERTIES) != 0,
-                ptr::null(),
-                ptr::null(),
-                query_add_object,
-                ctx as *mut c_void,
-            )
-        };
-    }
+    unsafe { (*ctx).worker_tid.store(GetCurrentThreadId(), Ordering::Release) };
 
-    let mut need_release = false;
-    let mut signal_closed = false;
+    let filters_end = unsafe {
+        if (*ctx).filters.is_null() {
+            ptr::null()
+        } else {
+            (*ctx).filters.add((*ctx).filters_len as usize)
+        }
+    };
+    let mut err = unsafe {
+        enum_dev_objects(
+            (*ctx).obj_type,
+            (*ctx).prop_keys,
+            (*ctx).prop_keys_len,
+            ((*ctx).flags & DEV_QUERY_FLAG_ALL_PROPERTIES) != 0,
+            (*ctx).filters,
+            filters_end,
+            query_add_object,
+            ctx as *mut c_void,
+        )
+    };
+
+    let mut need_notify_reg = false;
+    let mut submit_enum_done = false;
+    let mut submit_closed = false;
+    let mut submit_aborted = false;
+    let mut signal_closed_event: *mut c_void = ptr::null_mut();
+
     {
         let _g = unsafe { (*ctx).lock.lock() };
         if unsafe { (*ctx).state } == DEV_QUERY_STATE_CLOSED {
@@ -1168,91 +1403,92 @@ extern "system" fn query_enum_objects_async(_inst: *mut c_void, data: *mut c_voi
         match err {
             ERROR_SUCCESS => {
                 unsafe { (*ctx).state = DEV_QUERY_STATE_ENUM_COMPLETED };
-                let ok = unsafe {
-                    TrySubmitThreadpoolCallback(
-                        query_notify_enum_completed_async,
-                        ctx as *mut c_void,
-                        ptr::null_mut(),
-                    ) != 0
+                submit_enum_done = true;
+                need_notify_reg = unsafe {
+                    ((*ctx).flags & DEV_QUERY_FLAG_UPDATE_RESULTS) != 0
+                        && ((*ctx).obj_type == DEV_OBJECT_TYPE_DEVICE_INTERFACE
+                            || (*ctx).obj_type == DEV_OBJECT_TYPE_DEVICE_INTERFACE_DISPLAY)
                 };
-                if !ok {
-                    need_release = true;
-                }
-                if unsafe { !(*ctx).filters && ((*ctx).flags & DEV_QUERY_FLAG_UPDATE_RESULTS) != 0 }
-                    && unsafe {
-                        (*ctx).obj_type == DEV_OBJECT_TYPE_DEVICE_INTERFACE
-                            || (*ctx).obj_type == DEV_OBJECT_TYPE_DEVICE_INTERFACE_DISPLAY
-                    }
-                {
-                    let mut filter: CmNotifyFilter = unsafe { core::mem::zeroed() };
-                    filter.cb_size = size_of::<CmNotifyFilter>() as u32;
-                    filter.flags = CM_NOTIFY_FILTER_FLAG_ALL_INTERFACE_CLASSES;
-                    filter.filter_type = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
-                    unsafe { query_addref(ctx) };
-                    let ret = unsafe {
-                        CM_Register_Notification(
-                            &mut filter,
-                            ctx as *mut c_void,
-                            Some(query_cm_notify_callback),
-                            &mut (*ctx).notify,
-                        )
-                    };
-                    if ret != CR_SUCCESS {
-                        unsafe {
-                            query_release(ctx);
-                            (*ctx).state = DEV_QUERY_STATE_ABORTED;
-                            if TrySubmitThreadpoolCallback(
-                                query_notify_aborted_async,
-                                ctx as *mut c_void,
-                                ptr::null_mut(),
-                            ) == 0
-                            {
-                                need_release = true;
-                            }
-                        }
-                    }
-                }
             }
             ERROR_CANCELLED => {
                 if unsafe { ((*ctx).flags & DEV_QUERY_FLAG_ASYNC_CLOSE) == 0 } {
-                    signal_closed = true;
+                    signal_closed_event = unsafe { (*ctx).closed };
                 } else {
-                    let ok = unsafe {
-                        TrySubmitThreadpoolCallback(
-                            query_notify_closed_async,
-                            ctx as *mut c_void,
-                            ptr::null_mut(),
-                        ) != 0
-                    };
-                    if !ok {
-                        need_release = true;
-                    }
+                    submit_closed = true;
                 }
             }
             _ => {
                 unsafe { (*ctx).state = DEV_QUERY_STATE_ABORTED };
-                let ok = unsafe {
-                    TrySubmitThreadpoolCallback(
-                        query_notify_aborted_async,
-                        ctx as *mut c_void,
-                        ptr::null_mut(),
-                    ) != 0
-                };
-                if !ok {
-                    need_release = true;
+                submit_aborted = true;
+            }
+        }
+    }
+
+    if submit_enum_done {
+        unsafe { submit_state_async(ctx, query_notify_enum_completed_async) };
+    } else if submit_closed {
+        unsafe { submit_state_async(ctx, query_notify_closed_async) };
+    } else if submit_aborted {
+        unsafe { submit_state_async(ctx, query_notify_aborted_async) };
+    }
+
+    // Register notification OUTSIDE `(*ctx).lock` with its own dedicated reference.
+    if need_notify_reg {
+        let mut filter: CmNotifyFilter = unsafe { core::mem::zeroed() };
+        filter.cb_size = size_of::<CmNotifyFilter>() as u32;
+        filter.flags = CM_NOTIFY_FILTER_FLAG_ALL_INTERFACE_CLASSES;
+        filter.filter_type = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
+        let mut reg_handle: *mut c_void = ptr::null_mut();
+        unsafe { query_addref(ctx) };
+        let ret = unsafe {
+            CM_Register_Notification(
+                &mut filter,
+                ctx as *mut c_void,
+                Some(query_cm_notify_callback),
+                &mut reg_handle,
+            )
+        };
+        if ret != CR_SUCCESS {
+            unsafe { query_release(ctx) };
+            let should_abort = {
+                let _g = unsafe { (*ctx).lock.lock() };
+                if unsafe { (*ctx).state } != DEV_QUERY_STATE_CLOSED {
+                    unsafe { (*ctx).state = DEV_QUERY_STATE_ABORTED };
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_abort {
+                unsafe { submit_state_async(ctx, query_notify_aborted_async) };
+            }
+        } else {
+            let unregister_now = {
+                let _g = unsafe { (*ctx).lock.lock() };
+                if unsafe { (*ctx).state } == DEV_QUERY_STATE_CLOSED {
+                    true
+                } else {
+                    unsafe { (*ctx).notify = reg_handle };
+                    false
+                }
+            };
+            if unregister_now {
+                unsafe {
+                    let _ = CM_Unregister_Notification(reg_handle);
+                    query_release(ctx);
                 }
             }
         }
     }
 
-    if signal_closed {
+    unsafe { (*ctx).worker_tid.store(0, Ordering::Release) };
+    if !signal_closed_event.is_null() {
         unsafe {
-            let _ = SetEvent((*ctx).closed);
-            query_release(ctx);
+            let _ = SetEvent(signal_closed_event);
         }
-    } else if need_release {
-        unsafe { query_release(ctx) };
     }
+    // Drop the worker's own reference unconditionally at exit.
+    unsafe { query_release(ctx) };
 }
 
 /// # Safety
@@ -1321,17 +1557,27 @@ pub unsafe extern "system" fn DevCreateObjectQueryEx(
         return E_INVALIDARG;
     }
 
+    let cloned_filters = match unsafe { clone_filters(filters, filters_len) } {
+        Ok(f) => f,
+        Err(e) => return hresult_from_win32(e),
+    };
+
     let ctx = unsafe { heap_alloc_zero(size_of::<DeviceQueryContext>()) } as *mut DeviceQueryContext;
     if ctx.is_null() {
+        unsafe { free_cloned_filters(cloned_filters, filters_len) };
         return E_OUTOFMEMORY;
     }
     unsafe {
         ptr::write(&mut (*ctx).ref_count, AtomicI32::new(1));
+        ptr::write(&mut (*ctx).worker_tid, AtomicU32::new(0));
         ptr::write(&mut (*ctx).lock, SpinLock::new());
+        (*ctx).filters_len = filters_len;
+        (*ctx).filters = cloned_filters;
         if (flags & DEV_QUERY_FLAG_ASYNC_CLOSE) == 0 {
             let ev = CreateEventW(ptr::null_mut(), 0, 0, ptr::null());
             if ev.is_null() || ev == INVALID_HANDLE_VALUE {
                 let err = GetLastError();
+                free_cloned_filters(cloned_filters, filters_len);
                 heap_free(ctx as *mut c_void);
                 return hresult_from_win32(err);
             }
@@ -1343,6 +1589,7 @@ pub unsafe extern "system" fn DevCreateObjectQueryEx(
                 if !(*ctx).closed.is_null() {
                     let _ = CloseHandle((*ctx).closed);
                 }
+                free_cloned_filters(cloned_filters, filters_len);
                 heap_free(ctx as *mut c_void);
                 return E_OUTOFMEMORY;
             };
@@ -1351,6 +1598,7 @@ pub unsafe extern "system" fn DevCreateObjectQueryEx(
                 if !(*ctx).closed.is_null() {
                     let _ = CloseHandle((*ctx).closed);
                 }
+                free_cloned_filters(cloned_filters, filters_len);
                 heap_free(ctx as *mut c_void);
                 return E_OUTOFMEMORY;
             }
@@ -1367,10 +1615,11 @@ pub unsafe extern "system" fn DevCreateObjectQueryEx(
         (*ctx).callback = cb;
         (*ctx).user_data = user_data;
         (*ctx).state = DEV_QUERY_STATE_INITIALIZED;
-        (*ctx).filters = !filters.is_null();
 
         query_addref(ctx);
-        if TrySubmitThreadpoolCallback(query_enum_objects_async, ctx as *mut c_void, ptr::null_mut()) == 0 {
+        if TrySubmitThreadpoolCallback(query_enum_objects_async, ctx as *mut c_void, ptr::null_mut())
+            == 0
+        {
             let err = GetLastError();
             query_release(ctx);
             query_release(ctx);
@@ -1391,25 +1640,15 @@ pub unsafe extern "system" fn DevCloseObjectQuery(query: *mut c_void) {
     }
     let ctx = query as *mut DeviceQueryContext;
     let async_close = unsafe { ((*ctx).flags & DEV_QUERY_FLAG_ASYNC_CLOSE) != 0 };
-    let old_state;
-    let notify;
-    let mut notify_closed_async = false;
-    {
+    let (old_state, notify, worker_tid) = {
         let _g = unsafe { (*ctx).lock.lock() };
-        old_state = unsafe { (*ctx).state };
+        let old = unsafe { (*ctx).state };
         unsafe { (*ctx).state = DEV_QUERY_STATE_CLOSED };
-        notify = unsafe { (*ctx).notify };
+        let n = unsafe { (*ctx).notify };
         unsafe { (*ctx).notify = ptr::null_mut() };
-        if async_close && old_state == DEV_QUERY_STATE_ENUM_COMPLETED {
-            notify_closed_async = unsafe {
-                TrySubmitThreadpoolCallback(
-                    query_notify_closed_async,
-                    ctx as *mut c_void,
-                    ptr::null_mut(),
-                ) != 0
-            };
-        }
-    }
+        let tid = unsafe { (*ctx).worker_tid.load(Ordering::Acquire) };
+        (old, n, tid)
+    };
 
     if !notify.is_null() {
         unsafe {
@@ -1417,10 +1656,21 @@ pub unsafe extern "system" fn DevCloseObjectQuery(query: *mut c_void) {
             query_release(ctx);
         }
     }
-    if notify_closed_async {
-        return;
-    }
-    if !async_close && old_state == DEV_QUERY_STATE_INITIALIZED {
+    if async_close && old_state == DEV_QUERY_STATE_ENUM_COMPLETED {
+        // Submit closed notification AFTER unregistering, transferring caller's ref.
+        if unsafe {
+            TrySubmitThreadpoolCallback(
+                query_notify_closed_async,
+                ctx as *mut c_void,
+                ptr::null_mut(),
+            ) != 0
+        } {
+            return;
+        }
+    } else if !async_close
+        && old_state == DEV_QUERY_STATE_INITIALIZED
+        && unsafe { GetCurrentThreadId() } != worker_tid
+    {
         unsafe {
             let _ = WaitForSingleObject((*ctx).closed, INFINITE);
         }
@@ -1488,6 +1738,11 @@ pub unsafe extern "system" fn DevGetObjectPropertiesEx(
         return E_INVALIDARG;
     }
 
+    unsafe {
+        *buf = ptr::null();
+        *buf_len = 0;
+    }
+
     match obj_type {
         DEV_OBJECT_TYPE_DEVICE_INTERFACE | DEV_OBJECT_TYPE_DEVICE_INTERFACE_DISPLAY => {
             let Some(iface_buf) = HeapBuf::alloc_zero(size_of::<DeviceInterface>()) else {
@@ -1499,7 +1754,7 @@ pub unsafe extern "system" fn DevGetObjectPropertiesEx(
                 return hresult_from_win32(err);
             }
             let mut hkey: *mut c_void = ptr::null_mut();
-            let err = unsafe { open_device_interface_key(iface, KEY_ALL_ACCESS, true, &mut hkey) };
+            let err = unsafe { open_device_interface_key(iface, KEY_READ, true, &mut hkey) };
             if err != ERROR_SUCCESS {
                 return hresult_from_win32(err);
             }
@@ -1510,7 +1765,7 @@ pub unsafe extern "system" fn DevGetObjectPropertiesEx(
                 err = unsafe { copy_device_interface_property_keys(hkey, iface, &mut keys, &mut keys_len) };
             }
             let mut properties: *mut DevProperty = ptr::null_mut();
-            let mut properties_len = keys_len;
+            let mut properties_len = 0u32;
             if err == ERROR_SUCCESS && keys_len != 0 {
                 let Some(bytes) = (keys_len as usize).checked_mul(size_of::<DevProperty>()) else {
                     if keys != props {
@@ -1538,18 +1793,20 @@ pub unsafe extern "system" fn DevGetObjectPropertiesEx(
                 }
             }
             unsafe {
-                *buf = properties;
-                *buf_len = properties_len;
                 if keys != props {
                     heap_free(keys as *mut c_void);
                 }
                 let _ = RegCloseKey(hkey);
             }
             if err != ERROR_SUCCESS {
-                hresult_from_win32(err)
-            } else {
-                S_OK
+                unsafe { DevFreeObjectProperties(properties_len, properties) };
+                return hresult_from_win32(err);
             }
+            unsafe {
+                *buf = properties;
+                *buf_len = properties_len;
+            }
+            S_OK
         }
         _ => hresult_from_win32(ERROR_FILE_NOT_FOUND),
     }

@@ -3,6 +3,7 @@
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use core::ptr;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::{
     CR_CALL_NOT_IMPLEMENTED, CR_FAILURE, CR_INVALID_DATA, CR_OUT_OF_MEMORY, CR_SUCCESS,
@@ -35,7 +36,7 @@ pub type CmNotifyCallback =
 
 #[repr(C)]
 struct CmNotifyContext {
-    magic: u32,
+    magic: AtomicU32,
     notify: *mut c_void,
     user_data: *mut c_void,
     callback: CmNotifyCallback,
@@ -46,6 +47,12 @@ union BroadcastFilter {
     header: DevBroadcastHdr,
     iface: DevBroadcastDeviceInterfaceW,
     handle: DevBroadcastHandle,
+}
+
+/// Computes `DEV_BROADCAST_HANDLE.dbch_data` payload byte length from `dbch_size`.
+#[inline]
+pub(crate) fn dev_broadcast_handle_data_size(dbch_size: u32) -> usize {
+    (dbch_size as usize).saturating_sub(offset_of!(DevBroadcastHandle, dbch_data))
 }
 
 extern "system" fn devnotify_callback(
@@ -93,9 +100,7 @@ extern "system" fn devnotify_callback(
             }
             DBT_DEVTYP_HANDLE => {
                 let bhandle = header as *const DevBroadcastHandle;
-                let data_off = offset_of!(DevBroadcastHandle, dbch_data);
-                let data_size = ((*bhandle).dbch_size as usize)
-                    .saturating_sub(2 * size_of::<u16>() + data_off);
+                let data_size = dev_broadcast_handle_data_size((*bhandle).dbch_size);
                 let header_off = offset_of!(CmNotifyEventData, u)
                     + offset_of!(CmNotifyEventDeviceHandle, data);
                 let Some(byte_len) = header_off.checked_add(data_size) else {
@@ -166,7 +171,7 @@ unsafe fn create_notify_context(
     }
 
     unsafe {
-        (*ctx).magic = CM_NOTIFY_CONTEXT_MAGIC;
+        ptr::write(&mut (*ctx).magic, AtomicU32::new(CM_NOTIFY_CONTEXT_MAGIC));
         (*ctx).user_data = user_data;
         (*ctx).callback = callback;
         let notify =
@@ -218,11 +223,10 @@ pub unsafe extern "system" fn CM_Unregister_Notification(notify: *mut c_void) ->
     }
     let ctx = notify as *mut CmNotifyContext;
     unsafe {
-        if (*ctx).magic != CM_NOTIFY_CONTEXT_MAGIC {
+        if (*ctx).magic.swap(0, Ordering::AcqRel) != CM_NOTIFY_CONTEXT_MAGIC {
             return CR_INVALID_DATA;
         }
         let h = (*ctx).notify;
-        ptr::write_volatile(&mut (*ctx).magic, 0);
         I_ScUnregisterDeviceNotification(h);
         heap_free(ctx as *mut c_void);
     }

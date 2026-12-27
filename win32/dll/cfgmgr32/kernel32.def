@@ -3,6 +3,7 @@ EXPORTS
     CloseHandle
     CreateEventW
     DisableThreadLibraryCalls
+    GetCurrentThreadId
     GetLastError
     GetProcessHeap
     HeapAlloc

@@ -22,9 +22,17 @@ pub const ALLOC_LUID_REPLY_HIGH_OFF: usize = 12;
 
 // NTSTATUS codes
 pub const STATUS_SUCCESS: u32 = 0x0000_0000;
+pub const STATUS_ABANDONED_WAIT_0: u32 = 0x0000_0080;
+pub const STATUS_USER_APC: u32 = 0x0000_00C0;
+pub const STATUS_ALERTED: u32 = 0x0000_0101;
+pub const STATUS_TIMEOUT: u32 = 0x0000_0102;
 pub const STATUS_PENDING: u32 = 0x0000_0103;
+pub const STATUS_MORE_ENTRIES: u32 = 0x0000_0105;
+pub const STATUS_NOT_ALL_ASSIGNED: u32 = 0x0000_0106;
 pub const STATUS_OBJECT_NAME_EXISTS: u32 = 0x4000_0000;
 pub const STATUS_PREDEFINED_HANDLE: u32 = 0x4000_0016;
+pub const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
+pub const STATUS_NO_MORE_FILES: u32 = 0x8000_0006;
 pub const STATUS_NO_MORE_ENTRIES: u32 = 0x8000_001A;
 pub const STATUS_NOT_IMPLEMENTED: u32 = 0xC000_0002;
 pub const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
@@ -32,16 +40,28 @@ pub const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
 pub const STATUS_NO_MEMORY: u32 = 0xC000_0017;
 pub const STATUS_ACCESS_DENIED: u32 = 0xC000_0022;
 pub const STATUS_BUFFER_TOO_SMALL: u32 = 0xC000_0023;
+pub const STATUS_OBJECT_TYPE_MISMATCH: u32 = 0xC000_0024;
 pub const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
 pub const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
 pub const STATUS_OBJECT_NAME_COLLISION: u32 = 0xC000_0035;
 pub const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
+pub const STATUS_MUTANT_NOT_OWNED: u32 = 0xC000_0046;
+pub const STATUS_SEMAPHORE_LIMIT_EXCEEDED: u32 = 0xC000_0047;
+pub const STATUS_SUSPEND_COUNT_EXCEEDED: u32 = 0xC000_004A;
 pub const STATUS_PRIVILEGE_NOT_HELD: u32 = 0xC000_0061;
+pub const STATUS_INVALID_ACL: u32 = 0xC000_0077;
+pub const STATUS_INVALID_SID: u32 = 0xC000_0078;
+pub const STATUS_INVALID_SECURITY_DESCR: u32 = 0xC000_0079;
+pub const STATUS_NO_TOKEN: u32 = 0xC000_007C;
+pub const STATUS_BAD_IMPERSONATION_LEVEL: u32 = 0xC000_00A5;
+pub const STATUS_CANT_OPEN_ANONYMOUS: u32 = 0xC000_00A6;
 pub const STATUS_NAME_TOO_LONG: u32 = 0xC000_0106;
+pub const STATUS_PROCESS_IS_TERMINATING: u32 = 0xC000_010A;
 pub const STATUS_CANNOT_DELETE: u32 = 0xC000_0121;
 pub const STATUS_NOT_REGISTRY_FILE: u32 = 0xC000_015C;
 pub const STATUS_KEY_DELETED: u32 = 0xC000_017C;
 pub const STATUS_CHILD_MUST_BE_VOLATILE: u32 = 0xC000_0181;
+pub const STATUS_HANDLE_NOT_CLOSABLE: u32 = 0xC000_0235;
 
 // Registry / Key / Object / Handle flags
 pub const REG_OPTION_VOLATILE: u32 = 0x0000_0001;
@@ -86,6 +106,73 @@ pub const OBJ_OPENLINK: u32 = 0x0000_0100;
 pub const DUPLICATE_CLOSE_SOURCE: u32 = 0x0000_0001;
 pub const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
 pub const DUPLICATE_SAME_ATTRIBUTES: u32 = 0x0000_0004;
+
+// Handle / select / process / thread / job / token / machine flags
+pub const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+pub const HANDLE_FLAG_PROTECT_FROM_CLOSE: u32 = 0x0000_0002;
+
+pub const SELECT_ALERTABLE: u32 = 1;
+pub const SELECT_INTERRUPTIBLE: u32 = 2;
+pub const SELECT_COOPERATIVE_SUSPEND: u32 = 4;
+
+pub const SET_PROCESS_INFO_PRIORITY: u32 = 0x01;
+pub const SET_PROCESS_INFO_BASE_PRIORITY: u32 = 0x02;
+pub const SET_PROCESS_INFO_DISABLE_BOOST: u32 = 0x04;
+pub const SET_PROCESS_INFO_AFFINITY: u32 = 0x08;
+pub const SET_PROCESS_INFO_TOKEN: u32 = 0x10;
+
+pub const GET_THREAD_INFO_FLAG_DBG_HIDDEN: u32 = 0x01;
+pub const GET_THREAD_INFO_FLAG_TERMINATED: u32 = 0x02;
+pub const GET_THREAD_INFO_FLAG_LAST: u32 = 0x04;
+pub const GET_THREAD_INFO_FLAG_DISABLE_BOOST: u32 = 0x08;
+
+pub const SET_THREAD_INFO_PRIORITY: u32 = 0x001;
+pub const SET_THREAD_INFO_BASE_PRIORITY: u32 = 0x002;
+pub const SET_THREAD_INFO_AFFINITY: u32 = 0x004;
+pub const SET_THREAD_INFO_GROUP_AFFINITY: u32 = 0x008;
+pub const SET_THREAD_INFO_TOKEN: u32 = 0x010;
+pub const SET_THREAD_INFO_ENTRYPOINT: u32 = 0x020;
+pub const SET_THREAD_INFO_DESCRIPTION: u32 = 0x040;
+pub const SET_THREAD_INFO_DBG_HIDDEN: u32 = 0x080;
+pub const SET_THREAD_INFO_DISABLE_BOOST: u32 = 0x100;
+
+pub const OPEN_TOKEN_THREAD: u32 = 1;
+pub const OPEN_TOKEN_AS_SELF: u32 = 2;
+
+pub const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
+pub const TOKEN_DUPLICATE: u32 = 0x0002;
+pub const TOKEN_IMPERSONATE: u32 = 0x0004;
+pub const TOKEN_QUERY: u32 = 0x0008;
+pub const TOKEN_QUERY_SOURCE: u32 = 0x0010;
+pub const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+pub const TOKEN_ADJUST_GROUPS: u32 = 0x0040;
+pub const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
+pub const TOKEN_ADJUST_SESSIONID: u32 = 0x0100;
+
+pub const DELETE: u32 = 0x0001_0000;
+pub const READ_CONTROL: u32 = 0x0002_0000;
+pub const WRITE_DAC: u32 = 0x0004_0000;
+pub const WRITE_OWNER: u32 = 0x0008_0000;
+pub const STANDARD_RIGHTS_ALL: u32 = 0x001F_0000;
+pub const SPECIFIC_RIGHTS_ALL: u32 = 0x0000_FFFF;
+
+pub const EVENT_MODIFY_STATE: u32 = 0x0002;
+pub const MUTANT_QUERY_STATE: u32 = 0x0001;
+pub const SEMAPHORE_MODIFY_STATE: u32 = 0x0002;
+pub const TIMER_MODIFY_STATE: u32 = 0x0002;
+
+pub const PROCESS_TERMINATE: u32 = 0x0001;
+pub const PROCESS_VM_READ: u32 = 0x0010;
+pub const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+pub const THREAD_TERMINATE: u32 = 0x0001;
+pub const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+
+pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+pub const IMAGE_FILE_MACHINE_I386: u16 = 0x014C;
+pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 
 pub const EVENT_OP_PULSE: i32 = 0;
 pub const EVENT_OP_SET: i32 = 1;
@@ -195,56 +282,53 @@ pub const EVENT_OP_REQ_OP_OFF: usize = 16;
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
-pub struct RequestHeader {
-    pub req: i32,
-    pub request_size: u32,
-    pub reply_size: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
-pub struct ReplyHeader {
-    pub error: u32,
-    pub reply_size: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
 pub struct SendFd {
     pub tid: u32,
     pub fd: i32,
 }
 
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
-pub struct WakeUpReply {
-    pub cookie: u64,
-    pub signaled: i32,
-    pub _pad: i32,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
-pub struct Luid {
-    pub low_part: u32,
-    pub high_part: i32,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
-pub struct ObjectAttributes {
-    pub rootdir: u32,
-    pub attributes: u32,
-    pub sd_len: u32,
-    pub name_len: u32,
-}
-
-const _: () = assert!(std::mem::size_of::<RequestHeader>() == REQUEST_HEADER_SIZE);
-const _: () = assert!(std::mem::size_of::<ReplyHeader>() == REPLY_HEADER_SIZE);
 const _: () = assert!(std::mem::size_of::<SendFd>() == 8);
-const _: () = assert!(std::mem::size_of::<WakeUpReply>() == 16);
-const _: () = assert!(std::mem::size_of::<Luid>() == 8);
-const _: () = assert!(std::mem::size_of::<ObjectAttributes>() == 16);
+
+#[inline]
+pub fn decode_req<T: Copy>(raw: &RawRequest) -> T {
+    let sz = core::mem::size_of::<T>();
+    assert!(
+        sz <= MAX_REQUEST_SIZE,
+        "request struct exceeds MAX_REQUEST_SIZE"
+    );
+    // Safety: caller supplies a #[repr(C)] POD protocol request struct <= MAX_REQUEST_SIZE.
+    unsafe { core::ptr::read_unaligned(raw.fixed.as_ptr().cast::<T>()) }
+}
+
+#[inline]
+pub fn encode_reply_into<T: Copy>(dst: &mut RawReply, val: &T) {
+    let sz = core::mem::size_of::<T>();
+    assert!(
+        sz <= MAX_REQUEST_SIZE,
+        "reply struct exceeds MAX_REQUEST_SIZE"
+    );
+    // Safety: dst.fixed is MAX_REQUEST_SIZE writable bytes and val is Copy POD of size <= MAX_REQUEST_SIZE.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            (val as *const T).cast::<u8>(),
+            dst.fixed.as_mut_ptr(),
+            sz,
+        );
+    }
+    if sz < MAX_REQUEST_SIZE {
+        dst.fixed[sz..].fill(0);
+    }
+}
+
+#[inline]
+pub fn encode_reply<T: Copy>(val: &T, vararg: Vec<u8>) -> RawReply {
+    let mut reply = RawReply::zeroed();
+    encode_reply_into(&mut reply, val);
+    if !vararg.is_empty() {
+        reply.set_data(vararg);
+    }
+    reply
+}
 
 #[allow(clippy::type_complexity)]
 pub fn parse_object_attributes(

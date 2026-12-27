@@ -6,6 +6,15 @@ pub const REQ_NB_REQUESTS: usize = 312;
 pub const MAX_REQUEST_SIZE: usize = 64;
 pub const REQUEST_HEADER_SIZE: usize = 12;
 pub const REPLY_HEADER_SIZE: usize = 8;
+pub const FSYNC_SHM_PAGE_SIZE: usize = 0x10000;
+pub const FSYNC_USED_BY_SERVER: u32 = 0x7eadfeef;
+pub const TIMEOUT_INFINITE: i64 = i64::MAX;
+pub const FIRST_USER_HANDLE: u32 = 0x0020;
+pub const LAST_USER_HANDLE: u32 = 0xffef;
+pub const MAX_ATOM_LEN: usize = 255;
+pub const MAXIMUM_WAIT_OBJECTS: usize = 64;
+pub const SERVER_USER_APC_SPECIAL: u32 = 0x01;
+pub const SERVER_USER_APC_CALLBACK_DATA_CONTEXT: u32 = 0x02;
 
 #[repr(i32)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -966,3 +975,6638 @@ pub const REQUEST_NAMES: [&str; REQ_NB_REQUESTS] = [
     "d3dkmt_mutex_release",
     "fsync_free_shm_idx",
 ];
+
+#[repr(i32)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum SelectOpcode {
+    None = 0,
+    Wait = 1,
+    WaitAll = 2,
+    SignalAndWait = 3,
+    KeyedEventWait = 4,
+    KeyedEventRelease = 5,
+}
+
+impl SelectOpcode {
+    pub fn from_i32(value: i32) -> Option<Self> {
+        match value {
+            0 => Some(Self::None),
+            1 => Some(Self::Wait),
+            2 => Some(Self::WaitAll),
+            3 => Some(Self::SignalAndWait),
+            4 => Some(Self::KeyedEventWait),
+            5 => Some(Self::KeyedEventRelease),
+            _ => None,
+        }
+    }
+}
+
+#[repr(i32)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum ApcType {
+    None = 0,
+    User = 1,
+    AsyncIo = 2,
+    VirtualAlloc = 3,
+    VirtualAllocEx = 4,
+    VirtualFree = 5,
+    VirtualQuery = 6,
+    VirtualProtect = 7,
+    VirtualFlush = 8,
+    VirtualLock = 9,
+    VirtualUnlock = 10,
+    MapView = 11,
+    MapViewEx = 12,
+    UnmapView = 13,
+    CreateThread = 14,
+    DupHandle = 15,
+}
+
+impl ApcType {
+    pub fn from_i32(value: i32) -> Option<Self> {
+        match value {
+            0 => Some(Self::None),
+            1 => Some(Self::User),
+            2 => Some(Self::AsyncIo),
+            3 => Some(Self::VirtualAlloc),
+            4 => Some(Self::VirtualAllocEx),
+            5 => Some(Self::VirtualFree),
+            6 => Some(Self::VirtualQuery),
+            7 => Some(Self::VirtualProtect),
+            8 => Some(Self::VirtualFlush),
+            9 => Some(Self::VirtualLock),
+            10 => Some(Self::VirtualUnlock),
+            11 => Some(Self::MapView),
+            12 => Some(Self::MapViewEx),
+            13 => Some(Self::UnmapView),
+            14 => Some(Self::CreateThread),
+            15 => Some(Self::DupHandle),
+            _ => None,
+        }
+    }
+}
+
+#[repr(i32)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum InprocSyncType {
+    Unknown = 0,
+    Internal = 1,
+    Event = 2,
+    Mutex = 3,
+    Semaphore = 4,
+}
+
+impl InprocSyncType {
+    pub fn from_i32(value: i32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Unknown),
+            1 => Some(Self::Internal),
+            2 => Some(Self::Event),
+            3 => Some(Self::Mutex),
+            4 => Some(Self::Semaphore),
+            _ => None,
+        }
+    }
+}
+
+#[repr(i32)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum FsyncType {
+    Semaphore = 1,
+    AutoEvent = 2,
+    ManualEvent = 3,
+    Mutex = 4,
+    AutoServer = 5,
+    ManualServer = 6,
+    Queue = 7,
+}
+
+impl FsyncType {
+    pub fn from_i32(value: i32) -> Option<Self> {
+        match value {
+            1 => Some(Self::Semaphore),
+            2 => Some(Self::AutoEvent),
+            3 => Some(Self::ManualEvent),
+            4 => Some(Self::Mutex),
+            5 => Some(Self::AutoServer),
+            6 => Some(Self::ManualServer),
+            7 => Some(Self::Queue),
+            _ => None,
+        }
+    }
+}
+
+#[repr(i32)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum IrpType {
+    None = 0,
+    Create = 1,
+    Close = 2,
+    Read = 3,
+    Write = 4,
+    Flush = 5,
+    Ioctl = 6,
+    Volume = 7,
+    Free = 8,
+    Cancel = 9,
+}
+
+impl IrpType {
+    pub fn from_i32(value: i32) -> Option<Self> {
+        match value {
+            0 => Some(Self::None),
+            1 => Some(Self::Create),
+            2 => Some(Self::Close),
+            3 => Some(Self::Read),
+            4 => Some(Self::Write),
+            5 => Some(Self::Flush),
+            6 => Some(Self::Ioctl),
+            7 => Some(Self::Volume),
+            8 => Some(Self::Free),
+            9 => Some(Self::Cancel),
+            _ => None,
+        }
+    }
+}
+
+// Skipped structs with external header dependencies: send_hardware_message_request
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct RequestHeader {
+    pub req: i32,
+    pub request_size: u32,
+    pub reply_size: u32,
+}
+const _: () = assert!(core::mem::size_of::<RequestHeader>() == REQUEST_HEADER_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ReplyHeader {
+    pub error: u32,
+    pub reply_size: u32,
+}
+const _: () = assert!(core::mem::size_of::<ReplyHeader>() == REPLY_HEADER_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct WakeUpReply {
+    pub cookie: u64,
+    pub signaled: i32,
+    pub __pad: i32,
+}
+const _: () = assert!(core::mem::size_of::<WakeUpReply>() == 16);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct Luid {
+    pub low_part: u32,
+    pub high_part: i32,
+}
+const _: () = assert!(core::mem::size_of::<Luid>() == 8);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct LuidAttr {
+    pub luid: Luid,
+    pub attrs: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ObjectAttributes {
+    pub rootdir: u32,
+    pub attributes: u32,
+    pub sd_len: u32,
+    pub name_len: u32,
+}
+const _: () = assert!(core::mem::size_of::<ObjectAttributes>() == 16);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AsyncData {
+    pub handle: u32,
+    pub event: u32,
+    pub iosb: u64,
+    pub user: u64,
+    pub apc: u64,
+    pub apc_context: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GenericMap {
+    pub read: u32,
+    pub write: u32,
+    pub exec: u32,
+    pub all: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ObjLocator {
+    pub id: u64,
+    pub offset: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct Rectangle {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct StartupInfoData {
+    pub debug_flags: u32,
+    pub console_flags: u32,
+    pub console: u32,
+    pub hstdin: u32,
+    pub hstdout: u32,
+    pub hstderr: u32,
+    pub x: u32,
+    pub y: u32,
+    pub xsize: u32,
+    pub ysize: u32,
+    pub xchars: u32,
+    pub ychars: u32,
+    pub attribute: u32,
+    pub flags: u32,
+    pub show: u32,
+    pub process_group_id: u32,
+    pub curdir_len: u32,
+    pub dllpath_len: u32,
+    pub imagepath_len: u32,
+    pub cmdline_len: u32,
+    pub title_len: u32,
+    pub desktop_len: u32,
+    pub shellinfo_len: u32,
+    pub runtime_len: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct CpuTopologyOverride {
+    pub cpu_count: u32,
+    pub host_cpu_id: [u8; 64],
+}
+impl Default for CpuTopologyOverride {
+    fn default() -> Self {
+        // Safety: all protocol structs/unions are plain-old-data where zero is valid.
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct UserApc {
+    pub r#type: i32,
+    pub flags: u32,
+    pub func: u64,
+    pub args: [u64; 3],
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct SelectOpWait {
+    pub op: i32,
+    pub handles: [u32; MAXIMUM_WAIT_OBJECTS],
+    pub __pad: i32,
+}
+impl Default for SelectOpWait {
+    fn default() -> Self {
+        // Safety: all protocol structs/unions are plain-old-data where zero is valid.
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SelectOpSignalAndWait {
+    pub op: i32,
+    pub wait: u32,
+    pub signal: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SelectOpKeyedEvent {
+    pub op: i32,
+    pub handle: u32,
+    pub key: u64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union SelectOp {
+    pub op: i32,
+    pub wait: SelectOpWait,
+    pub signal_and_wait: SelectOpSignalAndWait,
+    pub keyed_event: SelectOpKeyedEvent,
+}
+impl Default for SelectOp {
+    fn default() -> Self {
+        // Safety: all protocol structs/unions are plain-old-data where zero is valid.
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcCallAsyncIo {
+    pub r#type: i32,
+    pub status: u32,
+    pub user: u64,
+    pub sb: u64,
+    pub result: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcCallVirtualAlloc {
+    pub r#type: i32,
+    pub op_type: u32,
+    pub addr: u64,
+    pub size: u64,
+    pub zero_bits: u64,
+    pub prot: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcCallVirtualAllocEx {
+    pub r#type: i32,
+    pub op_type: u32,
+    pub addr: u64,
+    pub size: u64,
+    pub limit_low: u64,
+    pub limit_high: u64,
+    pub align: u64,
+    pub prot: u32,
+    pub attributes: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcCallVirtualFree {
+    pub r#type: i32,
+    pub op_type: u32,
+    pub addr: u64,
+    pub size: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcCallVirtualQuery {
+    pub r#type: i32,
+    pub __pad: i32,
+    pub addr: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcCallVirtualProtect {
+    pub r#type: i32,
+    pub prot: u32,
+    pub addr: u64,
+    pub size: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcCallVirtualFlush {
+    pub r#type: i32,
+    pub __pad: i32,
+    pub addr: u64,
+    pub size: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcCallVirtualLock {
+    pub r#type: i32,
+    pub __pad: i32,
+    pub addr: u64,
+    pub size: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcCallVirtualUnlock {
+    pub r#type: i32,
+    pub __pad: i32,
+    pub addr: u64,
+    pub size: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcCallMapView {
+    pub r#type: i32,
+    pub handle: u32,
+    pub addr: u64,
+    pub size: u64,
+    pub offset: u64,
+    pub zero_bits: u64,
+    pub alloc_type: u32,
+    pub prot: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcCallMapViewEx {
+    pub r#type: i32,
+    pub handle: u32,
+    pub addr: u64,
+    pub size: u64,
+    pub offset: u64,
+    pub limit_low: u64,
+    pub limit_high: u64,
+    pub alloc_type: u32,
+    pub prot: u32,
+    pub machine: u16,
+    pub __pad: [u16; 3],
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcCallUnmapView {
+    pub r#type: i32,
+    pub flags: u32,
+    pub addr: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcCallCreateThread {
+    pub r#type: i32,
+    pub flags: u32,
+    pub func: u64,
+    pub arg: u64,
+    pub zero_bits: u64,
+    pub reserve: u64,
+    pub commit: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcCallDupHandle {
+    pub r#type: i32,
+    pub src_handle: u32,
+    pub dst_process: u32,
+    pub access: u32,
+    pub attributes: u32,
+    pub options: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union ApcCall {
+    pub r#type: i32,
+    pub user: UserApc,
+    pub async_io: ApcCallAsyncIo,
+    pub virtual_alloc: ApcCallVirtualAlloc,
+    pub virtual_alloc_ex: ApcCallVirtualAllocEx,
+    pub virtual_free: ApcCallVirtualFree,
+    pub virtual_query: ApcCallVirtualQuery,
+    pub virtual_protect: ApcCallVirtualProtect,
+    pub virtual_flush: ApcCallVirtualFlush,
+    pub virtual_lock: ApcCallVirtualLock,
+    pub virtual_unlock: ApcCallVirtualUnlock,
+    pub map_view: ApcCallMapView,
+    pub map_view_ex: ApcCallMapViewEx,
+    pub unmap_view: ApcCallUnmapView,
+    pub create_thread: ApcCallCreateThread,
+    pub dup_handle: ApcCallDupHandle,
+}
+impl Default for ApcCall {
+    fn default() -> Self {
+        // Safety: all protocol structs/unions are plain-old-data where zero is valid.
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcResultAsyncIo {
+    pub r#type: i32,
+    pub status: u32,
+    pub total: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcResultVirtualAlloc {
+    pub r#type: i32,
+    pub status: u32,
+    pub addr: u64,
+    pub size: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcResultVirtualAllocEx {
+    pub r#type: i32,
+    pub status: u32,
+    pub addr: u64,
+    pub size: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcResultVirtualFree {
+    pub r#type: i32,
+    pub status: u32,
+    pub addr: u64,
+    pub size: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcResultVirtualQuery {
+    pub r#type: i32,
+    pub status: u32,
+    pub base: u64,
+    pub alloc_base: u64,
+    pub size: u64,
+    pub state: u16,
+    pub prot: u16,
+    pub alloc_prot: u16,
+    pub alloc_type: u16,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcResultVirtualProtect {
+    pub r#type: i32,
+    pub status: u32,
+    pub addr: u64,
+    pub size: u64,
+    pub prot: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcResultVirtualFlush {
+    pub r#type: i32,
+    pub status: u32,
+    pub addr: u64,
+    pub size: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcResultVirtualLock {
+    pub r#type: i32,
+    pub status: u32,
+    pub addr: u64,
+    pub size: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcResultVirtualUnlock {
+    pub r#type: i32,
+    pub status: u32,
+    pub addr: u64,
+    pub size: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcResultMapView {
+    pub r#type: i32,
+    pub status: u32,
+    pub addr: u64,
+    pub size: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcResultMapViewEx {
+    pub r#type: i32,
+    pub status: u32,
+    pub addr: u64,
+    pub size: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcResultUnmapView {
+    pub r#type: i32,
+    pub status: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcResultCreateThread {
+    pub r#type: i32,
+    pub status: u32,
+    pub pid: u32,
+    pub tid: u32,
+    pub teb: u64,
+    pub handle: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcResultDupHandle {
+    pub r#type: i32,
+    pub status: u32,
+    pub handle: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ApcResultBreakProcess {
+    pub r#type: i32,
+    pub status: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union ApcResult {
+    pub r#type: i32,
+    pub async_io: ApcResultAsyncIo,
+    pub virtual_alloc: ApcResultVirtualAlloc,
+    pub virtual_alloc_ex: ApcResultVirtualAllocEx,
+    pub virtual_free: ApcResultVirtualFree,
+    pub virtual_query: ApcResultVirtualQuery,
+    pub virtual_protect: ApcResultVirtualProtect,
+    pub virtual_flush: ApcResultVirtualFlush,
+    pub virtual_lock: ApcResultVirtualLock,
+    pub virtual_unlock: ApcResultVirtualUnlock,
+    pub map_view: ApcResultMapView,
+    pub map_view_ex: ApcResultMapViewEx,
+    pub unmap_view: ApcResultUnmapView,
+    pub create_thread: ApcResultCreateThread,
+    pub dup_handle: ApcResultDupHandle,
+    pub break_process: ApcResultBreakProcess,
+}
+impl Default for ApcResult {
+    fn default() -> Self {
+        // Safety: all protocol structs/unions are plain-old-data where zero is valid.
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct IrpParamsCreate {
+    pub r#type: i32,
+    pub access: u32,
+    pub sharing: u32,
+    pub options: u32,
+    pub device: u64,
+    pub file: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct IrpParamsClose {
+    pub r#type: i32,
+    pub __pad: i32,
+    pub file: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct IrpParamsRead {
+    pub r#type: i32,
+    pub key: u32,
+    pub out_size: u32,
+    pub __pad: i32,
+    pub file: u64,
+    pub pos: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct IrpParamsWrite {
+    pub r#type: i32,
+    pub key: u32,
+    pub file: u64,
+    pub pos: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct IrpParamsFlush {
+    pub r#type: i32,
+    pub __pad: i32,
+    pub file: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct IrpParamsIoctl {
+    pub r#type: i32,
+    pub code: u32,
+    pub out_size: u32,
+    pub __pad: i32,
+    pub file: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct IrpParamsVolume {
+    pub r#type: i32,
+    pub info_class: u32,
+    pub out_size: u32,
+    pub __pad: i32,
+    pub file: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct IrpParamsFree {
+    pub r#type: i32,
+    pub __pad: i32,
+    pub obj: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct IrpParamsCancel {
+    pub r#type: i32,
+    pub __pad: i32,
+    pub irp: u64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union IrpParams {
+    pub r#type: i32,
+    pub create: IrpParamsCreate,
+    pub close: IrpParamsClose,
+    pub read: IrpParamsRead,
+    pub write: IrpParamsWrite,
+    pub flush: IrpParamsFlush,
+    pub ioctl: IrpParamsIoctl,
+    pub volume: IrpParamsVolume,
+    pub free: IrpParamsFree,
+    pub cancel: IrpParamsCancel,
+}
+impl Default for IrpParams {
+    fn default() -> Self {
+        // Safety: all protocol structs/unions are plain-old-data where zero is valid.
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct NewProcessRequest {
+    pub __header: RequestHeader,
+    pub token: u32,
+    pub debug: u32,
+    pub parent_process: u32,
+    pub flags: u32,
+    pub socket_fd: i32,
+    pub access: u32,
+    pub machine: u16,
+    pub __pad_38: [u8; 2],
+    pub info_size: u32,
+    pub handles_size: u32,
+    pub jobs_size: u32,
+    pub __pad_52: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<NewProcessRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct NewProcessReply {
+    pub __header: ReplyHeader,
+    pub info: u32,
+    pub pid: u32,
+    pub handle: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<NewProcessReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetNewProcessInfoRequest {
+    pub __header: RequestHeader,
+    pub info: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetNewProcessInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetNewProcessInfoReply {
+    pub __header: ReplyHeader,
+    pub success: i32,
+    pub exit_code: i32,
+}
+const _: () = assert!(core::mem::size_of::<GetNewProcessInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct NewThreadRequest {
+    pub __header: RequestHeader,
+    pub process: u32,
+    pub access: u32,
+    pub flags: u32,
+    pub request_fd: i32,
+    pub is_system: i32,
+}
+const _: () = assert!(core::mem::size_of::<NewThreadRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct NewThreadReply {
+    pub __header: ReplyHeader,
+    pub tid: u32,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<NewThreadReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetStartupInfoRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetStartupInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetStartupInfoReply {
+    pub __header: ReplyHeader,
+    pub info_size: u32,
+    pub machine: u16,
+    pub __pad_14: [u8; 2],
+}
+const _: () = assert!(core::mem::size_of::<GetStartupInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct InitProcessDoneRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+    pub teb: u64,
+    pub peb: u64,
+    pub ldt_copy: u64,
+}
+const _: () = assert!(core::mem::size_of::<InitProcessDoneRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct InitProcessDoneReply {
+    pub __header: ReplyHeader,
+    pub suspend: i32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<InitProcessDoneReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct InitFirstThreadRequest {
+    pub __header: RequestHeader,
+    pub unix_pid: i32,
+    pub unix_tid: i32,
+    pub debug_level: i32,
+    pub reply_fd: i32,
+    pub wait_fd: i32,
+}
+const _: () = assert!(core::mem::size_of::<InitFirstThreadRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct InitFirstThreadReply {
+    pub __header: ReplyHeader,
+    pub pid: u32,
+    pub tid: u32,
+    pub server_start: i64,
+    pub session_id: u32,
+    pub inproc_device: u32,
+    pub info_size: u32,
+    pub __pad_36: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<InitFirstThreadReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct InitThreadRequest {
+    pub __header: RequestHeader,
+    pub unix_tid: i32,
+    pub reply_fd: i32,
+    pub wait_fd: i32,
+    pub teb: u64,
+    pub entry: u64,
+}
+const _: () = assert!(core::mem::size_of::<InitThreadRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct InitThreadReply {
+    pub __header: ReplyHeader,
+    pub suspend: i32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<InitThreadReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct TerminateProcessRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub exit_code: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<TerminateProcessRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct TerminateProcessReply {
+    pub __header: ReplyHeader,
+    pub self_: i32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<TerminateProcessReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct TerminateThreadRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub exit_code: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<TerminateThreadRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct TerminateThreadReply {
+    pub __header: ReplyHeader,
+    pub self_: i32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<TerminateThreadReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetProcessInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetProcessInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetProcessInfoReply {
+    pub __header: ReplyHeader,
+    pub pid: u32,
+    pub ppid: u32,
+    pub affinity: u64,
+    pub peb: u64,
+    pub start_time: i64,
+    pub end_time: i64,
+    pub session_id: u32,
+    pub exit_code: i32,
+    pub priority: u16,
+    pub base_priority: u16,
+    pub disable_boost: u16,
+    pub machine: u16,
+}
+const _: () = assert!(core::mem::size_of::<GetProcessInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetProcessDebugInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetProcessDebugInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetProcessDebugInfoReply {
+    pub __header: ReplyHeader,
+    pub debug: u32,
+    pub debug_children: i32,
+}
+const _: () = assert!(core::mem::size_of::<GetProcessDebugInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetProcessImageNameRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub pid: u32,
+    pub win32: i32,
+}
+const _: () = assert!(core::mem::size_of::<GetProcessImageNameRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetProcessImageNameReply {
+    pub __header: ReplyHeader,
+    pub len: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetProcessImageNameReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetProcessVmCountersRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetProcessVmCountersRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetProcessVmCountersReply {
+    pub __header: ReplyHeader,
+    pub peak_virtual_size: u64,
+    pub virtual_size: u64,
+    pub peak_working_set_size: u64,
+    pub working_set_size: u64,
+    pub pagefile_usage: u64,
+    pub peak_pagefile_usage: u64,
+}
+const _: () = assert!(core::mem::size_of::<GetProcessVmCountersReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetProcessInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub affinity: u64,
+    pub priority: i32,
+    pub base_priority: i32,
+    pub disable_boost: i32,
+    pub token: u32,
+    pub mask: i32,
+    pub __pad_44: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetProcessInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetProcessInfoReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetProcessInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetThreadInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub access: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetThreadInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetThreadInfoReply {
+    pub __header: ReplyHeader,
+    pub pid: u32,
+    pub tid: u32,
+    pub teb: u64,
+    pub entry_point: u64,
+    pub affinity: u64,
+    pub exit_code: i32,
+    pub priority: i32,
+    pub base_priority: i32,
+    pub suspend_count: i32,
+    pub flags: u32,
+    pub desc_len: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetThreadInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetThreadTimesRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetThreadTimesRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetThreadTimesReply {
+    pub __header: ReplyHeader,
+    pub creation_time: i64,
+    pub exit_time: i64,
+    pub unix_pid: i32,
+    pub unix_tid: i32,
+}
+const _: () = assert!(core::mem::size_of::<GetThreadTimesReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetThreadInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub priority: i32,
+    pub base_priority: i32,
+    pub affinity: u64,
+    pub system_affinity: u64,
+    pub entry_point: u64,
+    pub token: u32,
+    pub disable_boost: i32,
+    pub mask: u32,
+    pub __pad_60: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetThreadInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetThreadInfoReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetThreadInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SuspendThreadRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub waited_handle: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SuspendThreadRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SuspendThreadReply {
+    pub __header: ReplyHeader,
+    pub count: i32,
+    pub wait_handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<SuspendThreadReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ResumeThreadRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<ResumeThreadRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ResumeThreadReply {
+    pub __header: ReplyHeader,
+    pub count: i32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<ResumeThreadReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct QueueApcRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub reserve_handle: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<QueueApcRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct QueueApcReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub self_: i32,
+}
+const _: () = assert!(core::mem::size_of::<QueueApcReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetApcResultRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetApcResultRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct GetApcResultReply {
+    pub __header: ReplyHeader,
+    pub result: ApcResult,
+}
+impl Default for GetApcResultReply {
+    fn default() -> Self {
+        // Safety: all protocol structs/unions are plain-old-data where zero is valid.
+        unsafe { core::mem::zeroed() }
+    }
+}
+const _: () = assert!(core::mem::size_of::<GetApcResultReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CloseHandleRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<CloseHandleRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CloseHandleReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<CloseHandleReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetHandleInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub flags: i32,
+    pub mask: i32,
+}
+const _: () = assert!(core::mem::size_of::<SetHandleInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetHandleInfoReply {
+    pub __header: ReplyHeader,
+    pub old_flags: i32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetHandleInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct DupHandleRequest {
+    pub __header: RequestHeader,
+    pub src_process: u32,
+    pub src_handle: u32,
+    pub dst_process: u32,
+    pub access: u32,
+    pub attributes: u32,
+    pub options: u32,
+    pub __pad_36: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<DupHandleRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct DupHandleReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<DupHandleReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AllocateReserveObjectRequest {
+    pub __header: RequestHeader,
+    pub r#type: i32,
+}
+const _: () = assert!(core::mem::size_of::<AllocateReserveObjectRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AllocateReserveObjectReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<AllocateReserveObjectReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CompareObjectsRequest {
+    pub __header: RequestHeader,
+    pub first: u32,
+    pub second: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CompareObjectsRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CompareObjectsReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<CompareObjectsReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetObjectPermanenceRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub permanent: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetObjectPermanenceRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetObjectPermanenceReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetObjectPermanenceReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenProcessRequest {
+    pub __header: RequestHeader,
+    pub pid: u32,
+    pub access: u32,
+    pub attributes: u32,
+}
+const _: () = assert!(core::mem::size_of::<OpenProcessRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenProcessReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<OpenProcessReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenThreadRequest {
+    pub __header: RequestHeader,
+    pub tid: u32,
+    pub access: u32,
+    pub attributes: u32,
+}
+const _: () = assert!(core::mem::size_of::<OpenThreadRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenThreadReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<OpenThreadReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SelectRequest {
+    pub __header: RequestHeader,
+    pub flags: i32,
+    pub cookie: u64,
+    pub timeout: i64,
+    pub size: u32,
+    pub prev_apc: u32,
+}
+const _: () = assert!(core::mem::size_of::<SelectRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SelectReply {
+    pub __header: ReplyHeader,
+    pub apc_handle: u32,
+    pub signaled: i32,
+}
+const _: () = assert!(core::mem::size_of::<SelectReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateEventRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub manual_reset: i32,
+    pub initial_state: i32,
+}
+const _: () = assert!(core::mem::size_of::<CreateEventRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateEventReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateEventReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct EventOpRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub op: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<EventOpRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct EventOpReply {
+    pub __header: ReplyHeader,
+    pub state: i32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<EventOpReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct QueryEventRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<QueryEventRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct QueryEventReply {
+    pub __header: ReplyHeader,
+    pub manual_reset: i32,
+    pub state: i32,
+}
+const _: () = assert!(core::mem::size_of::<QueryEventReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenEventRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub attributes: u32,
+    pub rootdir: u32,
+}
+const _: () = assert!(core::mem::size_of::<OpenEventRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenEventReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<OpenEventReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateKeyedEventRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+}
+const _: () = assert!(core::mem::size_of::<CreateKeyedEventRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateKeyedEventReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateKeyedEventReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenKeyedEventRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub attributes: u32,
+    pub rootdir: u32,
+}
+const _: () = assert!(core::mem::size_of::<OpenKeyedEventRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenKeyedEventReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<OpenKeyedEventReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateMutexRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub owned: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateMutexRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateMutexReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateMutexReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ReleaseMutexRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<ReleaseMutexRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ReleaseMutexReply {
+    pub __header: ReplyHeader,
+    pub prev_count: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<ReleaseMutexReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenMutexRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub attributes: u32,
+    pub rootdir: u32,
+}
+const _: () = assert!(core::mem::size_of::<OpenMutexRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenMutexReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<OpenMutexReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct QueryMutexRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<QueryMutexRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct QueryMutexReply {
+    pub __header: ReplyHeader,
+    pub count: u32,
+    pub owned: i32,
+    pub abandoned: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<QueryMutexReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateSemaphoreRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub initial: u32,
+    pub max: u32,
+}
+const _: () = assert!(core::mem::size_of::<CreateSemaphoreRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateSemaphoreReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateSemaphoreReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ReleaseSemaphoreRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub count: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<ReleaseSemaphoreRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ReleaseSemaphoreReply {
+    pub __header: ReplyHeader,
+    pub prev_count: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<ReleaseSemaphoreReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct QuerySemaphoreRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<QuerySemaphoreRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct QuerySemaphoreReply {
+    pub __header: ReplyHeader,
+    pub current: u32,
+    pub max: u32,
+}
+const _: () = assert!(core::mem::size_of::<QuerySemaphoreReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenSemaphoreRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub attributes: u32,
+    pub rootdir: u32,
+}
+const _: () = assert!(core::mem::size_of::<OpenSemaphoreRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenSemaphoreReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<OpenSemaphoreReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateFileRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub sharing: u32,
+    pub create: i32,
+    pub options: u32,
+    pub attrs: u32,
+}
+const _: () = assert!(core::mem::size_of::<CreateFileRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateFileReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateFileReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenFileObjectRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub attributes: u32,
+    pub rootdir: u32,
+    pub sharing: u32,
+    pub options: u32,
+}
+const _: () = assert!(core::mem::size_of::<OpenFileObjectRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenFileObjectReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<OpenFileObjectReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AllocFileHandleRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub attributes: u32,
+    pub fd: i32,
+}
+const _: () = assert!(core::mem::size_of::<AllocFileHandleRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AllocFileHandleReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<AllocFileHandleReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetHandleUnixNameRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetHandleUnixNameRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetHandleUnixNameReply {
+    pub __header: ReplyHeader,
+    pub name_len: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetHandleUnixNameReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetHandleFdRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetHandleFdRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetHandleFdReply {
+    pub __header: ReplyHeader,
+    pub r#type: i32,
+    pub cacheable: i32,
+    pub access: u32,
+    pub options: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetHandleFdReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetDirectoryCacheEntryRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetDirectoryCacheEntryRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetDirectoryCacheEntryReply {
+    pub __header: ReplyHeader,
+    pub entry: i32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetDirectoryCacheEntryReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct FlushRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+    pub r#async: AsyncData,
+}
+const _: () = assert!(core::mem::size_of::<FlushRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct FlushReply {
+    pub __header: ReplyHeader,
+    pub event: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<FlushReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetFileInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub info_class: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetFileInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetFileInfoReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<GetFileInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetVolumeInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub r#async: AsyncData,
+    pub info_class: u32,
+    pub __pad_60: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetVolumeInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetVolumeInfoReply {
+    pub __header: ReplyHeader,
+    pub wait: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetVolumeInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct LockFileRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub offset: u64,
+    pub count: u64,
+    pub shared: i32,
+    pub wait: i32,
+}
+const _: () = assert!(core::mem::size_of::<LockFileRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct LockFileReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub overlapped: i32,
+}
+const _: () = assert!(core::mem::size_of::<LockFileReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct UnlockFileRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub offset: u64,
+    pub count: u64,
+}
+const _: () = assert!(core::mem::size_of::<UnlockFileRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct UnlockFileReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<UnlockFileReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct RecvSocketRequest {
+    pub __header: RequestHeader,
+    pub oob: i32,
+    pub r#async: AsyncData,
+    pub force_async: i32,
+    pub __pad_60: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<RecvSocketRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct RecvSocketReply {
+    pub __header: ReplyHeader,
+    pub wait: u32,
+    pub options: u32,
+    pub nonblocking: i32,
+    pub ctrlrecv_options: u32,
+}
+const _: () = assert!(core::mem::size_of::<RecvSocketReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SendSocketRequest {
+    pub __header: RequestHeader,
+    pub flags: u32,
+    pub r#async: AsyncData,
+}
+const _: () = assert!(core::mem::size_of::<SendSocketRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SendSocketReply {
+    pub __header: ReplyHeader,
+    pub wait: u32,
+    pub options: u32,
+    pub nonblocking: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SendSocketReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SocketGetEventsRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub event: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SocketGetEventsRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SocketGetEventsReply {
+    pub __header: ReplyHeader,
+    pub flags: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SocketGetEventsReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SocketSendIcmpIdRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub icmp_id: u16,
+    pub icmp_seq: u16,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SocketSendIcmpIdRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SocketSendIcmpIdReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SocketSendIcmpIdReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SocketGetIcmpIdRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub icmp_seq: u16,
+    pub __pad_18: [u8; 6],
+}
+const _: () = assert!(core::mem::size_of::<SocketGetIcmpIdRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SocketGetIcmpIdReply {
+    pub __header: ReplyHeader,
+    pub icmp_id: u16,
+    pub __pad_10: [u8; 6],
+}
+const _: () = assert!(core::mem::size_of::<SocketGetIcmpIdReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetNextConsoleRequestRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub signal: i32,
+    pub read: i32,
+    pub status: u32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetNextConsoleRequestRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetNextConsoleRequestReply {
+    pub __header: ReplyHeader,
+    pub code: u32,
+    pub output: u32,
+    pub out_size: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetNextConsoleRequestReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ReadDirectoryChangesRequest {
+    pub __header: RequestHeader,
+    pub filter: u32,
+    pub subtree: i32,
+    pub want_data: i32,
+    pub r#async: AsyncData,
+}
+const _: () = assert!(core::mem::size_of::<ReadDirectoryChangesRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ReadDirectoryChangesReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<ReadDirectoryChangesReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ReadChangeRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<ReadChangeRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ReadChangeReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<ReadChangeReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateMappingRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub flags: u32,
+    pub file_access: u32,
+    pub size: u64,
+    pub file_handle: u32,
+    pub __pad_36: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateMappingRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateMappingReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateMappingReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenMappingRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub attributes: u32,
+    pub rootdir: u32,
+}
+const _: () = assert!(core::mem::size_of::<OpenMappingRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenMappingReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<OpenMappingReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetMappingInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub access: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetMappingInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetMappingInfoReply {
+    pub __header: ReplyHeader,
+    pub size: u64,
+    pub flags: u32,
+    pub shared_file: u32,
+    pub name_len: u32,
+    pub total: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetMappingInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetImageMapAddressRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetImageMapAddressRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetImageMapAddressReply {
+    pub __header: ReplyHeader,
+    pub addr: u64,
+}
+const _: () = assert!(core::mem::size_of::<GetImageMapAddressReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct MapViewRequest {
+    pub __header: RequestHeader,
+    pub mapping: u32,
+    pub access: u32,
+    pub __pad_20: [u8; 4],
+    pub base: u64,
+    pub size: u64,
+    pub start: u64,
+}
+const _: () = assert!(core::mem::size_of::<MapViewRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct MapViewReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<MapViewReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct MapImageViewRequest {
+    pub __header: RequestHeader,
+    pub mapping: u32,
+    pub base: u64,
+    pub size: u64,
+    pub offset: u64,
+    pub entry: u32,
+    pub machine: u16,
+    pub __pad_46: [u8; 2],
+}
+const _: () = assert!(core::mem::size_of::<MapImageViewRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct MapImageViewReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<MapImageViewReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct MapBuiltinViewRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<MapBuiltinViewRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct MapBuiltinViewReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<MapBuiltinViewReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetImageViewInfoRequest {
+    pub __header: RequestHeader,
+    pub process: u32,
+    pub addr: u64,
+}
+const _: () = assert!(core::mem::size_of::<GetImageViewInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetImageViewInfoReply {
+    pub __header: ReplyHeader,
+    pub base: u64,
+    pub size: u64,
+}
+const _: () = assert!(core::mem::size_of::<GetImageViewInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct UnmapViewRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+    pub base: u64,
+}
+const _: () = assert!(core::mem::size_of::<UnmapViewRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct UnmapViewReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<UnmapViewReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetMappingCommittedRangeRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+    pub base: u64,
+    pub offset: u64,
+}
+const _: () = assert!(core::mem::size_of::<GetMappingCommittedRangeRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetMappingCommittedRangeReply {
+    pub __header: ReplyHeader,
+    pub size: u64,
+    pub committed: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetMappingCommittedRangeReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AddMappingCommittedRangeRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+    pub base: u64,
+    pub offset: u64,
+    pub size: u64,
+}
+const _: () = assert!(core::mem::size_of::<AddMappingCommittedRangeRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AddMappingCommittedRangeReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<AddMappingCommittedRangeReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct IsSameMappingRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+    pub base1: u64,
+    pub base2: u64,
+}
+const _: () = assert!(core::mem::size_of::<IsSameMappingRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct IsSameMappingReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<IsSameMappingReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetMappingFilenameRequest {
+    pub __header: RequestHeader,
+    pub process: u32,
+    pub addr: u64,
+}
+const _: () = assert!(core::mem::size_of::<GetMappingFilenameRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetMappingFilenameReply {
+    pub __header: ReplyHeader,
+    pub len: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetMappingFilenameReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ListProcessesRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<ListProcessesRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ListProcessesReply {
+    pub __header: ReplyHeader,
+    pub info_size: u32,
+    pub process_count: i32,
+    pub total_thread_count: i32,
+    pub total_name_len: u32,
+}
+const _: () = assert!(core::mem::size_of::<ListProcessesReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateDebugObjRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub flags: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateDebugObjRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateDebugObjReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateDebugObjReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct WaitDebugEventRequest {
+    pub __header: RequestHeader,
+    pub debug: u32,
+}
+const _: () = assert!(core::mem::size_of::<WaitDebugEventRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct WaitDebugEventReply {
+    pub __header: ReplyHeader,
+    pub pid: u32,
+    pub tid: u32,
+}
+const _: () = assert!(core::mem::size_of::<WaitDebugEventReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct QueueExceptionEventRequest {
+    pub __header: RequestHeader,
+    pub first: i32,
+    pub code: u32,
+    pub flags: u32,
+    pub record: u64,
+    pub address: u64,
+    pub len: u32,
+    pub __pad_44: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<QueueExceptionEventRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct QueueExceptionEventReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<QueueExceptionEventReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetExceptionStatusRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetExceptionStatusRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetExceptionStatusReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<GetExceptionStatusReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ContinueDebugEventRequest {
+    pub __header: RequestHeader,
+    pub debug: u32,
+    pub pid: u32,
+    pub tid: u32,
+    pub status: u32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<ContinueDebugEventRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ContinueDebugEventReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<ContinueDebugEventReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct DebugProcessRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub debug: u32,
+    pub attach: i32,
+}
+const _: () = assert!(core::mem::size_of::<DebugProcessRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct DebugProcessReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<DebugProcessReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetDebugObjInfoRequest {
+    pub __header: RequestHeader,
+    pub debug: u32,
+    pub flags: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetDebugObjInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetDebugObjInfoReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetDebugObjInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ReadProcessMemoryRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub addr: u64,
+}
+const _: () = assert!(core::mem::size_of::<ReadProcessMemoryRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ReadProcessMemoryReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<ReadProcessMemoryReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct WriteProcessMemoryRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub addr: u64,
+}
+const _: () = assert!(core::mem::size_of::<WriteProcessMemoryRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct WriteProcessMemoryReply {
+    pub __header: ReplyHeader,
+    pub written: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<WriteProcessMemoryReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateKeyRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub options: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateKeyRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateKeyReply {
+    pub __header: ReplyHeader,
+    pub hkey: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateKeyReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenKeyRequest {
+    pub __header: RequestHeader,
+    pub parent: u32,
+    pub access: u32,
+    pub attributes: u32,
+}
+const _: () = assert!(core::mem::size_of::<OpenKeyRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenKeyReply {
+    pub __header: ReplyHeader,
+    pub hkey: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<OpenKeyReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct DeleteKeyRequest {
+    pub __header: RequestHeader,
+    pub hkey: u32,
+}
+const _: () = assert!(core::mem::size_of::<DeleteKeyRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct DeleteKeyReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<DeleteKeyReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct FlushKeyRequest {
+    pub __header: RequestHeader,
+    pub hkey: u32,
+}
+const _: () = assert!(core::mem::size_of::<FlushKeyRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct FlushKeyReply {
+    pub __header: ReplyHeader,
+    pub timestamp_counter: i64,
+    pub total: u32,
+    pub branch_count: i32,
+}
+const _: () = assert!(core::mem::size_of::<FlushKeyReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct FlushKeyDoneRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+    pub timestamp_counter: i64,
+    pub branch: i32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<FlushKeyDoneRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct FlushKeyDoneReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<FlushKeyDoneReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct EnumKeyRequest {
+    pub __header: RequestHeader,
+    pub hkey: u32,
+    pub index: i32,
+    pub info_class: i32,
+}
+const _: () = assert!(core::mem::size_of::<EnumKeyRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct EnumKeyReply {
+    pub __header: ReplyHeader,
+    pub subkeys: i32,
+    pub max_subkey: i32,
+    pub max_class: i32,
+    pub values: i32,
+    pub max_value: i32,
+    pub max_data: i32,
+    pub modif: i64,
+    pub total: u32,
+    pub namelen: u32,
+}
+const _: () = assert!(core::mem::size_of::<EnumKeyReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetKeyValueRequest {
+    pub __header: RequestHeader,
+    pub hkey: u32,
+    pub r#type: i32,
+    pub namelen: u32,
+}
+const _: () = assert!(core::mem::size_of::<SetKeyValueRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetKeyValueReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetKeyValueReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetKeyValueRequest {
+    pub __header: RequestHeader,
+    pub hkey: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetKeyValueRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetKeyValueReply {
+    pub __header: ReplyHeader,
+    pub r#type: i32,
+    pub total: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetKeyValueReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct EnumKeyValueRequest {
+    pub __header: RequestHeader,
+    pub hkey: u32,
+    pub index: i32,
+    pub info_class: i32,
+}
+const _: () = assert!(core::mem::size_of::<EnumKeyValueRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct EnumKeyValueReply {
+    pub __header: ReplyHeader,
+    pub r#type: i32,
+    pub total: u32,
+    pub namelen: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<EnumKeyValueReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct DeleteKeyValueRequest {
+    pub __header: RequestHeader,
+    pub hkey: u32,
+}
+const _: () = assert!(core::mem::size_of::<DeleteKeyValueRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct DeleteKeyValueReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<DeleteKeyValueReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct LoadRegistryRequest {
+    pub __header: RequestHeader,
+    pub file: u32,
+}
+const _: () = assert!(core::mem::size_of::<LoadRegistryRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct LoadRegistryReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<LoadRegistryReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct UnloadRegistryRequest {
+    pub __header: RequestHeader,
+    pub parent: u32,
+    pub attributes: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<UnloadRegistryRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct UnloadRegistryReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<UnloadRegistryReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SaveRegistryRequest {
+    pub __header: RequestHeader,
+    pub hkey: u32,
+}
+const _: () = assert!(core::mem::size_of::<SaveRegistryRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SaveRegistryReply {
+    pub __header: ReplyHeader,
+    pub total: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SaveRegistryReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetRegistryNotificationRequest {
+    pub __header: RequestHeader,
+    pub hkey: u32,
+    pub event: u32,
+    pub subtree: i32,
+    pub filter: u32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetRegistryNotificationRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetRegistryNotificationReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetRegistryNotificationReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct RenameKeyRequest {
+    pub __header: RequestHeader,
+    pub hkey: u32,
+}
+const _: () = assert!(core::mem::size_of::<RenameKeyRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct RenameKeyReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<RenameKeyReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateTimerRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub manual: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateTimerRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateTimerReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateTimerReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenTimerRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub attributes: u32,
+    pub rootdir: u32,
+}
+const _: () = assert!(core::mem::size_of::<OpenTimerRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenTimerReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<OpenTimerReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetTimerRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub expire: i64,
+    pub callback: u64,
+    pub arg: u64,
+    pub period: i32,
+    pub __pad_44: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetTimerRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetTimerReply {
+    pub __header: ReplyHeader,
+    pub signaled: i32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetTimerReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CancelTimerRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<CancelTimerRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CancelTimerReply {
+    pub __header: ReplyHeader,
+    pub signaled: i32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CancelTimerReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetTimerInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetTimerInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetTimerInfoReply {
+    pub __header: ReplyHeader,
+    pub when: i64,
+    pub signaled: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetTimerInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetThreadContextRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub context: u32,
+    pub flags: u32,
+    pub native_flags: u32,
+    pub machine: u16,
+    pub __pad_30: [u8; 2],
+}
+const _: () = assert!(core::mem::size_of::<GetThreadContextRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetThreadContextReply {
+    pub __header: ReplyHeader,
+    pub self_: i32,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetThreadContextReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetThreadContextRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub native_flags: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetThreadContextRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetThreadContextReply {
+    pub __header: ReplyHeader,
+    pub self_: i32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetThreadContextReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AddAtomRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<AddAtomRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AddAtomReply {
+    pub __header: ReplyHeader,
+    pub atom: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<AddAtomReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct DeleteAtomRequest {
+    pub __header: RequestHeader,
+    pub atom: u32,
+}
+const _: () = assert!(core::mem::size_of::<DeleteAtomRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct DeleteAtomReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<DeleteAtomReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct FindAtomRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<FindAtomRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct FindAtomReply {
+    pub __header: ReplyHeader,
+    pub atom: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<FindAtomReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetAtomInformationRequest {
+    pub __header: RequestHeader,
+    pub atom: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetAtomInformationRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetAtomInformationReply {
+    pub __header: ReplyHeader,
+    pub count: i32,
+    pub pinned: i32,
+    pub total: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetAtomInformationReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AddUserAtomRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<AddUserAtomRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AddUserAtomReply {
+    pub __header: ReplyHeader,
+    pub atom: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<AddUserAtomReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetUserAtomNameRequest {
+    pub __header: RequestHeader,
+    pub atom: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetUserAtomNameRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetUserAtomNameReply {
+    pub __header: ReplyHeader,
+    pub total: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetUserAtomNameReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetMsgQueueHandleRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetMsgQueueHandleRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetMsgQueueHandleReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub idle_event: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetMsgQueueHandleReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetMsgQueueRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetMsgQueueRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetMsgQueueReply {
+    pub __header: ReplyHeader,
+    pub locator: ObjLocator,
+}
+const _: () = assert!(core::mem::size_of::<GetMsgQueueReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetQueueFdRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<SetQueueFdRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetQueueFdReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetQueueFdReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetQueueMaskRequest {
+    pub __header: RequestHeader,
+    pub wake_mask: u32,
+    pub changed_mask: u32,
+    pub poll_events: i32,
+}
+const _: () = assert!(core::mem::size_of::<SetQueueMaskRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetQueueMaskReply {
+    pub __header: ReplyHeader,
+    pub wake_bits: u32,
+    pub changed_bits: u32,
+}
+const _: () = assert!(core::mem::size_of::<SetQueueMaskReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetQueueStatusRequest {
+    pub __header: RequestHeader,
+    pub clear_bits: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetQueueStatusRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetQueueStatusReply {
+    pub __header: ReplyHeader,
+    pub wake_bits: u32,
+    pub changed_bits: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetQueueStatusReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetProcessIdleEventRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetProcessIdleEventRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetProcessIdleEventReply {
+    pub __header: ReplyHeader,
+    pub event: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetProcessIdleEventReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SendMessageRequest {
+    pub __header: RequestHeader,
+    pub id: u32,
+    pub r#type: i32,
+    pub flags: i32,
+    pub win: u32,
+    pub msg: u32,
+    pub wparam: u64,
+    pub lparam: u64,
+    pub timeout: i64,
+}
+const _: () = assert!(core::mem::size_of::<SendMessageRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SendMessageReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SendMessageReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct PostQuitMessageRequest {
+    pub __header: RequestHeader,
+    pub exit_code: i32,
+}
+const _: () = assert!(core::mem::size_of::<PostQuitMessageRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct PostQuitMessageReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<PostQuitMessageReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SendHardwareMessageReply {
+    pub __header: ReplyHeader,
+    pub wait: i32,
+    pub prev_x: i32,
+    pub prev_y: i32,
+    pub new_x: i32,
+    pub new_y: i32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SendHardwareMessageReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct TrackMouseFromPointerRequest {
+    pub __header: RequestHeader,
+    pub win: u32,
+    pub msg: u32,
+    pub pointer_id: u32,
+}
+const _: () = assert!(core::mem::size_of::<TrackMouseFromPointerRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct TrackMouseFromPointerReply {
+    pub __header: ReplyHeader,
+    pub cursor_pos_updated: i32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<TrackMouseFromPointerReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetMessageRequest {
+    pub __header: RequestHeader,
+    pub flags: u32,
+    pub get_win: u32,
+    pub get_first: u32,
+    pub get_last: u32,
+    pub hw_id: u32,
+    pub wake_mask: u32,
+    pub changed_mask: u32,
+    pub internal: u32,
+    pub __pad_44: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetMessageRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetMessageReply {
+    pub __header: ReplyHeader,
+    pub win: u32,
+    pub msg: u32,
+    pub wparam: u64,
+    pub lparam: u64,
+    pub r#type: i32,
+    pub x: i32,
+    pub y: i32,
+    pub time: u32,
+    pub total: u32,
+    pub __pad_52: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetMessageReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ReplyMessageRequest {
+    pub __header: RequestHeader,
+    pub remove: i32,
+    pub result: u64,
+}
+const _: () = assert!(core::mem::size_of::<ReplyMessageRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ReplyMessageReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<ReplyMessageReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AcceptHardwareMessageRequest {
+    pub __header: RequestHeader,
+    pub hw_id: u32,
+}
+const _: () = assert!(core::mem::size_of::<AcceptHardwareMessageRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AcceptHardwareMessageReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<AcceptHardwareMessageReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetMessageReplyRequest {
+    pub __header: RequestHeader,
+    pub cancel: i32,
+}
+const _: () = assert!(core::mem::size_of::<GetMessageReplyRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetMessageReplyReply {
+    pub __header: ReplyHeader,
+    pub result: u64,
+}
+const _: () = assert!(core::mem::size_of::<GetMessageReplyReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetWinTimerRequest {
+    pub __header: RequestHeader,
+    pub win: u32,
+    pub msg: u32,
+    pub rate: u32,
+    pub id: u64,
+    pub lparam: u64,
+}
+const _: () = assert!(core::mem::size_of::<SetWinTimerRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetWinTimerReply {
+    pub __header: ReplyHeader,
+    pub id: u64,
+}
+const _: () = assert!(core::mem::size_of::<SetWinTimerReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct KillWinTimerRequest {
+    pub __header: RequestHeader,
+    pub win: u32,
+    pub id: u64,
+    pub msg: u32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<KillWinTimerRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct KillWinTimerReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<KillWinTimerReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct IsWindowHungRequest {
+    pub __header: RequestHeader,
+    pub win: u32,
+}
+const _: () = assert!(core::mem::size_of::<IsWindowHungRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct IsWindowHungReply {
+    pub __header: ReplyHeader,
+    pub is_hung: i32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<IsWindowHungReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetSerialInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub flags: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetSerialInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetSerialInfoReply {
+    pub __header: ReplyHeader,
+    pub eventmask: u32,
+    pub pending_write: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetSerialInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetSerialInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub flags: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetSerialInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetSerialInfoReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetSerialInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CancelSyncRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub iosb: u64,
+}
+const _: () = assert!(core::mem::size_of::<CancelSyncRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CancelSyncReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<CancelSyncReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct RegisterAsyncRequest {
+    pub __header: RequestHeader,
+    pub r#type: i32,
+    pub r#async: AsyncData,
+    pub count: i32,
+    pub __pad_60: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<RegisterAsyncRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct RegisterAsyncReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<RegisterAsyncReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CancelAsyncRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub iosb: u64,
+    pub only_thread: i32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CancelAsyncRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CancelAsyncReply {
+    pub __header: ReplyHeader,
+    pub cancel_handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CancelAsyncReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetAsyncResultRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+    pub user_arg: u64,
+}
+const _: () = assert!(core::mem::size_of::<GetAsyncResultRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetAsyncResultReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<GetAsyncResultReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetAsyncDirectResultRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub information: u64,
+    pub status: u32,
+    pub mark_pending: i32,
+}
+const _: () = assert!(core::mem::size_of::<SetAsyncDirectResultRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetAsyncDirectResultReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetAsyncDirectResultReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ReadRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+    pub r#async: AsyncData,
+    pub pos: u64,
+}
+const _: () = assert!(core::mem::size_of::<ReadRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ReadReply {
+    pub __header: ReplyHeader,
+    pub wait: u32,
+    pub options: u32,
+}
+const _: () = assert!(core::mem::size_of::<ReadReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct WriteRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+    pub r#async: AsyncData,
+    pub pos: u64,
+}
+const _: () = assert!(core::mem::size_of::<WriteRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct WriteReply {
+    pub __header: ReplyHeader,
+    pub wait: u32,
+    pub options: u32,
+    pub size: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<WriteReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct IoctlRequest {
+    pub __header: RequestHeader,
+    pub code: u32,
+    pub r#async: AsyncData,
+}
+const _: () = assert!(core::mem::size_of::<IoctlRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct IoctlReply {
+    pub __header: ReplyHeader,
+    pub wait: u32,
+    pub options: u32,
+}
+const _: () = assert!(core::mem::size_of::<IoctlReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetIrpResultRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub status: u32,
+    pub size: u32,
+}
+const _: () = assert!(core::mem::size_of::<SetIrpResultRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetIrpResultReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetIrpResultReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateNamedPipeRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub options: u32,
+    pub sharing: u32,
+    pub disposition: u32,
+    pub maxinstances: u32,
+    pub outsize: u32,
+    pub insize: u32,
+    pub timeout: i64,
+    pub flags: u32,
+    pub __pad_52: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateNamedPipeRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateNamedPipeReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub created: i32,
+}
+const _: () = assert!(core::mem::size_of::<CreateNamedPipeReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetNamedPipeInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub flags: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetNamedPipeInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetNamedPipeInfoReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetNamedPipeInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateWindowRequest {
+    pub __header: RequestHeader,
+    pub parent: u32,
+    pub owner: u32,
+    pub atom: u32,
+    pub class_instance: u64,
+    pub instance: u64,
+    pub dpi_context: u32,
+    pub style: u32,
+    pub ex_style: u32,
+    pub __pad_52: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateWindowRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateWindowReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub parent: u32,
+    pub owner: u32,
+    pub extra: i32,
+    pub class_ptr: u64,
+}
+const _: () = assert!(core::mem::size_of::<CreateWindowReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct DestroyWindowRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<DestroyWindowRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct DestroyWindowReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<DestroyWindowReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetDesktopWindowRequest {
+    pub __header: RequestHeader,
+    pub force: i32,
+}
+const _: () = assert!(core::mem::size_of::<GetDesktopWindowRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetDesktopWindowReply {
+    pub __header: ReplyHeader,
+    pub top_window: u32,
+    pub msg_window: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetDesktopWindowReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetWindowOwnerRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub owner: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetWindowOwnerRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetWindowOwnerReply {
+    pub __header: ReplyHeader,
+    pub full_owner: u32,
+    pub prev_owner: u32,
+}
+const _: () = assert!(core::mem::size_of::<SetWindowOwnerReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub offset: i32,
+    pub size: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetWindowInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowInfoReply {
+    pub __header: ReplyHeader,
+    pub last_active: u32,
+    pub is_unicode: i32,
+    pub info: u64,
+}
+const _: () = assert!(core::mem::size_of::<GetWindowInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct InitWindowInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub style: u32,
+    pub ex_style: u32,
+    pub is_unicode: i16,
+    pub __pad_26: [u8; 6],
+}
+const _: () = assert!(core::mem::size_of::<InitWindowInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct InitWindowInfoReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<InitWindowInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetWindowInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub offset: i32,
+    pub size: u32,
+    pub new_info: u64,
+}
+const _: () = assert!(core::mem::size_of::<SetWindowInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetWindowInfoReply {
+    pub __header: ReplyHeader,
+    pub old_info: u64,
+}
+const _: () = assert!(core::mem::size_of::<SetWindowInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetParentRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub parent: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetParentRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetParentReply {
+    pub __header: ReplyHeader,
+    pub old_parent: u32,
+    pub full_parent: u32,
+}
+const _: () = assert!(core::mem::size_of::<SetParentReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowParentsRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetWindowParentsRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowParentsReply {
+    pub __header: ReplyHeader,
+    pub count: i32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetWindowParentsReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowListRequest {
+    pub __header: RequestHeader,
+    pub desktop: u32,
+    pub handle: u32,
+    pub tid: u32,
+    pub children: i32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetWindowListRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowListReply {
+    pub __header: ReplyHeader,
+    pub count: i32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetWindowListReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetClassWindowsRequest {
+    pub __header: RequestHeader,
+    pub parent: u32,
+    pub child: u32,
+    pub atom: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetClassWindowsRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetClassWindowsReply {
+    pub __header: ReplyHeader,
+    pub count: i32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetClassWindowsReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowChildrenFromPointRequest {
+    pub __header: RequestHeader,
+    pub parent: u32,
+    pub x: i32,
+    pub y: i32,
+    pub dpi: i32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetWindowChildrenFromPointRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowChildrenFromPointReply {
+    pub __header: ReplyHeader,
+    pub count: i32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetWindowChildrenFromPointReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowTreeRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetWindowTreeRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowTreeReply {
+    pub __header: ReplyHeader,
+    pub parent: u32,
+    pub owner: u32,
+    pub next_sibling: u32,
+    pub prev_sibling: u32,
+    pub first_sibling: u32,
+    pub last_sibling: u32,
+    pub first_child: u32,
+    pub last_child: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetWindowTreeReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetWindowPosRequest {
+    pub __header: RequestHeader,
+    pub swp_flags: u16,
+    pub paint_flags: u16,
+    pub monitor_dpi: u32,
+    pub handle: u32,
+    pub previous: u32,
+    pub window: Rectangle,
+    pub client: Rectangle,
+    pub __pad_60: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetWindowPosRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetWindowPosReply {
+    pub __header: ReplyHeader,
+    pub new_style: u32,
+    pub new_ex_style: u32,
+    pub surface_win: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetWindowPosReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowRectanglesRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub relative: i32,
+    pub dpi: i32,
+}
+const _: () = assert!(core::mem::size_of::<GetWindowRectanglesRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowRectanglesReply {
+    pub __header: ReplyHeader,
+    pub window: Rectangle,
+    pub client: Rectangle,
+}
+const _: () = assert!(core::mem::size_of::<GetWindowRectanglesReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowTextRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetWindowTextRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowTextReply {
+    pub __header: ReplyHeader,
+    pub length: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetWindowTextReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetWindowTextRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<SetWindowTextRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetWindowTextReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetWindowTextReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowsOffsetRequest {
+    pub __header: RequestHeader,
+    pub from: u32,
+    pub to: u32,
+    pub dpi: i32,
+}
+const _: () = assert!(core::mem::size_of::<GetWindowsOffsetRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowsOffsetReply {
+    pub __header: ReplyHeader,
+    pub x: i32,
+    pub y: i32,
+    pub mirror: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetWindowsOffsetReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetVisibleRegionRequest {
+    pub __header: RequestHeader,
+    pub window: u32,
+    pub flags: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetVisibleRegionRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetVisibleRegionReply {
+    pub __header: ReplyHeader,
+    pub top_win: u32,
+    pub top_rect: Rectangle,
+    pub win_rect: Rectangle,
+    pub paint_flags: u32,
+    pub total_size: u32,
+    pub __pad_52: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetVisibleRegionReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowRegionRequest {
+    pub __header: RequestHeader,
+    pub window: u32,
+    pub surface: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetWindowRegionRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowRegionReply {
+    pub __header: ReplyHeader,
+    pub visible_rect: Rectangle,
+    pub total_size: u32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetWindowRegionReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetWindowRegionRequest {
+    pub __header: RequestHeader,
+    pub window: u32,
+    pub redraw: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetWindowRegionRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetWindowRegionReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetWindowRegionReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetUpdateRegionRequest {
+    pub __header: RequestHeader,
+    pub window: u32,
+    pub from_child: u32,
+    pub flags: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetUpdateRegionRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetUpdateRegionReply {
+    pub __header: ReplyHeader,
+    pub child: u32,
+    pub flags: u32,
+    pub total_size: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetUpdateRegionReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct UpdateWindowZorderRequest {
+    pub __header: RequestHeader,
+    pub window: u32,
+    pub rect: Rectangle,
+}
+const _: () = assert!(core::mem::size_of::<UpdateWindowZorderRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct UpdateWindowZorderReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<UpdateWindowZorderReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct RedrawWindowRequest {
+    pub __header: RequestHeader,
+    pub window: u32,
+    pub flags: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<RedrawWindowRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct RedrawWindowReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<RedrawWindowReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetWindowPropertyRequest {
+    pub __header: RequestHeader,
+    pub window: u32,
+    pub data: u64,
+    pub atom: u32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetWindowPropertyRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetWindowPropertyReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetWindowPropertyReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct RemoveWindowPropertyRequest {
+    pub __header: RequestHeader,
+    pub window: u32,
+    pub atom: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<RemoveWindowPropertyRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct RemoveWindowPropertyReply {
+    pub __header: ReplyHeader,
+    pub data: u64,
+}
+const _: () = assert!(core::mem::size_of::<RemoveWindowPropertyReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowPropertyRequest {
+    pub __header: RequestHeader,
+    pub window: u32,
+    pub atom: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetWindowPropertyRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowPropertyReply {
+    pub __header: ReplyHeader,
+    pub data: u64,
+}
+const _: () = assert!(core::mem::size_of::<GetWindowPropertyReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowPropertiesRequest {
+    pub __header: RequestHeader,
+    pub window: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetWindowPropertiesRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowPropertiesReply {
+    pub __header: ReplyHeader,
+    pub total: i32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetWindowPropertiesReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateWinstationRequest {
+    pub __header: RequestHeader,
+    pub flags: u32,
+    pub access: u32,
+    pub attributes: u32,
+    pub rootdir: u32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateWinstationRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateWinstationReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateWinstationReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenWinstationRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub attributes: u32,
+    pub rootdir: u32,
+}
+const _: () = assert!(core::mem::size_of::<OpenWinstationRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenWinstationReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<OpenWinstationReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CloseWinstationRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<CloseWinstationRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CloseWinstationReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<CloseWinstationReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetWinstationMonitorsRequest {
+    pub __header: RequestHeader,
+    pub increment: i32,
+}
+const _: () = assert!(core::mem::size_of::<SetWinstationMonitorsRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetWinstationMonitorsReply {
+    pub __header: ReplyHeader,
+    pub serial: u64,
+}
+const _: () = assert!(core::mem::size_of::<SetWinstationMonitorsReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetProcessWinstationRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetProcessWinstationRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetProcessWinstationReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetProcessWinstationReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetProcessWinstationRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<SetProcessWinstationRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetProcessWinstationReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetProcessWinstationReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct EnumWinstationRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<EnumWinstationRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct EnumWinstationReply {
+    pub __header: ReplyHeader,
+    pub count: u32,
+    pub total: u32,
+}
+const _: () = assert!(core::mem::size_of::<EnumWinstationReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateDesktopRequest {
+    pub __header: RequestHeader,
+    pub flags: u32,
+    pub access: u32,
+    pub attributes: u32,
+}
+const _: () = assert!(core::mem::size_of::<CreateDesktopRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateDesktopReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateDesktopReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenDesktopRequest {
+    pub __header: RequestHeader,
+    pub winsta: u32,
+    pub flags: u32,
+    pub access: u32,
+    pub attributes: u32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<OpenDesktopRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenDesktopReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<OpenDesktopReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenInputDesktopRequest {
+    pub __header: RequestHeader,
+    pub flags: u32,
+    pub access: u32,
+    pub attributes: u32,
+}
+const _: () = assert!(core::mem::size_of::<OpenInputDesktopRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenInputDesktopReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<OpenInputDesktopReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetInputDesktopRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<SetInputDesktopRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetInputDesktopReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetInputDesktopReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CloseDesktopRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<CloseDesktopRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CloseDesktopReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<CloseDesktopReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetThreadDesktopRequest {
+    pub __header: RequestHeader,
+    pub tid: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetThreadDesktopRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetThreadDesktopReply {
+    pub __header: ReplyHeader,
+    pub locator: ObjLocator,
+    pub handle: u32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetThreadDesktopReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetThreadLayoutRequest {
+    pub __header: RequestHeader,
+    pub tid: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetThreadLayoutRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetThreadLayoutReply {
+    pub __header: ReplyHeader,
+    pub layout: u64,
+}
+const _: () = assert!(core::mem::size_of::<GetThreadLayoutReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetThreadLayoutRequest {
+    pub __header: RequestHeader,
+    pub tid: u32,
+    pub layout: u64,
+}
+const _: () = assert!(core::mem::size_of::<SetThreadLayoutRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetThreadLayoutReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetThreadLayoutReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetThreadDesktopRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<SetThreadDesktopRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetThreadDesktopReply {
+    pub __header: ReplyHeader,
+    pub locator: ObjLocator,
+}
+const _: () = assert!(core::mem::size_of::<SetThreadDesktopReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetUserObjectInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub flags: u32,
+    pub obj_flags: u32,
+    pub close_timeout: i64,
+}
+const _: () = assert!(core::mem::size_of::<SetUserObjectInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetUserObjectInfoReply {
+    pub __header: ReplyHeader,
+    pub is_desktop: i32,
+    pub old_obj_flags: u32,
+}
+const _: () = assert!(core::mem::size_of::<SetUserObjectInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct RegisterHotkeyRequest {
+    pub __header: RequestHeader,
+    pub window: u32,
+    pub id: i32,
+    pub flags: u32,
+    pub vkey: u32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<RegisterHotkeyRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct RegisterHotkeyReply {
+    pub __header: ReplyHeader,
+    pub replaced: i32,
+    pub flags: u32,
+    pub vkey: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<RegisterHotkeyReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct UnregisterHotkeyRequest {
+    pub __header: RequestHeader,
+    pub window: u32,
+    pub id: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<UnregisterHotkeyRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct UnregisterHotkeyReply {
+    pub __header: ReplyHeader,
+    pub flags: u32,
+    pub vkey: u32,
+}
+const _: () = assert!(core::mem::size_of::<UnregisterHotkeyReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AttachThreadInputRequest {
+    pub __header: RequestHeader,
+    pub tid_from: u32,
+    pub tid_to: u32,
+    pub attach: i32,
+}
+const _: () = assert!(core::mem::size_of::<AttachThreadInputRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AttachThreadInputReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<AttachThreadInputReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetThreadInputRequest {
+    pub __header: RequestHeader,
+    pub tid: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetThreadInputRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetThreadInputReply {
+    pub __header: ReplyHeader,
+    pub locator: ObjLocator,
+}
+const _: () = assert!(core::mem::size_of::<GetThreadInputReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetUserInputTimeRequest {
+    pub __header: RequestHeader,
+    pub set: i32,
+}
+const _: () = assert!(core::mem::size_of::<SetUserInputTimeRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetUserInputTimeReply {
+    pub __header: ReplyHeader,
+    pub time: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetUserInputTimeReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetKeyStateRequest {
+    pub __header: RequestHeader,
+    pub r#async: i32,
+    pub key: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetKeyStateRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetKeyStateReply {
+    pub __header: ReplyHeader,
+    pub state: u8,
+    pub __pad_9: [u8; 7],
+}
+const _: () = assert!(core::mem::size_of::<GetKeyStateReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetKeyStateRequest {
+    pub __header: RequestHeader,
+    pub r#async: i32,
+}
+const _: () = assert!(core::mem::size_of::<SetKeyStateRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetKeyStateReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetKeyStateReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetForegroundWindowRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub internal: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetForegroundWindowRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetForegroundWindowReply {
+    pub __header: ReplyHeader,
+    pub previous: u32,
+    pub send_msg_old: i32,
+    pub send_msg_new: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetForegroundWindowReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetFocusWindowRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<SetFocusWindowRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetFocusWindowReply {
+    pub __header: ReplyHeader,
+    pub previous: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetFocusWindowReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetActiveWindowRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<SetActiveWindowRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetActiveWindowReply {
+    pub __header: ReplyHeader,
+    pub previous: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetActiveWindowReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetCaptureWindowRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub flags: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetCaptureWindowRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetCaptureWindowReply {
+    pub __header: ReplyHeader,
+    pub previous: u32,
+    pub full_handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<SetCaptureWindowReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetCaretWindowRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub width: i32,
+    pub height: i32,
+}
+const _: () = assert!(core::mem::size_of::<SetCaretWindowRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetCaretWindowReply {
+    pub __header: ReplyHeader,
+    pub previous: u32,
+    pub old_rect: Rectangle,
+    pub old_hide: i32,
+    pub old_state: i32,
+    pub __pad_36: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetCaretWindowReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetCaretInfoRequest {
+    pub __header: RequestHeader,
+    pub flags: u32,
+    pub handle: u32,
+    pub x: i32,
+    pub y: i32,
+    pub hide: i32,
+    pub state: i32,
+    pub __pad_36: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetCaretInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetCaretInfoReply {
+    pub __header: ReplyHeader,
+    pub full_handle: u32,
+    pub old_rect: Rectangle,
+    pub old_hide: i32,
+    pub old_state: i32,
+    pub __pad_36: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetCaretInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetHookRequest {
+    pub __header: RequestHeader,
+    pub id: i32,
+    pub pid: u32,
+    pub tid: u32,
+    pub event_min: i32,
+    pub event_max: i32,
+    pub proc: u64,
+    pub flags: i32,
+    pub unicode: i32,
+}
+const _: () = assert!(core::mem::size_of::<SetHookRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetHookReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetHookReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct RemoveHookRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub proc: u64,
+    pub id: i32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<RemoveHookRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct RemoveHookReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<RemoveHookReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct StartHookChainRequest {
+    pub __header: RequestHeader,
+    pub id: i32,
+    pub event: i32,
+    pub window: u32,
+    pub object_id: i32,
+    pub child_id: i32,
+}
+const _: () = assert!(core::mem::size_of::<StartHookChainRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct StartHookChainReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub pid: u32,
+    pub tid: u32,
+    pub unicode: i32,
+    pub proc: u64,
+}
+const _: () = assert!(core::mem::size_of::<StartHookChainReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct FinishHookChainRequest {
+    pub __header: RequestHeader,
+    pub id: i32,
+}
+const _: () = assert!(core::mem::size_of::<FinishHookChainRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct FinishHookChainReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<FinishHookChainReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetHookInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub get_next: i32,
+    pub event: i32,
+    pub window: u32,
+    pub object_id: i32,
+    pub child_id: i32,
+    pub __pad_36: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetHookInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetHookInfoReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub id: i32,
+    pub pid: u32,
+    pub tid: u32,
+    pub proc: u64,
+    pub unicode: i32,
+    pub __pad_36: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetHookInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateClassRequest {
+    pub __header: RequestHeader,
+    pub local: i32,
+    pub atom: u32,
+    pub style: u32,
+    pub instance: u64,
+    pub client_ptr: u64,
+    pub cls_extra: i16,
+    pub win_extra: i16,
+    pub name_offset: u32,
+}
+const _: () = assert!(core::mem::size_of::<CreateClassRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateClassReply {
+    pub __header: ReplyHeader,
+    pub locator: ObjLocator,
+    pub atom: u32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateClassReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct DestroyClassRequest {
+    pub __header: RequestHeader,
+    pub atom: u32,
+    pub instance: u64,
+}
+const _: () = assert!(core::mem::size_of::<DestroyClassRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct DestroyClassReply {
+    pub __header: ReplyHeader,
+    pub client_ptr: u64,
+}
+const _: () = assert!(core::mem::size_of::<DestroyClassReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetClassInfoRequest {
+    pub __header: RequestHeader,
+    pub window: u32,
+    pub offset: i32,
+    pub size: u32,
+    pub new_info: u64,
+}
+const _: () = assert!(core::mem::size_of::<SetClassInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetClassInfoReply {
+    pub __header: ReplyHeader,
+    pub old_info: u64,
+}
+const _: () = assert!(core::mem::size_of::<SetClassInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetClassInfoRequest {
+    pub __header: RequestHeader,
+    pub window: u32,
+    pub offset: i32,
+    pub size: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetClassInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetClassInfoReply {
+    pub __header: ReplyHeader,
+    pub info: u64,
+}
+const _: () = assert!(core::mem::size_of::<GetClassInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenClipboardRequest {
+    pub __header: RequestHeader,
+    pub window: u32,
+}
+const _: () = assert!(core::mem::size_of::<OpenClipboardRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenClipboardReply {
+    pub __header: ReplyHeader,
+    pub owner: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<OpenClipboardReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CloseClipboardRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CloseClipboardRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CloseClipboardReply {
+    pub __header: ReplyHeader,
+    pub viewer: u32,
+    pub owner: u32,
+}
+const _: () = assert!(core::mem::size_of::<CloseClipboardReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct EmptyClipboardRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<EmptyClipboardRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct EmptyClipboardReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<EmptyClipboardReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetClipboardDataRequest {
+    pub __header: RequestHeader,
+    pub format: u32,
+    pub lcid: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetClipboardDataRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetClipboardDataReply {
+    pub __header: ReplyHeader,
+    pub seqno: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetClipboardDataReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetClipboardDataRequest {
+    pub __header: RequestHeader,
+    pub format: u32,
+    pub render: i32,
+    pub cached: i32,
+    pub seqno: u32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetClipboardDataRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetClipboardDataReply {
+    pub __header: ReplyHeader,
+    pub from: u32,
+    pub owner: u32,
+    pub seqno: u32,
+    pub total: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetClipboardDataReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetClipboardFormatsRequest {
+    pub __header: RequestHeader,
+    pub format: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetClipboardFormatsRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetClipboardFormatsReply {
+    pub __header: ReplyHeader,
+    pub count: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetClipboardFormatsReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct EnumClipboardFormatsRequest {
+    pub __header: RequestHeader,
+    pub previous: u32,
+}
+const _: () = assert!(core::mem::size_of::<EnumClipboardFormatsRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct EnumClipboardFormatsReply {
+    pub __header: ReplyHeader,
+    pub format: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<EnumClipboardFormatsReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ReleaseClipboardRequest {
+    pub __header: RequestHeader,
+    pub owner: u32,
+}
+const _: () = assert!(core::mem::size_of::<ReleaseClipboardRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ReleaseClipboardReply {
+    pub __header: ReplyHeader,
+    pub viewer: u32,
+    pub owner: u32,
+}
+const _: () = assert!(core::mem::size_of::<ReleaseClipboardReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetClipboardInfoRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetClipboardInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetClipboardInfoReply {
+    pub __header: ReplyHeader,
+    pub window: u32,
+    pub owner: u32,
+    pub viewer: u32,
+    pub seqno: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetClipboardInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetClipboardViewerRequest {
+    pub __header: RequestHeader,
+    pub viewer: u32,
+    pub previous: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetClipboardViewerRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetClipboardViewerReply {
+    pub __header: ReplyHeader,
+    pub old_viewer: u32,
+    pub owner: u32,
+}
+const _: () = assert!(core::mem::size_of::<SetClipboardViewerReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AddClipboardListenerRequest {
+    pub __header: RequestHeader,
+    pub window: u32,
+}
+const _: () = assert!(core::mem::size_of::<AddClipboardListenerRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AddClipboardListenerReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<AddClipboardListenerReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct RemoveClipboardListenerRequest {
+    pub __header: RequestHeader,
+    pub window: u32,
+}
+const _: () = assert!(core::mem::size_of::<RemoveClipboardListenerRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct RemoveClipboardListenerReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<RemoveClipboardListenerReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateTokenRequest {
+    pub __header: RequestHeader,
+    pub token_id: Luid,
+    pub access: u32,
+    pub primary: i32,
+    pub impersonation_level: i32,
+    pub expire: i64,
+    pub group_count: i32,
+    pub primary_group: i32,
+    pub priv_count: i32,
+    pub __pad_52: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateTokenRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateTokenReply {
+    pub __header: ReplyHeader,
+    pub token: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateTokenReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenTokenRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub access: u32,
+    pub attributes: u32,
+    pub flags: u32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<OpenTokenRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenTokenReply {
+    pub __header: ReplyHeader,
+    pub token: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<OpenTokenReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetDesktopShellWindowsRequest {
+    pub __header: RequestHeader,
+    pub flags: u32,
+    pub shell_window: u32,
+    pub shell_listview: u32,
+    pub progman_window: u32,
+    pub taskman_window: u32,
+}
+const _: () = assert!(core::mem::size_of::<SetDesktopShellWindowsRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetDesktopShellWindowsReply {
+    pub __header: ReplyHeader,
+    pub old_shell_window: u32,
+    pub old_shell_listview: u32,
+    pub old_progman_window: u32,
+    pub old_taskman_window: u32,
+}
+const _: () = assert!(core::mem::size_of::<SetDesktopShellWindowsReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AdjustTokenPrivilegesRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub disable_all: i32,
+    pub get_modified_state: i32,
+}
+const _: () = assert!(core::mem::size_of::<AdjustTokenPrivilegesRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AdjustTokenPrivilegesReply {
+    pub __header: ReplyHeader,
+    pub len: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<AdjustTokenPrivilegesReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetTokenPrivilegesRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetTokenPrivilegesRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetTokenPrivilegesReply {
+    pub __header: ReplyHeader,
+    pub len: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetTokenPrivilegesReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CheckTokenPrivilegesRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub all_required: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CheckTokenPrivilegesRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CheckTokenPrivilegesReply {
+    pub __header: ReplyHeader,
+    pub has_privileges: i32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CheckTokenPrivilegesReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct DuplicateTokenRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub access: u32,
+    pub primary: i32,
+    pub impersonation_level: i32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<DuplicateTokenRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct DuplicateTokenReply {
+    pub __header: ReplyHeader,
+    pub new_handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<DuplicateTokenReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct FilterTokenRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub flags: u32,
+    pub privileges_size: u32,
+}
+const _: () = assert!(core::mem::size_of::<FilterTokenRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct FilterTokenReply {
+    pub __header: ReplyHeader,
+    pub new_handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<FilterTokenReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AccessCheckRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub desired_access: u32,
+    pub mapping: GenericMap,
+    pub __pad_36: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<AccessCheckRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AccessCheckReply {
+    pub __header: ReplyHeader,
+    pub access_granted: u32,
+    pub access_status: u32,
+    pub privileges_len: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<AccessCheckReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetTokenSidRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub which_sid: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetTokenSidRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetTokenSidReply {
+    pub __header: ReplyHeader,
+    pub sid_len: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetTokenSidReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetTokenGroupsRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub attr_mask: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetTokenGroupsRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetTokenGroupsReply {
+    pub __header: ReplyHeader,
+    pub attr_len: u32,
+    pub sid_len: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetTokenGroupsReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetTokenDefaultDaclRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetTokenDefaultDaclRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetTokenDefaultDaclReply {
+    pub __header: ReplyHeader,
+    pub acl_len: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetTokenDefaultDaclReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetTokenDefaultDaclRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<SetTokenDefaultDaclRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetTokenDefaultDaclReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetTokenDefaultDaclReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetSecurityObjectRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub security_info: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetSecurityObjectRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetSecurityObjectReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetSecurityObjectReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetSecurityObjectRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub security_info: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetSecurityObjectRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetSecurityObjectReply {
+    pub __header: ReplyHeader,
+    pub sd_len: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetSecurityObjectReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetSystemHandlesRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetSystemHandlesRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetSystemHandlesReply {
+    pub __header: ReplyHeader,
+    pub count: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetSystemHandlesReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetTcpConnectionsRequest {
+    pub __header: RequestHeader,
+    pub state_filter: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetTcpConnectionsRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetTcpConnectionsReply {
+    pub __header: ReplyHeader,
+    pub count: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetTcpConnectionsReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetUdpEndpointsRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetUdpEndpointsRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetUdpEndpointsReply {
+    pub __header: ReplyHeader,
+    pub count: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetUdpEndpointsReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateMailslotRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub options: u32,
+    pub __pad_20: [u8; 4],
+    pub read_timeout: i64,
+    pub max_msgsize: u32,
+    pub __pad_36: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateMailslotRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateMailslotReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateMailslotReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetMailslotInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub read_timeout: i64,
+    pub flags: u32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetMailslotInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetMailslotInfoReply {
+    pub __header: ReplyHeader,
+    pub read_timeout: i64,
+    pub max_msgsize: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetMailslotInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateDirectoryRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+}
+const _: () = assert!(core::mem::size_of::<CreateDirectoryRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateDirectoryReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateDirectoryReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenDirectoryRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub attributes: u32,
+    pub rootdir: u32,
+}
+const _: () = assert!(core::mem::size_of::<OpenDirectoryRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenDirectoryReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<OpenDirectoryReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetDirectoryEntriesRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub index: u32,
+    pub max_count: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetDirectoryEntriesRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetDirectoryEntriesReply {
+    pub __header: ReplyHeader,
+    pub total_len: u32,
+    pub count: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetDirectoryEntriesReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct QueryDirectoryFileRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub restart_scan: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<QueryDirectoryFileRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct QueryDirectoryFileReply {
+    pub __header: ReplyHeader,
+    pub total_len: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<QueryDirectoryFileReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateSymlinkRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+}
+const _: () = assert!(core::mem::size_of::<CreateSymlinkRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateSymlinkReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateSymlinkReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenSymlinkRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub attributes: u32,
+    pub rootdir: u32,
+}
+const _: () = assert!(core::mem::size_of::<OpenSymlinkRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenSymlinkReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<OpenSymlinkReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct QuerySymlinkRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<QuerySymlinkRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct QuerySymlinkReply {
+    pub __header: ReplyHeader,
+    pub total: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<QuerySymlinkReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetObjectInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetObjectInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetObjectInfoReply {
+    pub __header: ReplyHeader,
+    pub access: u32,
+    pub ref_count: u32,
+    pub handle_count: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetObjectInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetObjectNameRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetObjectNameRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetObjectNameReply {
+    pub __header: ReplyHeader,
+    pub total: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetObjectNameReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetObjectTypeRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetObjectTypeRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetObjectTypeReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<GetObjectTypeReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetObjectTypesRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetObjectTypesRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetObjectTypesReply {
+    pub __header: ReplyHeader,
+    pub count: i32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetObjectTypesReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AllocateLocallyUniqueIdRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<AllocateLocallyUniqueIdRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AllocateLocallyUniqueIdReply {
+    pub __header: ReplyHeader,
+    pub luid: Luid,
+}
+const _: () = assert!(core::mem::size_of::<AllocateLocallyUniqueIdReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateDeviceManagerRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub attributes: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateDeviceManagerRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateDeviceManagerReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateDeviceManagerReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateDeviceRequest {
+    pub __header: RequestHeader,
+    pub rootdir: u32,
+    pub user_ptr: u64,
+    pub manager: u32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateDeviceRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateDeviceReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<CreateDeviceReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct DeleteDeviceRequest {
+    pub __header: RequestHeader,
+    pub manager: u32,
+    pub device: u64,
+}
+const _: () = assert!(core::mem::size_of::<DeleteDeviceRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct DeleteDeviceReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<DeleteDeviceReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetNextDeviceRequestRequest {
+    pub __header: RequestHeader,
+    pub manager: u32,
+    pub prev: u32,
+    pub status: u32,
+    pub user_ptr: u64,
+    pub pending: i32,
+    pub iosb_status: u32,
+    pub result: u32,
+    pub __pad_44: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetNextDeviceRequestRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct GetNextDeviceRequestReply {
+    pub __header: ReplyHeader,
+    pub params: IrpParams,
+    pub next: u32,
+    pub client_tid: u32,
+    pub client_thread: u64,
+    pub in_size: u32,
+    pub __pad_60: [u8; 4],
+}
+impl Default for GetNextDeviceRequestReply {
+    fn default() -> Self {
+        // Safety: all protocol structs/unions are plain-old-data where zero is valid.
+        unsafe { core::mem::zeroed() }
+    }
+}
+const _: () = assert!(core::mem::size_of::<GetNextDeviceRequestReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetKernelObjectPtrRequest {
+    pub __header: RequestHeader,
+    pub manager: u32,
+    pub handle: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetKernelObjectPtrRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetKernelObjectPtrReply {
+    pub __header: ReplyHeader,
+    pub user_ptr: u64,
+}
+const _: () = assert!(core::mem::size_of::<GetKernelObjectPtrReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetKernelObjectPtrRequest {
+    pub __header: RequestHeader,
+    pub manager: u32,
+    pub handle: u32,
+    pub __pad_20: [u8; 4],
+    pub user_ptr: u64,
+}
+const _: () = assert!(core::mem::size_of::<SetKernelObjectPtrRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetKernelObjectPtrReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetKernelObjectPtrReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GrabKernelObjectRequest {
+    pub __header: RequestHeader,
+    pub manager: u32,
+    pub user_ptr: u64,
+}
+const _: () = assert!(core::mem::size_of::<GrabKernelObjectRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GrabKernelObjectReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<GrabKernelObjectReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ReleaseKernelObjectRequest {
+    pub __header: RequestHeader,
+    pub manager: u32,
+    pub user_ptr: u64,
+}
+const _: () = assert!(core::mem::size_of::<ReleaseKernelObjectRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ReleaseKernelObjectReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<ReleaseKernelObjectReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetKernelObjectHandleRequest {
+    pub __header: RequestHeader,
+    pub manager: u32,
+    pub user_ptr: u64,
+    pub access: u32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetKernelObjectHandleRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetKernelObjectHandleReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetKernelObjectHandleReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct MakeProcessSystemRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub desktop_close_timeout: i64,
+}
+const _: () = assert!(core::mem::size_of::<MakeProcessSystemRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct MakeProcessSystemReply {
+    pub __header: ReplyHeader,
+    pub event: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<MakeProcessSystemReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GrantProcessAdminTokenRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GrantProcessAdminTokenRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GrantProcessAdminTokenReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<GrantProcessAdminTokenReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetTokenInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetTokenInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetTokenInfoReply {
+    pub __header: ReplyHeader,
+    pub token_id: Luid,
+    pub modified_id: Luid,
+    pub session_id: u32,
+    pub primary: i32,
+    pub impersonation_level: i32,
+    pub elevation_type: i32,
+    pub is_elevated: i32,
+    pub group_count: i32,
+    pub privilege_count: i32,
+    pub __pad_52: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetTokenInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateLinkedTokenRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<CreateLinkedTokenRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateLinkedTokenReply {
+    pub __header: ReplyHeader,
+    pub linked: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateLinkedTokenReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateCompletionRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub concurrent: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateCompletionRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateCompletionReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateCompletionReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenCompletionRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub attributes: u32,
+    pub rootdir: u32,
+}
+const _: () = assert!(core::mem::size_of::<OpenCompletionRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenCompletionReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<OpenCompletionReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AddCompletionRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub ckey: u64,
+    pub cvalue: u64,
+    pub information: u64,
+    pub reserve_handle: u32,
+    pub status: u32,
+}
+const _: () = assert!(core::mem::size_of::<AddCompletionRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AddCompletionReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<AddCompletionReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct RemoveCompletionRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub alertable: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<RemoveCompletionRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct RemoveCompletionReply {
+    pub __header: ReplyHeader,
+    pub ckey: u64,
+    pub cvalue: u64,
+    pub information: u64,
+    pub status: u32,
+    pub wait_handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<RemoveCompletionReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetThreadCompletionRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetThreadCompletionRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetThreadCompletionReply {
+    pub __header: ReplyHeader,
+    pub ckey: u64,
+    pub cvalue: u64,
+    pub information: u64,
+    pub status: u32,
+    pub __pad_36: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetThreadCompletionReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct QueryCompletionRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<QueryCompletionRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct QueryCompletionReply {
+    pub __header: ReplyHeader,
+    pub depth: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<QueryCompletionReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetCompletionInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub ckey: u64,
+    pub chandle: u32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetCompletionInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetCompletionInfoReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetCompletionInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AddFdCompletionRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub cvalue: u64,
+    pub information: u64,
+    pub status: u32,
+    pub r#async: i32,
+}
+const _: () = assert!(core::mem::size_of::<AddFdCompletionRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AddFdCompletionReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<AddFdCompletionReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetFdCompletionModeRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub flags: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetFdCompletionModeRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetFdCompletionModeReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetFdCompletionModeReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetFdDispInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub flags: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetFdDispInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetFdDispInfoReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetFdDispInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetFdNameInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub rootdir: u32,
+    pub namelen: u32,
+    pub link: i32,
+    pub flags: u32,
+}
+const _: () = assert!(core::mem::size_of::<SetFdNameInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetFdNameInfoReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetFdNameInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetFdEofInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub eof: u64,
+}
+const _: () = assert!(core::mem::size_of::<SetFdEofInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetFdEofInfoReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetFdEofInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowLayeredInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetWindowLayeredInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetWindowLayeredInfoReply {
+    pub __header: ReplyHeader,
+    pub color_key: u32,
+    pub alpha: u32,
+    pub flags: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetWindowLayeredInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetWindowLayeredInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub color_key: u32,
+    pub alpha: u32,
+    pub flags: u32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetWindowLayeredInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetWindowLayeredInfoReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetWindowLayeredInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AllocUserHandleRequest {
+    pub __header: RequestHeader,
+    pub r#type: u16,
+    pub __pad_14: [u8; 2],
+}
+const _: () = assert!(core::mem::size_of::<AllocUserHandleRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AllocUserHandleReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<AllocUserHandleReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct FreeUserHandleRequest {
+    pub __header: RequestHeader,
+    pub r#type: u16,
+    pub __pad_14: [u8; 2],
+    pub handle: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<FreeUserHandleRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct FreeUserHandleReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<FreeUserHandleReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetCursorRequest {
+    pub __header: RequestHeader,
+    pub flags: u32,
+    pub handle: u32,
+    pub show_count: i32,
+    pub x: i32,
+    pub y: i32,
+    pub clip: Rectangle,
+}
+const _: () = assert!(core::mem::size_of::<SetCursorRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetCursorReply {
+    pub __header: ReplyHeader,
+    pub prev_handle: u32,
+    pub prev_count: i32,
+    pub prev_x: i32,
+    pub prev_y: i32,
+    pub new_x: i32,
+    pub new_y: i32,
+    pub new_clip: Rectangle,
+    pub last_change: u32,
+    pub __pad_52: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetCursorReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetCursorHistoryRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetCursorHistoryRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetCursorHistoryReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<GetCursorHistoryReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetRawinputBufferRequest {
+    pub __header: RequestHeader,
+    pub header_size: u32,
+    pub read_data: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetRawinputBufferRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetRawinputBufferReply {
+    pub __header: ReplyHeader,
+    pub next_size: u32,
+    pub time: u32,
+    pub count: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetRawinputBufferReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct UpdateRawinputDevicesRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<UpdateRawinputDevicesRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct UpdateRawinputDevicesReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<UpdateRawinputDevicesReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateJobRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+}
+const _: () = assert!(core::mem::size_of::<CreateJobRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CreateJobReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<CreateJobReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenJobRequest {
+    pub __header: RequestHeader,
+    pub access: u32,
+    pub attributes: u32,
+    pub rootdir: u32,
+}
+const _: () = assert!(core::mem::size_of::<OpenJobRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct OpenJobReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<OpenJobReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AssignJobRequest {
+    pub __header: RequestHeader,
+    pub job: u32,
+    pub process: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<AssignJobRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct AssignJobReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<AssignJobReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ProcessInJobRequest {
+    pub __header: RequestHeader,
+    pub job: u32,
+    pub process: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<ProcessInJobRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ProcessInJobReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<ProcessInJobReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetJobLimitsRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub limit_flags: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetJobLimitsRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetJobLimitsReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetJobLimitsReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetJobCompletionPortRequest {
+    pub __header: RequestHeader,
+    pub job: u32,
+    pub port: u32,
+    pub __pad_20: [u8; 4],
+    pub key: u64,
+}
+const _: () = assert!(core::mem::size_of::<SetJobCompletionPortRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetJobCompletionPortReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SetJobCompletionPortReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetJobInfoRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetJobInfoRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetJobInfoReply {
+    pub __header: ReplyHeader,
+    pub total_processes: i32,
+    pub active_processes: i32,
+}
+const _: () = assert!(core::mem::size_of::<GetJobInfoReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct TerminateJobRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+    pub status: i32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<TerminateJobRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct TerminateJobReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<TerminateJobReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SuspendProcessRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<SuspendProcessRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SuspendProcessReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<SuspendProcessReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ResumeProcessRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<ResumeProcessRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct ResumeProcessReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<ResumeProcessReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetNextProcessRequest {
+    pub __header: RequestHeader,
+    pub last: u32,
+    pub access: u32,
+    pub attributes: u32,
+    pub flags: u32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetNextProcessRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetNextProcessReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetNextProcessReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetNextThreadRequest {
+    pub __header: RequestHeader,
+    pub process: u32,
+    pub last: u32,
+    pub access: u32,
+    pub attributes: u32,
+    pub flags: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetNextThreadRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetNextThreadReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetNextThreadReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetKeyboardRepeatRequest {
+    pub __header: RequestHeader,
+    pub enable: i32,
+    pub delay: i32,
+    pub period: i32,
+}
+const _: () = assert!(core::mem::size_of::<SetKeyboardRepeatRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SetKeyboardRepeatReply {
+    pub __header: ReplyHeader,
+    pub enable: i32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<SetKeyboardRepeatReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetInprocSyncFdRequest {
+    pub __header: RequestHeader,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetInprocSyncFdRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetInprocSyncFdReply {
+    pub __header: ReplyHeader,
+    pub r#type: i32,
+    pub access: u32,
+    pub fsync_shm_idx: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetInprocSyncFdReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetInprocAlertFdRequest {
+    pub __header: RequestHeader,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<GetInprocAlertFdRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct GetInprocAlertFdReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub fsync_shm_idx: u32,
+}
+const _: () = assert!(core::mem::size_of::<GetInprocAlertFdReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct D3dkmtObjectCreateRequest {
+    pub __header: RequestHeader,
+    pub r#type: u32,
+    pub fd: i32,
+    pub value: u32,
+}
+const _: () = assert!(core::mem::size_of::<D3dkmtObjectCreateRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct D3dkmtObjectCreateReply {
+    pub __header: ReplyHeader,
+    pub global: u32,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<D3dkmtObjectCreateReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct D3dkmtObjectUpdateRequest {
+    pub __header: RequestHeader,
+    pub r#type: u32,
+    pub global: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<D3dkmtObjectUpdateRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct D3dkmtObjectUpdateReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<D3dkmtObjectUpdateReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct D3dkmtObjectQueryRequest {
+    pub __header: RequestHeader,
+    pub r#type: u32,
+    pub global: u32,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<D3dkmtObjectQueryRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct D3dkmtObjectQueryReply {
+    pub __header: ReplyHeader,
+    pub runtime_size: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<D3dkmtObjectQueryReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct D3dkmtObjectOpenRequest {
+    pub __header: RequestHeader,
+    pub r#type: u32,
+    pub global: u32,
+    pub handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<D3dkmtObjectOpenRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct D3dkmtObjectOpenReply {
+    pub __header: ReplyHeader,
+    pub global: u32,
+    pub handle: u32,
+    pub runtime_size: u32,
+    pub __pad_20: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<D3dkmtObjectOpenReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct D3dkmtShareObjectsRequest {
+    pub __header: RequestHeader,
+    pub resource: u32,
+    pub mutex: u32,
+    pub sync: u32,
+    pub access: u32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<D3dkmtShareObjectsRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct D3dkmtShareObjectsReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<D3dkmtShareObjectsReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct D3dkmtObjectOpenNameRequest {
+    pub __header: RequestHeader,
+    pub r#type: u32,
+    pub access: u32,
+    pub attributes: u32,
+    pub rootdir: u32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<D3dkmtObjectOpenNameRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct D3dkmtObjectOpenNameReply {
+    pub __header: ReplyHeader,
+    pub handle: u32,
+    pub __pad_12: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<D3dkmtObjectOpenNameReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct D3dkmtMutexAcquireRequest {
+    pub __header: RequestHeader,
+    pub mutex: u32,
+    pub key_value: u32,
+    pub wait_handle: u32,
+    pub wait_status: u32,
+    pub __pad_28: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<D3dkmtMutexAcquireRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct D3dkmtMutexAcquireReply {
+    pub __header: ReplyHeader,
+    pub fence_value: u64,
+    pub runtime_size: u32,
+    pub wait_handle: u32,
+}
+const _: () = assert!(core::mem::size_of::<D3dkmtMutexAcquireReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct D3dkmtMutexReleaseRequest {
+    pub __header: RequestHeader,
+    pub mutex: u32,
+    pub abandon: i32,
+    pub key_value: u32,
+    pub fence_value: u64,
+    pub runtime_size: u32,
+    pub __pad_36: [u8; 4],
+}
+const _: () = assert!(core::mem::size_of::<D3dkmtMutexReleaseRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct D3dkmtMutexReleaseReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<D3dkmtMutexReleaseReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct FsyncFreeShmIdxRequest {
+    pub __header: RequestHeader,
+    pub shm_idx: u32,
+}
+const _: () = assert!(core::mem::size_of::<FsyncFreeShmIdxRequest>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct FsyncFreeShmIdxReply {
+    pub __header: ReplyHeader,
+}
+const _: () = assert!(core::mem::size_of::<FsyncFreeShmIdxReply>() <= MAX_REQUEST_SIZE);

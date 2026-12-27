@@ -893,3 +893,6 @@ pub unsafe extern "system" fn _DllMainCRTStartup(
     }
     1
 }
+
+#[cfg(all(target_os = "windows", not(test)))]
+mod imp_thunks;

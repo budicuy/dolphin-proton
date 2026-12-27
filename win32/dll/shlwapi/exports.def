@@ -1,6 +1,6 @@
 EXPORTS
-    ParseURLA=kernelbase.ParseURLA @1
-    ParseURLW=kernelbase.ParseURLW @2
+    ParseURLA=imp_thunk_1 @1
+    ParseURLW=imp_thunk_2 @2
     PathFileExistsDefExtA @3 NONAME
     PathFileExistsDefExtW @4 NONAME
     PathFindOnPathExA @5 NONAME
@@ -12,8 +12,8 @@ EXPORTS
     SHMapHandle @11 NONAME
     SHCreateMemStream=shcore.SHCreateMemStream @12
     shlwapi_ord_13=shlwapi_stub_false @13 NONAME
-    GetAcceptLanguagesA=kernelbase.GetAcceptLanguagesA @14
-    GetAcceptLanguagesW=kernelbase.GetAcceptLanguagesW @15
+    GetAcceptLanguagesA=imp_thunk_14 @14
+    GetAcceptLanguagesW=imp_thunk_15 @15
     SHCreateThread=shcore.SHCreateThread @16
     shlwapi_ord_17=shlwapi_stub_enotimpl @17 NONAME
     shlwapi_ord_18=shlwapi_stub_enotimpl @18 NONAME
@@ -27,12 +27,12 @@ EXPORTS
     shlwapi_fwd_26=user32.IsCharUpperW @26 NONAME
     shlwapi_fwd_27=user32.IsCharLowerW @27 NONAME
     shlwapi_fwd_28=user32.IsCharAlphaNumericW @28 NONAME
-    IsCharSpaceW=kernelbase.IsCharSpaceW @29
-    shlwapi_fwd_30=kernelbase.IsCharBlankW @30 NONAME
-    shlwapi_fwd_31=kernelbase.IsCharPunctW @31 NONAME
-    shlwapi_fwd_32=kernelbase.IsCharCntrlW @32 NONAME
-    shlwapi_fwd_33=kernelbase.IsCharDigitW @33 NONAME
-    shlwapi_fwd_34=kernelbase.IsCharXDigitW @34 NONAME
+    IsCharSpaceW=imp_thunk_29 @29
+    shlwapi_fwd_30=imp_thunk_30 @30 NONAME
+    shlwapi_fwd_31=imp_thunk_31 @31 NONAME
+    shlwapi_fwd_32=imp_thunk_32 @32 NONAME
+    shlwapi_fwd_33=imp_thunk_33 @33 NONAME
+    shlwapi_fwd_34=imp_thunk_34 @34 NONAME
     GetStringType3ExW @35 NONAME
     shlwapi_fwd_36=user32.AppendMenuW @36 NONAME
     shlwapi_fwd_37=user32.CallWindowProcW @37 NONAME
@@ -149,18 +149,18 @@ EXPORTS
     shlwapi_fwd_148=user32.VkKeyScanW @148 NONAME
     shlwapi_fwd_149=user32.WinHelpW @149 NONAME
     shlwapi_fwd_150=user32.wvsprintfW @150 NONAME
-    StrCmpNCA=kernelbase.StrCmpNCA @151
-    StrCmpNCW=kernelbase.StrCmpNCW @152
-    StrCmpNICA=kernelbase.StrCmpNICA @153
-    StrCmpNICW=kernelbase.StrCmpNICW @154
-    StrCmpCA=kernelbase.StrCmpCA @155
-    StrCmpCW=kernelbase.StrCmpCW @156
-    StrCmpICA=kernelbase.StrCmpICA @157
-    StrCmpICW=kernelbase.StrCmpICW @158
+    StrCmpNCA=imp_thunk_151 @151
+    StrCmpNCW=imp_thunk_152 @152
+    StrCmpNICA=imp_thunk_153 @153
+    StrCmpNICW=imp_thunk_154 @154
+    StrCmpCA=imp_thunk_155 @155
+    StrCmpCW=imp_thunk_156 @156
+    StrCmpICA=imp_thunk_157 @157
+    StrCmpICW=imp_thunk_158 @158
     shlwapi_fwd_159=kernel32.CompareStringW @159 NONAME
     shlwapi_ord_160=shlwapi_stub_enotimpl @160 NONAME
     shlwapi_ord_161=shlwapi_stub_enotimpl @161 NONAME
-    shlwapi_fwd_162=kernelbase.SHTruncateString @162 NONAME
+    shlwapi_fwd_162=imp_thunk_162 @162 NONAME
     shlwapi_ord_163=shlwapi_stub_enotimpl @163 NONAME
     shlwapi_ord_164=shlwapi_stub_enotimpl @164 NONAME
     SHSetWindowBits @165 NONAME
@@ -213,11 +213,11 @@ EXPORTS
     IStream_Write=shcore.IStream_Write @212
     IStream_Reset=shcore.IStream_Reset @213
     IStream_Size=shcore.IStream_Size @214
-    SHAnsiToUnicode=shcore.SHAnsiToUnicode @215
+    SHAnsiToUnicode=imp_thunk_215 @215
     shlwapi_ord_216=shlwapi_stub_enotimpl @216 NONAME
-    SHUnicodeToAnsi=shcore.SHUnicodeToAnsi @217
+    SHUnicodeToAnsi=imp_thunk_217 @217
     shlwapi_ord_218=shlwapi_stub_enotimpl @218 NONAME
-    QISearch=kernelbase.QISearch @219
+    QISearch=imp_thunk_219 @219
     shlwapi_ord_220=shlwapi_stub_enotimpl @220 NONAME
     shlwapi_ord_221=shlwapi_stub_enotimpl @221 NONAME
     shlwapi_ord_222=shlwapi_stub_false @222 NONAME
@@ -397,8 +397,8 @@ EXPORTS
     shlwapi_ord_396=shlwapi_stub_enotimpl @396 NONAME
     shlwapi_ord_397=shlwapi_stub_enotimpl @397 NONAME
     shlwapi_ord_398=shlwapi_stub_enotimpl @398 NONAME
-    shlwapi_fwd_399=kernelbase.StrCpyNXA @399 NONAME
-    shlwapi_fwd_400=kernelbase.StrCpyNXW @400 NONAME
+    shlwapi_fwd_399=imp_thunk_399 @399 NONAME
+    shlwapi_fwd_400=imp_thunk_400 @400 NONAME
     shlwapi_ord_401=shlwapi_stub_false @401 NONAME
     shlwapi_ord_402=shlwapi_stub_false @402 NONAME
     shlwapi_ord_403=shlwapi_stub_false @403 NONAME
@@ -453,14 +453,14 @@ EXPORTS
     shlwapi_ord_452=shlwapi_stub_enotimpl @452 NONAME
     shlwapi_ord_453=shlwapi_stub_enotimpl @453 NONAME
     shlwapi_ord_454=shlwapi_stub_enotimpl @454 NONAME
-    shlwapi_fwd_455=kernelbase.PathIsValidCharA @455 NONAME
-    shlwapi_fwd_456=kernelbase.PathIsValidCharW @456 NONAME
+    shlwapi_fwd_455=imp_thunk_455 @455 NONAME
+    shlwapi_fwd_456=imp_thunk_456 @456 NONAME
     shlwapi_fwd_457=kernel32.GetLongPathNameW @457 NONAME
     shlwapi_fwd_458=kernel32.GetLongPathNameA @458 NONAME
     shlwapi_fwd_459=kernel32.ExpandEnvironmentStringsA @459 NONAME
     shlwapi_fwd_460=kernel32.ExpandEnvironmentStringsW @460 NONAME
     shlwapi_ord_461=shlwapi_stub_false @461 NONAME
-    UrlFixupW=kernelbase.UrlFixupW @462
+    UrlFixupW=imp_thunk_462 @462
     shlwapi_fwd_463=userenv.ExpandEnvironmentStringsForUserA @463 NONAME
     shlwapi_fwd_464=userenv.ExpandEnvironmentStringsForUserW @464 NONAME
     shlwapi_ord_465=shlwapi_stub_enotimpl @465 NONAME
@@ -485,7 +485,7 @@ EXPORTS
     shlwapi_ord_484=shlwapi_stub_enotimpl @484 NONAME
     shlwapi_ord_485=shlwapi_stub_enotimpl @485 NONAME
     shlwapi_ord_486=shlwapi_stub_enotimpl @486 NONAME
-    SHLoadIndirectString=kernelbase.SHLoadIndirectString @487
+    SHLoadIndirectString=imp_thunk_487 @487
     shlwapi_ord_488=shlwapi_stub_enotimpl @488 NONAME
     shlwapi_fwd_489=kernel32.GlobalAddAtomW @489 NONAME
     shlwapi_fwd_490=kernel32.GlobalFindAtomW @490 NONAME
@@ -553,132 +553,132 @@ EXPORTS
     AssocQueryStringByKeyA @552
     AssocQueryStringByKeyW @553
     AssocQueryStringW @554
-    ChrCmpIA=kernelbase.ChrCmpIA @555
-    ChrCmpIW=kernelbase.ChrCmpIW @556
+    ChrCmpIA=imp_thunk_555 @555
+    ChrCmpIW=imp_thunk_556 @556
     ColorAdjustLuma @557
     ColorHLSToRGB @558
     ColorRGBToHLS @559
     DelayLoadFailureHook=kernel32.DelayLoadFailureHook @560
     DllGetVersion @561
     GetMenuPosFromID @562
-    HashData=kernelbase.HashData @563
-    IntlStrEqWorkerA=kernelbase.StrIsIntlEqualA @564
-    IntlStrEqWorkerW=kernelbase.StrIsIntlEqualW @565
-    IsCharSpaceA=kernelbase.IsCharSpaceA @566
-    IsInternetESCEnabled=kernelbase.IsInternetESCEnabled @567
-    PathAddBackslashA=kernelbase.PathAddBackslashA @568
-    PathAddBackslashW=kernelbase.PathAddBackslashW @569
-    PathAddExtensionA=kernelbase.PathAddExtensionA @570
-    PathAddExtensionW=kernelbase.PathAddExtensionW @571
-    PathAppendA=kernelbase.PathAppendA @572
-    PathAppendW=kernelbase.PathAppendW @573
+    HashData=imp_thunk_563 @563
+    IntlStrEqWorkerA=imp_thunk_564 @564
+    IntlStrEqWorkerW=imp_thunk_565 @565
+    IsCharSpaceA=imp_thunk_566 @566
+    IsInternetESCEnabled=imp_thunk_567 @567
+    PathAddBackslashA=imp_thunk_568 @568
+    PathAddBackslashW=imp_thunk_569 @569
+    PathAddExtensionA=imp_thunk_570 @570
+    PathAddExtensionW=imp_thunk_571 @571
+    PathAppendA=imp_thunk_572 @572
+    PathAppendW=imp_thunk_573 @573
     PathBuildRootA @574
     PathBuildRootW @575
-    PathCanonicalizeA=kernelbase.PathCanonicalizeA @576
-    PathCanonicalizeW=kernelbase.PathCanonicalizeW @577
-    PathCombineA=kernelbase.PathCombineA @578
-    PathCombineW=kernelbase.PathCombineW @579
-    PathCommonPrefixA=kernelbase.PathCommonPrefixA @580
-    PathCommonPrefixW=kernelbase.PathCommonPrefixW @581
+    PathCanonicalizeA=imp_thunk_576 @576
+    PathCanonicalizeW=imp_thunk_577 @577
+    PathCombineA=imp_thunk_578 @578
+    PathCombineW=imp_thunk_579 @579
+    PathCommonPrefixA=imp_thunk_580 @580
+    PathCommonPrefixW=imp_thunk_581 @581
     PathCompactPathA @582
     PathCompactPathExA @583
     PathCompactPathExW @584
     PathCompactPathW @585
-    PathCreateFromUrlA=kernelbase.PathCreateFromUrlA @586
-    PathCreateFromUrlW=kernelbase.PathCreateFromUrlW @587
-    PathCreateFromUrlAlloc=kernelbase.PathCreateFromUrlAlloc @588
-    PathFileExistsA=kernelbase.PathFileExistsA @589
-    PathFileExistsW=kernelbase.PathFileExistsW @590
-    PathFindExtensionA=kernelbase.PathFindExtensionA @591
-    PathFindExtensionW=kernelbase.PathFindExtensionW @592
-    PathFindFileNameA=kernelbase.PathFindFileNameA @593
-    PathFindFileNameW=kernelbase.PathFindFileNameW @594
-    PathFindNextComponentA=kernelbase.PathFindNextComponentA @595
-    PathFindNextComponentW=kernelbase.PathFindNextComponentW @596
+    PathCreateFromUrlA=imp_thunk_586 @586
+    PathCreateFromUrlW=imp_thunk_587 @587
+    PathCreateFromUrlAlloc=imp_thunk_588 @588
+    PathFileExistsA=imp_thunk_589 @589
+    PathFileExistsW=imp_thunk_590 @590
+    PathFindExtensionA=imp_thunk_591 @591
+    PathFindExtensionW=imp_thunk_592 @592
+    PathFindFileNameA=imp_thunk_593 @593
+    PathFindFileNameW=imp_thunk_594 @594
+    PathFindNextComponentA=imp_thunk_595 @595
+    PathFindNextComponentW=imp_thunk_596 @596
     PathFindOnPathA @597
     PathFindOnPathW @598
     PathFindSuffixArrayA @599
     PathFindSuffixArrayW @600
-    PathGetArgsA=kernelbase.PathGetArgsA @601
-    PathGetArgsW=kernelbase.PathGetArgsW @602
-    PathGetCharTypeA=kernelbase.PathGetCharTypeA @603
-    PathGetCharTypeW=kernelbase.PathGetCharTypeW @604
-    PathGetDriveNumberA=kernelbase.PathGetDriveNumberA @605
-    PathGetDriveNumberW=kernelbase.PathGetDriveNumberW @606
+    PathGetArgsA=imp_thunk_601 @601
+    PathGetArgsW=imp_thunk_602 @602
+    PathGetCharTypeA=imp_thunk_603 @603
+    PathGetCharTypeW=imp_thunk_604 @604
+    PathGetDriveNumberA=imp_thunk_605 @605
+    PathGetDriveNumberW=imp_thunk_606 @606
     PathIsContentTypeA @607
     PathIsContentTypeW @608
     PathIsDirectoryA @609
     PathIsDirectoryEmptyA @610
     PathIsDirectoryEmptyW @611
     PathIsDirectoryW @612
-    PathIsFileSpecA=kernelbase.PathIsFileSpecA @613
-    PathIsFileSpecW=kernelbase.PathIsFileSpecW @614
-    PathIsLFNFileSpecA=kernelbase.PathIsLFNFileSpecA @615
-    PathIsLFNFileSpecW=kernelbase.PathIsLFNFileSpecW @616
+    PathIsFileSpecA=imp_thunk_613 @613
+    PathIsFileSpecW=imp_thunk_614 @614
+    PathIsLFNFileSpecA=imp_thunk_615 @615
+    PathIsLFNFileSpecW=imp_thunk_616 @616
     PathIsNetworkPathA @617
     PathIsNetworkPathW @618
-    PathIsPrefixA=kernelbase.PathIsPrefixA @619
-    PathIsPrefixW=kernelbase.PathIsPrefixW @620
-    PathIsRelativeA=kernelbase.PathIsRelativeA @621
-    PathIsRelativeW=kernelbase.PathIsRelativeW @622
-    PathIsRootA=kernelbase.PathIsRootA @623
-    PathIsRootW=kernelbase.PathIsRootW @624
-    PathIsSameRootA=kernelbase.PathIsSameRootA @625
-    PathIsSameRootW=kernelbase.PathIsSameRootW @626
+    PathIsPrefixA=imp_thunk_619 @619
+    PathIsPrefixW=imp_thunk_620 @620
+    PathIsRelativeA=imp_thunk_621 @621
+    PathIsRelativeW=imp_thunk_622 @622
+    PathIsRootA=imp_thunk_623 @623
+    PathIsRootW=imp_thunk_624 @624
+    PathIsSameRootA=imp_thunk_625 @625
+    PathIsSameRootW=imp_thunk_626 @626
     PathIsSystemFolderA @627
     PathIsSystemFolderW @628
-    PathIsUNCA=kernelbase.PathIsUNCA @629
-    PathIsUNCServerA=kernelbase.PathIsUNCServerA @630
-    PathIsUNCServerShareA=kernelbase.PathIsUNCServerShareA @631
-    PathIsUNCServerShareW=kernelbase.PathIsUNCServerShareW @632
-    PathIsUNCServerW=kernelbase.PathIsUNCServerW @633
-    PathIsUNCW=kernelbase.PathIsUNCW @634
-    PathIsURLA=kernelbase.PathIsURLA @635
-    PathIsURLW=kernelbase.PathIsURLW @636
+    PathIsUNCA=imp_thunk_629 @629
+    PathIsUNCServerA=imp_thunk_630 @630
+    PathIsUNCServerShareA=imp_thunk_631 @631
+    PathIsUNCServerShareW=imp_thunk_632 @632
+    PathIsUNCServerW=imp_thunk_633 @633
+    PathIsUNCW=imp_thunk_634 @634
+    PathIsURLA=imp_thunk_635 @635
+    PathIsURLW=imp_thunk_636 @636
     PathMakePrettyA @637
     PathMakePrettyW @638
     PathMakeSystemFolderA @639
     PathMakeSystemFolderW @640
-    PathMatchSpecA=kernelbase.PathMatchSpecA @641
-    PathMatchSpecExA=kernelbase.PathMatchSpecExA @642
-    PathMatchSpecExW=kernelbase.PathMatchSpecExW @643
-    PathMatchSpecW=kernelbase.PathMatchSpecW @644
-    PathParseIconLocationA=kernelbase.PathParseIconLocationA @645
-    PathParseIconLocationW=kernelbase.PathParseIconLocationW @646
-    PathQuoteSpacesA=kernelbase.PathQuoteSpacesA @647
-    PathQuoteSpacesW=kernelbase.PathQuoteSpacesW @648
-    PathRelativePathToA=kernelbase.PathRelativePathToA @649
-    PathRelativePathToW=kernelbase.PathRelativePathToW @650
+    PathMatchSpecA=imp_thunk_641 @641
+    PathMatchSpecExA=imp_thunk_642 @642
+    PathMatchSpecExW=imp_thunk_643 @643
+    PathMatchSpecW=imp_thunk_644 @644
+    PathParseIconLocationA=imp_thunk_645 @645
+    PathParseIconLocationW=imp_thunk_646 @646
+    PathQuoteSpacesA=imp_thunk_647 @647
+    PathQuoteSpacesW=imp_thunk_648 @648
+    PathRelativePathToA=imp_thunk_649 @649
+    PathRelativePathToW=imp_thunk_650 @650
     PathRemoveArgsA @651
     PathRemoveArgsW @652
-    PathRemoveBackslashA=kernelbase.PathRemoveBackslashA @653
-    PathRemoveBackslashW=kernelbase.PathRemoveBackslashW @654
-    PathRemoveBlanksA=kernelbase.PathRemoveBlanksA @655
-    PathRemoveBlanksW=kernelbase.PathRemoveBlanksW @656
-    PathRemoveExtensionA=kernelbase.PathRemoveExtensionA @657
-    PathRemoveExtensionW=kernelbase.PathRemoveExtensionW @658
-    PathRemoveFileSpecA=kernelbase.PathRemoveFileSpecA @659
-    PathRemoveFileSpecW=kernelbase.PathRemoveFileSpecW @660
-    PathRenameExtensionA=kernelbase.PathRenameExtensionA @661
-    PathRenameExtensionW=kernelbase.PathRenameExtensionW @662
-    PathSearchAndQualifyA=kernelbase.PathSearchAndQualifyA @663
-    PathSearchAndQualifyW=kernelbase.PathSearchAndQualifyW @664
+    PathRemoveBackslashA=imp_thunk_653 @653
+    PathRemoveBackslashW=imp_thunk_654 @654
+    PathRemoveBlanksA=imp_thunk_655 @655
+    PathRemoveBlanksW=imp_thunk_656 @656
+    PathRemoveExtensionA=imp_thunk_657 @657
+    PathRemoveExtensionW=imp_thunk_658 @658
+    PathRemoveFileSpecA=imp_thunk_659 @659
+    PathRemoveFileSpecW=imp_thunk_660 @660
+    PathRenameExtensionA=imp_thunk_661 @661
+    PathRenameExtensionW=imp_thunk_662 @662
+    PathSearchAndQualifyA=imp_thunk_663 @663
+    PathSearchAndQualifyW=imp_thunk_664 @664
     PathSetDlgItemPathA @665
     PathSetDlgItemPathW @666
-    PathSkipRootA=kernelbase.PathSkipRootA @667
-    PathSkipRootW=kernelbase.PathSkipRootW @668
-    PathStripPathA=kernelbase.PathStripPathA @669
-    PathStripPathW=kernelbase.PathStripPathW @670
-    PathStripToRootA=kernelbase.PathStripToRootA @671
-    PathStripToRootW=kernelbase.PathStripToRootW @672
-    PathUnExpandEnvStringsA=kernelbase.PathUnExpandEnvStringsA @673
-    PathUnExpandEnvStringsW=kernelbase.PathUnExpandEnvStringsW @674
+    PathSkipRootA=imp_thunk_667 @667
+    PathSkipRootW=imp_thunk_668 @668
+    PathStripPathA=imp_thunk_669 @669
+    PathStripPathW=imp_thunk_670 @670
+    PathStripToRootA=imp_thunk_671 @671
+    PathStripToRootW=imp_thunk_672 @672
+    PathUnExpandEnvStringsA=imp_thunk_673 @673
+    PathUnExpandEnvStringsW=imp_thunk_674 @674
     PathUndecorateA @675
     PathUndecorateW @676
     PathUnmakeSystemFolderA @677
     PathUnmakeSystemFolderW @678
-    PathUnquoteSpacesA=kernelbase.PathUnquoteSpacesA @679
-    PathUnquoteSpacesW=kernelbase.PathUnquoteSpacesW @680
+    PathUnquoteSpacesA=imp_thunk_679 @679
+    PathUnquoteSpacesW=imp_thunk_680 @680
     SHAutoComplete @681
     SHCopyKeyA=shcore.SHCopyKeyA @682
     SHCopyKeyW=shcore.SHCopyKeyW @683
@@ -694,90 +694,90 @@ EXPORTS
     SHDeleteKeyW=shcore.SHDeleteKeyW @693
     SHDeleteOrphanKeyA @694
     SHDeleteOrphanKeyW @695
-    SHDeleteValueA=shcore.SHDeleteValueA @696
-    SHDeleteValueW=shcore.SHDeleteValueW @697
+    SHDeleteValueA=imp_thunk_696 @696
+    SHDeleteValueW=imp_thunk_697 @697
     SHEnumKeyExA=shcore.SHEnumKeyExA @698
     SHEnumKeyExW=shcore.SHEnumKeyExW @699
     SHEnumValueA=shcore.SHEnumValueA @700
     SHEnumValueW=shcore.SHEnumValueW @701
     SHGetInverseCMAP @702
     SHGetThreadRef=shcore.SHGetThreadRef @703
-    SHGetValueA=shcore.SHGetValueA @704
-    SHGetValueW=shcore.SHGetValueW @705
+    SHGetValueA=imp_thunk_704 @704
+    SHGetValueW=imp_thunk_705 @705
     SHIsLowMemoryMachine @706
     SHOpenRegStream2A=shcore.SHOpenRegStream2A @707
     SHOpenRegStream2W=shcore.SHOpenRegStream2W @708
     SHOpenRegStreamA=shcore.SHOpenRegStreamA @709
     SHOpenRegStreamW=shcore.SHOpenRegStreamW @710
-    SHQueryInfoKeyA=shcore.SHQueryInfoKeyA @711
-    SHQueryInfoKeyW=shcore.SHQueryInfoKeyW @712
-    SHQueryValueExA=shcore.SHQueryValueExA @713
-    SHQueryValueExW=shcore.SHQueryValueExW @714
-    SHRegCloseUSKey=kernelbase.SHRegCloseUSKey @715
-    SHRegCreateUSKeyA=kernelbase.SHRegCreateUSKeyA @716
-    SHRegCreateUSKeyW=kernelbase.SHRegCreateUSKeyW @717
-    SHRegDeleteEmptyUSKeyA=kernelbase.SHRegDeleteEmptyUSKeyA @718
-    SHRegDeleteEmptyUSKeyW=kernelbase.SHRegDeleteEmptyUSKeyW @719
-    SHRegDeleteUSValueA=kernelbase.SHRegDeleteUSValueA @720
-    SHRegDeleteUSValueW=kernelbase.SHRegDeleteUSValueW @721
-    SHRegDuplicateHKey=shcore.SHRegDuplicateHKey @722
-    SHRegEnumUSKeyA=kernelbase.SHRegEnumUSKeyA @723
-    SHRegEnumUSKeyW=kernelbase.SHRegEnumUSKeyW @724
-    SHRegEnumUSValueA=kernelbase.SHRegEnumUSValueA @725
-    SHRegEnumUSValueW=kernelbase.SHRegEnumUSValueW @726
-    SHRegGetBoolUSValueA=kernelbase.SHRegGetBoolUSValueA @727
-    SHRegGetBoolUSValueW=kernelbase.SHRegGetBoolUSValueW @728
-    SHRegGetPathA=shcore.SHRegGetPathA @729
-    SHRegGetPathW=shcore.SHRegGetPathW @730
-    SHRegGetUSValueA=kernelbase.SHRegGetUSValueA @731
-    SHRegGetUSValueW=kernelbase.SHRegGetUSValueW @732
+    SHQueryInfoKeyA=imp_thunk_711 @711
+    SHQueryInfoKeyW=imp_thunk_712 @712
+    SHQueryValueExA=imp_thunk_713 @713
+    SHQueryValueExW=imp_thunk_714 @714
+    SHRegCloseUSKey=imp_thunk_715 @715
+    SHRegCreateUSKeyA=imp_thunk_716 @716
+    SHRegCreateUSKeyW=imp_thunk_717 @717
+    SHRegDeleteEmptyUSKeyA=imp_thunk_718 @718
+    SHRegDeleteEmptyUSKeyW=imp_thunk_719 @719
+    SHRegDeleteUSValueA=imp_thunk_720 @720
+    SHRegDeleteUSValueW=imp_thunk_721 @721
+    SHRegDuplicateHKey=imp_thunk_722 @722
+    SHRegEnumUSKeyA=imp_thunk_723 @723
+    SHRegEnumUSKeyW=imp_thunk_724 @724
+    SHRegEnumUSValueA=imp_thunk_725 @725
+    SHRegEnumUSValueW=imp_thunk_726 @726
+    SHRegGetBoolUSValueA=imp_thunk_727 @727
+    SHRegGetBoolUSValueW=imp_thunk_728 @728
+    SHRegGetPathA=imp_thunk_729 @729
+    SHRegGetPathW=imp_thunk_730 @730
+    SHRegGetUSValueA=imp_thunk_731 @731
+    SHRegGetUSValueW=imp_thunk_732 @732
     SHRegGetValueA=advapi32.RegGetValueA @733
     SHRegGetValueW=advapi32.RegGetValueW @734
-    SHRegOpenUSKeyA=kernelbase.SHRegOpenUSKeyA @735
-    SHRegOpenUSKeyW=kernelbase.SHRegOpenUSKeyW @736
-    SHRegQueryInfoUSKeyA=kernelbase.SHRegQueryInfoUSKeyA @737
-    SHRegQueryInfoUSKeyW=kernelbase.SHRegQueryInfoUSKeyW @738
-    SHRegQueryUSValueA=kernelbase.SHRegQueryUSValueA @739
-    SHRegQueryUSValueW=kernelbase.SHRegQueryUSValueW @740
-    SHRegSetPathA=shcore.SHRegSetPathA @741
-    SHRegSetPathW=shcore.SHRegSetPathW @742
-    SHRegSetUSValueA=kernelbase.SHRegSetUSValueA @743
-    SHRegSetUSValueW=kernelbase.SHRegSetUSValueW @744
-    SHRegWriteUSValueA=kernelbase.SHRegWriteUSValueA @745
-    SHRegWriteUSValueW=kernelbase.SHRegWriteUSValueW @746
+    SHRegOpenUSKeyA=imp_thunk_735 @735
+    SHRegOpenUSKeyW=imp_thunk_736 @736
+    SHRegQueryInfoUSKeyA=imp_thunk_737 @737
+    SHRegQueryInfoUSKeyW=imp_thunk_738 @738
+    SHRegQueryUSValueA=imp_thunk_739 @739
+    SHRegQueryUSValueW=imp_thunk_740 @740
+    SHRegSetPathA=imp_thunk_741 @741
+    SHRegSetPathW=imp_thunk_742 @742
+    SHRegSetUSValueA=imp_thunk_743 @743
+    SHRegSetUSValueW=imp_thunk_744 @744
+    SHRegWriteUSValueA=imp_thunk_745 @745
+    SHRegWriteUSValueW=imp_thunk_746 @746
     SHRegisterValidateTemplate @747
     SHReleaseThreadRef=shcore.SHReleaseThreadRef @748
     SHSetThreadRef=shcore.SHSetThreadRef @749
-    SHSetValueA=shcore.SHSetValueA @750
-    SHSetValueW=shcore.SHSetValueW @751
+    SHSetValueA=imp_thunk_750 @750
+    SHSetValueW=imp_thunk_751 @751
     SHSkipJunction @752
-    SHStrDupA=shcore.SHStrDupA @753
-    SHStrDupW=shcore.SHStrDupW @754
+    SHStrDupA=imp_thunk_753 @753
+    SHStrDupW=imp_thunk_754 @754
     ShellMessageBoxA @755
-    StrCSpnA=kernelbase.StrCSpnA @756
-    StrCSpnIA=kernelbase.StrCSpnIA @757
-    StrCSpnIW=kernelbase.StrCSpnIW @758
-    StrCSpnW=kernelbase.StrCSpnW @759
-    StrCatBuffA=kernelbase.StrCatBuffA @760
-    StrCatBuffW=kernelbase.StrCatBuffW @761
-    StrCatChainW=kernelbase.StrCatChainW @762
+    StrCSpnA=imp_thunk_756 @756
+    StrCSpnIA=imp_thunk_757 @757
+    StrCSpnIW=imp_thunk_758 @758
+    StrCSpnW=imp_thunk_759 @759
+    StrCatBuffA=imp_thunk_760 @760
+    StrCatBuffW=imp_thunk_761 @761
+    StrCatChainW=imp_thunk_762 @762
     StrCatW @763
-    StrChrA=kernelbase.StrChrA @764
-    StrChrIA=kernelbase.StrChrIA @765
-    StrChrIW=kernelbase.StrChrIW @766
-    StrChrNW=kernelbase.StrChrNW @767
-    StrChrW=kernelbase.StrChrW @768
-    StrCmpIW=kernelbase.StrCmpIW @769
-    StrCmpLogicalW=kernelbase.StrCmpLogicalW @770
-    StrCmpNA=kernelbase.StrCmpNA @771
-    StrCmpNIA=kernelbase.StrCmpNIA @772
-    StrCmpNIW=kernelbase.StrCmpNIW @773
-    StrCmpNW=kernelbase.StrCmpNW @774
-    StrCmpW=kernelbase.StrCmpW @775
-    StrCpyNW=kernelbase.StrCpyNW @776
+    StrChrA=imp_thunk_764 @764
+    StrChrIA=imp_thunk_765 @765
+    StrChrIW=imp_thunk_766 @766
+    StrChrNW=imp_thunk_767 @767
+    StrChrW=imp_thunk_768 @768
+    StrCmpIW=imp_thunk_769 @769
+    StrCmpLogicalW=imp_thunk_770 @770
+    StrCmpNA=imp_thunk_771 @771
+    StrCmpNIA=imp_thunk_772 @772
+    StrCmpNIW=imp_thunk_773 @773
+    StrCmpNW=imp_thunk_774 @774
+    StrCmpW=imp_thunk_775 @775
+    StrCpyNW=imp_thunk_776 @776
     StrCpyW @777
-    StrDupA=kernelbase.StrDupA @778
-    StrDupW=kernelbase.StrDupW @779
+    StrDupA=imp_thunk_778 @778
+    StrDupW=imp_thunk_779 @779
     StrFormatByteSize64A @780
     StrFormatByteSizeA @781
     StrFormatByteSizeEx @782
@@ -786,65 +786,65 @@ EXPORTS
     StrFormatKBSizeW @785
     StrFromTimeIntervalA @786
     StrFromTimeIntervalW @787
-    StrIsIntlEqualA=kernelbase.StrIsIntlEqualA @788
-    StrIsIntlEqualW=kernelbase.StrIsIntlEqualW @789
+    StrIsIntlEqualA=imp_thunk_788 @788
+    StrIsIntlEqualW=imp_thunk_789 @789
     StrNCatA @790
     StrNCatW @791
-    StrPBrkA=kernelbase.StrPBrkA @792
-    StrPBrkW=kernelbase.StrPBrkW @793
-    StrRChrA=kernelbase.StrRChrA @794
-    StrRChrIA=kernelbase.StrRChrIA @795
-    StrRChrIW=kernelbase.StrRChrIW @796
-    StrRChrW=kernelbase.StrRChrW @797
-    StrRStrIA=kernelbase.StrRStrIA @798
-    StrRStrIW=kernelbase.StrRStrIW @799
+    StrPBrkA=imp_thunk_792 @792
+    StrPBrkW=imp_thunk_793 @793
+    StrRChrA=imp_thunk_794 @794
+    StrRChrIA=imp_thunk_795 @795
+    StrRChrIW=imp_thunk_796 @796
+    StrRChrW=imp_thunk_797 @797
+    StrRStrIA=imp_thunk_798 @798
+    StrRStrIW=imp_thunk_799 @799
     StrRetToBSTR @800
     StrRetToBufA @801
     StrRetToBufW @802
     StrRetToStrA @803
     StrRetToStrW @804
-    StrSpnA=kernelbase.StrSpnA @805
-    StrSpnW=kernelbase.StrSpnW @806
-    StrStrA=kernelbase.StrStrA @807
-    StrStrIA=kernelbase.StrStrIA @808
-    StrStrIW=kernelbase.StrStrIW @809
-    StrStrNW=kernelbase.StrStrNW @810
-    StrStrNIW=kernelbase.StrStrNIW @811
-    StrStrW=kernelbase.StrStrW @812
-    StrToInt64ExA=kernelbase.StrToInt64ExA @813
-    StrToInt64ExW=kernelbase.StrToInt64ExW @814
-    StrToIntA=kernelbase.StrToIntA @815
-    StrToIntExA=kernelbase.StrToIntExA @816
-    StrToIntExW=kernelbase.StrToIntExW @817
-    StrToIntW=kernelbase.StrToIntW @818
-    StrTrimA=kernelbase.StrTrimA @819
-    StrTrimW=kernelbase.StrTrimW @820
-    UrlApplySchemeA=kernelbase.UrlApplySchemeA @821
-    UrlApplySchemeW=kernelbase.UrlApplySchemeW @822
-    UrlCanonicalizeA=kernelbase.UrlCanonicalizeA @823
-    UrlCanonicalizeW=kernelbase.UrlCanonicalizeW @824
-    UrlCombineA=kernelbase.UrlCombineA @825
-    UrlCombineW=kernelbase.UrlCombineW @826
-    UrlCompareA=kernelbase.UrlCompareA @827
-    UrlCompareW=kernelbase.UrlCompareW @828
-    UrlCreateFromPathA=kernelbase.UrlCreateFromPathA @829
-    UrlCreateFromPathW=kernelbase.UrlCreateFromPathW @830
-    UrlEscapeA=kernelbase.UrlEscapeA @831
-    UrlEscapeW=kernelbase.UrlEscapeW @832
-    UrlGetLocationA=kernelbase.UrlGetLocationA @833
-    UrlGetLocationW=kernelbase.UrlGetLocationW @834
-    UrlGetPartA=kernelbase.UrlGetPartA @835
-    UrlGetPartW=kernelbase.UrlGetPartW @836
-    UrlHashA=kernelbase.UrlHashA @837
-    UrlHashW=kernelbase.UrlHashW @838
-    UrlIsA=kernelbase.UrlIsA @839
-    UrlIsNoHistoryA=kernelbase.UrlIsNoHistoryA @840
-    UrlIsNoHistoryW=kernelbase.UrlIsNoHistoryW @841
-    UrlIsOpaqueA=kernelbase.UrlIsOpaqueA @842
-    UrlIsOpaqueW=kernelbase.UrlIsOpaqueW @843
-    UrlIsW=kernelbase.UrlIsW @844
-    UrlUnescapeA=kernelbase.UrlUnescapeA @845
-    UrlUnescapeW=kernelbase.UrlUnescapeW @846
+    StrSpnA=imp_thunk_805 @805
+    StrSpnW=imp_thunk_806 @806
+    StrStrA=imp_thunk_807 @807
+    StrStrIA=imp_thunk_808 @808
+    StrStrIW=imp_thunk_809 @809
+    StrStrNW=imp_thunk_810 @810
+    StrStrNIW=imp_thunk_811 @811
+    StrStrW=imp_thunk_812 @812
+    StrToInt64ExA=imp_thunk_813 @813
+    StrToInt64ExW=imp_thunk_814 @814
+    StrToIntA=imp_thunk_815 @815
+    StrToIntExA=imp_thunk_816 @816
+    StrToIntExW=imp_thunk_817 @817
+    StrToIntW=imp_thunk_818 @818
+    StrTrimA=imp_thunk_819 @819
+    StrTrimW=imp_thunk_820 @820
+    UrlApplySchemeA=imp_thunk_821 @821
+    UrlApplySchemeW=imp_thunk_822 @822
+    UrlCanonicalizeA=imp_thunk_823 @823
+    UrlCanonicalizeW=imp_thunk_824 @824
+    UrlCombineA=imp_thunk_825 @825
+    UrlCombineW=imp_thunk_826 @826
+    UrlCompareA=imp_thunk_827 @827
+    UrlCompareW=imp_thunk_828 @828
+    UrlCreateFromPathA=imp_thunk_829 @829
+    UrlCreateFromPathW=imp_thunk_830 @830
+    UrlEscapeA=imp_thunk_831 @831
+    UrlEscapeW=imp_thunk_832 @832
+    UrlGetLocationA=imp_thunk_833 @833
+    UrlGetLocationW=imp_thunk_834 @834
+    UrlGetPartA=imp_thunk_835 @835
+    UrlGetPartW=imp_thunk_836 @836
+    UrlHashA=imp_thunk_837 @837
+    UrlHashW=imp_thunk_838 @838
+    UrlIsA=imp_thunk_839 @839
+    UrlIsNoHistoryA=imp_thunk_840 @840
+    UrlIsNoHistoryW=imp_thunk_841 @841
+    UrlIsOpaqueA=imp_thunk_842 @842
+    UrlIsOpaqueW=imp_thunk_843 @843
+    UrlIsW=imp_thunk_844 @844
+    UrlUnescapeA=imp_thunk_845 @845
+    UrlUnescapeW=imp_thunk_846 @846
     _SHGetInstanceExplorer @847
     wnsprintfA @848
     wnsprintfW @849

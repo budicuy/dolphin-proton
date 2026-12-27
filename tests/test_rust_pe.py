@@ -678,6 +678,14 @@ class RustPeTests(unittest.TestCase):
                     [(o, n) for o, n, _ in base_exps],
                 )
                 if dll_name == "shlwapi.dll":
+                    # Preserve Wine's exact forwarder-vs-RVA split (217 PE forwarders,
+                    # 634 executable code RVAs); turning `-import` entries into forwarder
+                    # strings crashes Stella Sora with a null-execute page fault.
+                    fwd_ords = {o for o, _, t in exports if not t.startswith("0x")}
+                    base_fwd_ords = {o for o, _, t in base_exps if not t.startswith("0x")}
+                    self.assertEqual(fwd_ords, base_fwd_ords)
+                    self.assertEqual(len(fwd_ords), 217)
+                    self.assertEqual(len(exports) - len(fwd_ords), 634)
                     export_cache: dict[str, tuple[set[str], set[int]]] = {}
                     for ord_num, exp_name, target in exports:
                         if target.startswith("0x"):

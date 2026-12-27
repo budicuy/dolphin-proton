@@ -3,8 +3,9 @@ set -euo pipefail
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
+FULL_ICONS="${DOLPHIN_PROTON_FULL_ICONS:-0}"
 PATCH_HASH="$(hash_patches "$REPO_ROOT/patches/wine")"
-STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-os-trimmed-v4:${PATCH_HASH}"
+STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-ultra-slim-icons${FULL_ICONS}-v5:${PATCH_HASH}"
 
 if stamp_matches "wine" "$STAMP_KEY" && [[ -x "$STAGE_DIR/wine/usr/bin/wine" ]]; then
     echo "[wine] stamp matches ($STAMP_KEY), skipping build"
@@ -149,6 +150,12 @@ WINE_DISABLED_MODULES=(
     enable_net=no enable_cabarc=no enable_expand=no enable_extrac32=no enable_cacls=no
     enable_find=no enable_klist=no enable_makecab=no enable_netstat=no enable_sort=no
     enable_timeout=no enable_appwiz_cpl=no enable_desk_cpl=no enable_inetcpl_cpl=no enable_joy_cpl=no
+    # Wave-3 non-game apps & legacy utilities (keeping winecfg, regedit, cmd, reg, msiexec, rundll32, explorer, wineboot)
+    enable_cards=no enable_dplaysvr=no enable_dpnsvr=no enable_dpvsetup=no
+    enable_aspnet_regiis=no enable_dotnetfx35=no enable_ngen=no enable_belauncher=no
+    enable_msidb=no enable_unlodctr=no enable_setx=no enable_attrib=no
+    enable_arp=no enable_certutil=no enable_icinfo=no enable_runas=no
+    enable_regini=no enable_winver=no enable_taskmgr=no enable_control=no
 )
 
 cd "$WINE_OBJ"
@@ -191,6 +198,12 @@ cd "$WINE_OBJ"
 
 # preloader is linked with -nostartfiles -nodefaultlibs -static-pie without LDFLAGS; keep it non-LTO
 sed -i -E '/^(loader64|loader)\/preloader\.o:/,/^$/ s/-flto=thin/-fno-lto/g' Makefile
+
+if [[ "$FULL_ICONS" != "1" ]]; then
+    python3 "$REPO_ROOT/scripts/shrink-shell32-icons.py" "$WINE_SRC/dlls/shell32/resources"
+else
+    echo "[wine] DOLPHIN_PROTON_FULL_ICONS=1 set; keeping full shell32 icons"
+fi
 
 make -j"$(nproc)"
 make DESTDIR="$STAGE_DIR/wine" install

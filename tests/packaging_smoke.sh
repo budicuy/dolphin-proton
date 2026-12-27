@@ -47,7 +47,39 @@ touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/kernel32.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/libkernel32.a"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/winedbg.exe"
 touch "$STAGE_DIR/wine/usr/lib/wine/i386-windows/winedbg.exe"
-touch "$STAGE_DIR/wine/usr/share/wine/wine.inf"
+touch "$STAGE_DIR/wine/usr/lib/wine/i386-windows/extra32.dll"
+
+# Populate synthetic Micro-WoW64 allowlist (68 files) and NLS allowlist (24 files + extra c_037.nls)
+python3 - "$REPO_ROOT" "$STAGE_DIR" <<'PY'
+import importlib.util, sys
+from pathlib import Path
+
+repo_root = Path(sys.argv[1])
+stage_dir = Path(sys.argv[2])
+
+def load(name, filename):
+    spec = importlib.util.spec_from_file_location(name, repo_root / "scripts" / filename)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+wow64 = load("prune_wow64", "prune-wow64.py")
+i386_dir = stage_dir / "wine/usr/lib/wine/i386-windows"
+for entry in wow64.WOW64_ALLOWLIST:
+    (i386_dir / entry).touch()
+
+nls_mod = load("trim_wine_nls", "trim-wine-nls.py")
+nls_dir = stage_dir / "wine/usr/share/wine/nls"
+nls_dir.mkdir(parents=True, exist_ok=True)
+for entry in nls_mod.KEEP_NLS_FILES:
+    (nls_dir / entry).touch()
+(nls_dir / "c_037.nls").touch()
+
+(stage_dir / "wine/usr/share/wine/wine.inf").write_text(
+    "[NlsFiles]\nc_037.nls\nc_1252.nls\nsortdefault.nls\n",
+    encoding="utf-8",
+)
+PY
 
 # Dummy DX11/DX12/NVAPI DLLs + forbidden d3d9.dll/ddraw.dll to verify strict filtering
 printf 'd3d11' > "$STAGE_DIR/dxvk/x86_64-windows/d3d11.dll"
@@ -114,10 +146,23 @@ for path in \
     [[ -f "$RUNNER_DIR/$path" ]] || { echo "Missing $path"; exit 1; }
 done
 
-if find "$RUNNER_DIR" \( -name 'd3d9.dll' -o -name 'ddraw.dll' -o -name '*.a' -o -name 'winedbg.exe' -o -name 'light.msstyles' -o -name '*.dll16' \) | grep -q .; then
-    echo "ERROR: forbidden d3d9.dll, ddraw.dll, *.a, winedbg.exe, light.msstyles, or *.dll16 was copied into runner!"
+if find "$RUNNER_DIR" \( -name 'd3d9.dll' -o -name 'ddraw.dll' -o -name '*.a' -o -name 'winedbg.exe' -o -name 'light.msstyles' -o -name '*.dll16' -o -name 'cards.dll' -o -name 'extra32.dll' -o -name 'c_037.nls' \) | grep -q .; then
+    echo "ERROR: forbidden artifact (d3d9.dll, ddraw.dll, *.a, winedbg.exe, light.msstyles, *.dll16, cards.dll, extra32.dll, or c_037.nls) found in runner!"
     exit 1
 fi
+
+WOW64_COUNT="$(find "$RUNNER_DIR/files/lib/wine/i386-windows" -maxdepth 1 -type f | wc -l)"
+if [[ "$WOW64_COUNT" -ne 68 ]]; then
+    echo "ERROR: expected exactly 68 files in i386-windows, got $WOW64_COUNT"
+    exit 1
+fi
+
+[[ -f "$RUNNER_DIR/files/share/wine/nls/c_1252.nls" ]] || { echo "Missing kept c_1252.nls"; exit 1; }
+if grep -qF 'c_037.nls' "$RUNNER_DIR/files/share/wine/wine.inf"; then
+    echo "ERROR: c_037.nls still referenced in packaged wine.inf"
+    exit 1
+fi
+grep -qF 'c_1252.nls' "$RUNNER_DIR/files/share/wine/wine.inf" || { echo "Missing c_1252.nls in packaged wine.inf"; exit 1; }
 
 [[ "$( "$RUNNER_DIR/proton" version )" == "$DOLPHIN_PROTON_VERSION" ]]
 "$RUNNER_DIR/proton" doctor

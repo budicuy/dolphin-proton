@@ -63,7 +63,7 @@ jobs:
           WINE_INPUT_HASH="$(
             {
               printf 'WINE_REPO=%s\nWINE_REF=%s\n' "$WINE_REPO" "$WINE_REF"
-              sha256sum scripts/build-wine.sh scripts/common.sh scripts/fetch-llvm-mingw.sh
+              sha256sum scripts/build-wine.sh scripts/shrink-shell32-icons.py scripts/common.sh scripts/fetch-llvm-mingw.sh
               if [[ -d patches/wine ]]; then
                 find patches/wine -type f | LC_ALL=C sort | xargs -r sha256sum
               fi
@@ -149,6 +149,7 @@ jobs:
             meson \
             ninja-build \
             pkg-config \
+            python3 \
             binutils \
             libvulkan-dev \
             libgnutls28-dev \

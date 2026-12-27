@@ -129,6 +129,11 @@ ln -sfn ../x86_64-unix/wine64 "$RUNNER_DIR/files/lib/wine/i386-unix/wine64"
 ln -sfn ../x86_64-unix/wine64-preloader "$RUNNER_DIR/files/lib/wine/i386-unix/wine64-preloader"
 if [[ -d "$WINE_STAGE/share/wine" ]]; then
     cp -a "$WINE_STAGE/share/wine/." "$RUNNER_DIR/files/share/wine/"
+    if [[ "${DOLPHIN_PROTON_FULL_NLS:-0}" != "1" && -d "$RUNNER_DIR/files/share/wine/nls" ]]; then
+        python3 "$SCRIPTS_DIR/trim-wine-nls.py" "$RUNNER_DIR/files/share/wine"
+    elif [[ "${DOLPHIN_PROTON_FULL_NLS:-0}" == "1" ]]; then
+        echo "[package] DOLPHIN_PROTON_FULL_NLS=1 set; skipping Wine NLS trim"
+    fi
 fi
 
 # Strictly copy only DX11 + DX12 (+ opt-in NVAPI) DLLs
@@ -173,6 +178,13 @@ fi
 # Drop developer-only static import archives (*.a) and winedbg executables never used at runtime
 find "$RUNNER_DIR/files/lib/wine" -type f -name '*.a' -delete
 rm -f "$RUNNER_DIR/files/lib/wine/i386-windows/winedbg.exe" "$RUNNER_DIR/files/lib/wine/x86_64-windows/winedbg.exe"
+
+# Prune i386-windows/ to the verified Micro-WoW64 allowlist (opt-out: DOLPHIN_PROTON_FULL_WOW64=1)
+if [[ "${DOLPHIN_PROTON_FULL_WOW64:-0}" != "1" && -d "$RUNNER_DIR/files/lib/wine/i386-windows" ]]; then
+    python3 "$SCRIPTS_DIR/prune-wow64.py" "$RUNNER_DIR/files/lib/wine/i386-windows"
+elif [[ "${DOLPHIN_PROTON_FULL_WOW64:-0}" == "1" ]]; then
+    echo "[package] DOLPHIN_PROTON_FULL_WOW64=1 set; skipping Micro-WoW64 prune"
+fi
 
 # Strip DWARF debug sections from real ELF and PE binaries (opt-out: DOLPHIN_PROTON_NO_STRIP=1)
 if [[ "${DOLPHIN_PROTON_NO_STRIP:-0}" != "1" ]]; then

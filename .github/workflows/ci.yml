@@ -46,9 +46,9 @@ jobs:
             bash -n "$f"
           done
 
-      - name: Validate game rules bundle, ICU trimmer & E2E script
+      - name: Validate game rules bundle, ICU trimmer, Ultra-Slim & E2E script
         run: |
-          python3 -m unittest tests/test_rules_bundle.py tests/test_trim_icudt.py tests/test_e2e_games_script.py -v
+          python3 -m unittest tests/test_rules_bundle.py tests/test_trim_icudt.py tests/test_e2e_games_script.py tests/test_ultra_slim.py -v
           python3 scripts/build-rules-bundle.py --rules-dir rules --out /tmp/rules-bundle.json
 
       - name: Run Rust unit and integration tests

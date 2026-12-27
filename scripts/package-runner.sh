@@ -165,6 +165,19 @@ SHIM_SRC="$ARG_STAGE_DIR/shim/x86_64-windows/steam.exe"
 [[ -f "$SHIM_SRC" ]] || { echo "Missing staged steam.exe shim: $SHIM_SRC" >&2; exit 1; }
 cp -f "$SHIM_SRC" "$RUNNER_DIR/files/lib/wine/x86_64-windows/steam.exe"
 
+# Rust `#![no_std]` PE64 DLL overrides (opt-out: DOLPHIN_PROTON_NO_RUST_PE=1)
+if [[ "${DOLPHIN_PROTON_NO_RUST_PE:-0}" != "1" ]]; then
+    RUST_PE_DIR="$ARG_STAGE_DIR/rust-pe/x86_64-windows"
+    for dll in wined3d.dll msxml3.dll; do
+        src="$RUST_PE_DIR/$dll"
+        [[ -f "$src" ]] || { echo "Missing staged Rust PE DLL: $src" >&2; exit 1; }
+        cp -f "$src" "$RUNNER_DIR/files/lib/wine/x86_64-windows/$dll"
+    done
+    rm -f "$RUNNER_DIR/files/lib/wine/x86_64-windows/winsqlite3.dll"
+else
+    echo "[package] DOLPHIN_PROTON_NO_RUST_PE=1 set; keeping Wine wined3d.dll/msxml3.dll/winsqlite3.dll"
+fi
+
 # Optional bundled minimal decode-only GStreamer fallback (with static libav)
 GST_STAGE_DIR="$ARG_STAGE_DIR/gstreamer"
 if [[ -d "$GST_STAGE_DIR/lib" ]]; then

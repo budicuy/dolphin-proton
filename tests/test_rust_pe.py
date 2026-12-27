@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Unit tests verifying `#![no_std]` Rust PE64 targets (`steam.exe`, `wined3d.dll`, `msxml3.dll`)."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BUILD_SCRIPT = REPO_ROOT / "scripts/build-rust-pe.py"
+MAIN_REPO_ROOT = (
+    REPO_ROOT.parent.parent if REPO_ROOT.parent.name == ".worktrees" else REPO_ROOT
+)
+WINE_BUILTIN_SIG = b"Wine builtin DLL\x00".ljust(32, b"\x00")
+
+
+def _find_llvm_tool(name: str) -> str | None:
+    candidates = []
+    llvm_dir = os.environ.get("LLVM_MINGW_DIR")
+    if llvm_dir:
+        candidates.append(Path(llvm_dir) / "bin" / name)
+    candidates.append(REPO_ROOT / "build/toolchains/llvm-mingw/bin" / name)
+    candidates.append(MAIN_REPO_ROOT / "build/toolchains/llvm-mingw/bin" / name)
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return shutil.which(name)
+
+
+def _find_readobj() -> str:
+    found = _find_llvm_tool("llvm-readobj")
+    if found:
+        return found
+    raise FileNotFoundError("llvm-readobj not found")
+
+
+def _parse_pe_header(path: Path) -> tuple[int, int, int, bytes]:
+    data = path.read_bytes()
+    assert data[:2] == b"MZ", f"{path} missing MZ header"
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    assert data[pe_off : pe_off + 4] == b"PE\x00\x00", f"{path} missing PE signature"
+    machine = struct.unpack_from("<H", data, pe_off + 4)[0]
+    opt_magic = struct.unpack_from("<H", data, pe_off + 24)[0]
+    return machine, opt_magic, pe_off, data[0x40:0x60]
+
+
+def _parse_imports(readobj: str, path: Path) -> dict[str, set[str]]:
+    out = subprocess.check_output([readobj, "--coff-imports", str(path)], text=True)
+    imports: dict[str, set[str]] = {}
+    cur_dll: str | None = None
+    for line in out.splitlines():
+        s = line.strip()
+        if s.startswith("Name: "):
+            cur_dll = s.split("Name: ", 1)[1].strip().lower()
+            imports.setdefault(cur_dll, set())
+        elif s.startswith("Symbol: ") and cur_dll is not None:
+            sym = s.split("Symbol: ", 1)[1].split("(", 1)[0].strip()
+            imports[cur_dll].add(sym)
+    return imports
+
+
+def _parse_exports(readobj: str, path: Path) -> list[tuple[int, str, str]]:
+    out = subprocess.check_output([readobj, "--coff-exports", str(path)], text=True)
+    exports: list[tuple[int, str, str]] = []
+    cur_ord: int | None = None
+    cur_name: str | None = None
+    for line in out.splitlines():
+        s = line.strip()
+        if s.startswith("Ordinal: "):
+            cur_ord = int(s.split("Ordinal: ", 1)[1].strip())
+            cur_name = None
+        elif s.startswith("Name: "):
+            cur_name = s.split("Name: ", 1)[1].strip()
+        elif s.startswith("RVA: ") and cur_ord is not None and cur_name is not None:
+            rva = s.split("RVA: ", 1)[1].strip()
+            exports.append((cur_ord, cur_name, rva))
+            cur_ord = None
+            cur_name = None
+    return exports
+
+
+class RustPeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory(prefix="test-rust-pe-")
+        cls.out_dir = Path(cls._tmp.name)
+        cls.readobj = _find_readobj()
+        subprocess.run(
+            [
+                "python3",
+                str(BUILD_SCRIPT),
+                "--target",
+                "all",
+                "--out-dir",
+                str(cls.out_dir),
+            ],
+            check=True,
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
+
+    def test_steam_exe_header_size_and_imports(self) -> None:
+        path = self.out_dir / "steam.exe"
+        self.assertTrue(path.is_file())
+        self.assertLess(path.stat().st_size, 16 * 1024)
+        machine, opt_magic, _pe_off, sig = _parse_pe_header(path)
+        self.assertEqual(machine, 0x8664)  # IMAGE_FILE_MACHINE_AMD64
+        self.assertEqual(opt_magic, 0x020B)  # PE32+
+        self.assertNotEqual(sig, WINE_BUILTIN_SIG)
+        imports = _parse_imports(self.readobj, path)
+        self.assertEqual(set(imports.keys()), {"kernel32.dll"})
+        self.assertIn("CreateProcessW", imports["kernel32.dll"])
+        self.assertIn("GetProcAddress", imports["kernel32.dll"])
+
+    def test_msxml3_dll_header_size_exports_and_zero_imports(self) -> None:
+        path = self.out_dir / "msxml3.dll"
+        self.assertTrue(path.is_file())
+        self.assertLess(path.stat().st_size, 12 * 1024)
+        machine, opt_magic, pe_off, sig = _parse_pe_header(path)
+        self.assertEqual(machine, 0x8664)
+        self.assertEqual(opt_magic, 0x020B)
+        self.assertGreaterEqual(pe_off, 0x60)
+        self.assertEqual(sig, WINE_BUILTIN_SIG)
+        imports = _parse_imports(self.readobj, path)
+        self.assertEqual(imports, {})
+        exports = _parse_exports(self.readobj, path)
+        export_names = {name for _, name, _ in exports}
+        self.assertEqual(
+            export_names,
+            {
+                "DllCanUnloadNow",
+                "DllGetClassObject",
+                "DllRegisterServer",
+                "DllUnregisterServer",
+            },
+        )
+
+    def test_wined3d_dll_exports_all_371_ordinals_and_zero_imports(self) -> None:
+        path = self.out_dir / "wined3d.dll"
+        self.assertTrue(path.is_file())
+        self.assertLess(path.stat().st_size, 40 * 1024)
+        machine, opt_magic, pe_off, sig = _parse_pe_header(path)
+        self.assertEqual(machine, 0x8664)
+        self.assertEqual(opt_magic, 0x020B)
+        self.assertGreaterEqual(pe_off, 0x60)
+        self.assertEqual(sig, WINE_BUILTIN_SIG)
+        imports = _parse_imports(self.readobj, path)
+        self.assertEqual(imports, {})
+
+        exports = _parse_exports(self.readobj, path)
+        self.assertEqual(len(exports), 371)
+        by_ord = {ord_num: (name, rva) for ord_num, name, rva in exports}
+        self.assertEqual(set(by_ord.keys()), set(range(1, 372)))
+        for ord_num in range(1, 372):
+            self.assertNotEqual(by_ord[ord_num][1], "0x0")
+
+        # Verify against real Wine x64 DLL importers when a built baseline exists.
+        x64_dir = MAIN_REPO_ROOT / "dist/dolphin-proton-0.3.0/files/lib/wine/x86_64-windows"
+        if not x64_dir.is_dir():
+            return
+        exported_names = {name for _, name, _ in exports}
+        for importer in (
+            "d3d9.dll",
+            "d3d11.dll",
+            "d3d12.dll",
+            "dxgi.dll",
+            "dxcore.dll",
+            "d3dcompiler_43.dll",
+            "d3dcompiler_47.dll",
+        ):
+            imp_path = x64_dir / importer
+            if not imp_path.is_file():
+                continue
+            imp_map = _parse_imports(self.readobj, imp_path)
+            needed = imp_map.get("wined3d.dll", set())
+            missing = needed - exported_names
+            self.assertEqual(
+                missing,
+                set(),
+                f"{importer} imports missing wined3d.dll symbols: {sorted(missing)}",
+            )
+
+    def test_builtin_signature_and_exports_survive_llvm_strip(self) -> None:
+        strip_bin = _find_llvm_tool("llvm-strip")
+        if not strip_bin:
+            self.skipTest("llvm-strip not found")
+        with tempfile.TemporaryDirectory(prefix="test-rust-pe-strip-") as tmp:
+            for name, expected_count in (("msxml3.dll", 4), ("wined3d.dll", 371)):
+                copy_path = Path(tmp) / name
+                shutil.copy2(self.out_dir / name, copy_path)
+                subprocess.run([strip_bin, "--strip-unneeded", str(copy_path)], check=True)
+                _machine, _opt_magic, pe_off, sig = _parse_pe_header(copy_path)
+                self.assertGreaterEqual(pe_off, 0x60)
+                self.assertEqual(sig, WINE_BUILTIN_SIG)
+                self.assertEqual(len(_parse_exports(self.readobj, copy_path)), expected_count)
+
+
+if __name__ == "__main__":
+    unittest.main()

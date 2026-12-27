@@ -23,6 +23,8 @@ jobs:
             zstd \
             binutils \
             binutils-mingw-w64-x86-64 \
+            lld \
+            llvm \
             python3 \
             libvulkan1 \
             libgnutls30 \
@@ -34,6 +36,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: x86_64-pc-windows-msvc
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -46,9 +49,9 @@ jobs:
             bash -n "$f"
           done
 
-      - name: Validate game rules bundle, ICU trimmer, Ultra-Slim & E2E script
+      - name: Validate game rules bundle, ICU trimmer, Ultra-Slim, Rust PE64 & E2E script
         run: |
-          python3 -m unittest tests/test_rules_bundle.py tests/test_trim_icudt.py tests/test_e2e_games_script.py tests/test_ultra_slim.py -v
+          python3 -m unittest tests/test_rules_bundle.py tests/test_trim_icudt.py tests/test_e2e_games_script.py tests/test_ultra_slim.py tests/test_rust_pe.py -v
           python3 scripts/build-rules-bundle.py --rules-dir rules --out /tmp/rules-bundle.json
 
       - name: Run Rust unit and integration tests

@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""Unified `#![no_std]` Rust PE64 compiler driver for Dolphin Proton (`win32/{exe,dll}`)."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+TARGET_TRIPLE = "x86_64-pc-windows-msvc"
+WINE_BUILTIN_SIG = b"Wine builtin DLL\x00".ljust(32, b"\x00")
+
+
+@dataclass(frozen=True)
+class PeTarget:
+    name: str
+    kind: str  # "exe" or "dll"
+    source: str  # relative to repo root
+    output_name: str
+    subsystem: str = "CONSOLE"
+    entry: str = "mainCRTStartup"
+    import_defs: tuple[str, ...] = ()
+    export_def: str | None = None
+    include_syms: tuple[str, ...] = ()
+    wine_builtin: bool = False
+    default_stage_subdir: str = "rust-pe/x86_64-windows"
+
+
+TARGETS: dict[str, PeTarget] = {
+    "steam": PeTarget(
+        name="steam",
+        kind="exe",
+        source="win32/exe/steam/main.rs",
+        output_name="steam.exe",
+        subsystem="CONSOLE",
+        entry="mainCRTStartup",
+        import_defs=("win32/exe/steam/kernel32.def",),
+        default_stage_subdir="shim/x86_64-windows",
+    ),
+    "wined3d": PeTarget(
+        name="wined3d",
+        kind="dll",
+        source="win32/dll/wined3d/lib.rs",
+        output_name="wined3d.dll",
+        entry="_DllMainCRTStartup",
+        export_def="win32/dll/wined3d/exports.def",
+        include_syms=(
+            "wined3d_stub_zero",
+            "wined3d_stub_notavail",
+            "wined3d_stub_enotimpl",
+            "wined3d_stub_neg1",
+        ),
+        wine_builtin=True,
+        default_stage_subdir="rust-pe/x86_64-windows",
+    ),
+    "msxml3": PeTarget(
+        name="msxml3",
+        kind="dll",
+        source="win32/dll/msxml3/lib.rs",
+        output_name="msxml3.dll",
+        entry="_DllMainCRTStartup",
+        export_def="win32/dll/msxml3/exports.def",
+        wine_builtin=True,
+        default_stage_subdir="rust-pe/x86_64-windows",
+    ),
+}
+
+
+def find_tool(name: str, repo_root: Path) -> str:
+    candidates = []
+    llvm_dir = os.environ.get("LLVM_MINGW_DIR")
+    if llvm_dir:
+        candidates.append(Path(llvm_dir) / "bin" / name)
+    candidates.append(repo_root / "build/toolchains/llvm-mingw/bin" / name)
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    found = shutil.which(name)
+    if found:
+        return found
+    raise FileNotFoundError(f"Required tool not found: {name}")
+
+
+def stamp_wine_builtin_signature(pe_path: Path) -> None:
+    """Writes Wine's 32-byte `Wine builtin DLL\\0` marker into the PE DOS stub (0x40..0x60)."""
+    data = bytearray(pe_path.read_bytes())
+    if len(data) < 0x64 or data[:2] != b"MZ":
+        raise ValueError(f"{pe_path} is not a valid PE image (missing MZ header)")
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    if e_lfanew < 0x60 or e_lfanew + 4 > len(data):
+        raise ValueError(
+            f"{pe_path} e_lfanew=0x{e_lfanew:x} lacks 32-byte space for Wine builtin signature"
+        )
+    if data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+        raise ValueError(f"{pe_path} missing PE signature at 0x{e_lfanew:x}")
+    data[0x40:0x60] = WINE_BUILTIN_SIG
+    pe_path.write_bytes(data)
+
+
+def compile_target(
+    spec: PeTarget,
+    repo_root: Path,
+    dest_path: Path,
+    rustc: str,
+    lld_link: str,
+    llvm_dlltool: str,
+) -> Path:
+    src_path = repo_root / spec.source
+    if not src_path.is_file():
+        raise FileNotFoundError(f"Missing source file: {src_path}")
+
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env.pop("RUSTFLAGS", None)
+    env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+
+    with tempfile.TemporaryDirectory(prefix=f"dolphin-rust-pe-{spec.name}-") as tmp:
+        tmp_dir = Path(tmp)
+        lib_dir = tmp_dir / "libs"
+        lib_dir.mkdir()
+
+        for rel_def in spec.import_defs:
+            def_path = repo_root / rel_def
+            if not def_path.is_file():
+                raise FileNotFoundError(f"Missing import def: {def_path}")
+            out_lib = lib_dir / f"{def_path.stem}.lib"
+            subprocess.run(
+                [
+                    llvm_dlltool,
+                    "-m",
+                    "i386:x86-64",
+                    "-d",
+                    str(def_path),
+                    "-l",
+                    str(out_lib),
+                ],
+                check=True,
+            )
+
+        out_artifact = tmp_dir / spec.output_name
+        if spec.kind == "dll":
+            # Compile to a COFF object first and link directly with `lld-link /DEF:` so the
+            # export table contains strictly the symbols listed in `exports.def` (no rustc
+            # auto-exported `_DllMainCRTStartup`, `_fltused`, `memcpy`, etc.).
+            obj_path = tmp_dir / f"{spec.name}.obj"
+            rustc_obj_cmd = [
+                rustc,
+                str(src_path),
+                "--edition",
+                "2024",
+                "--target",
+                TARGET_TRIPLE,
+                "--crate-name",
+                spec.name,
+                "--crate-type",
+                "lib",
+                "--emit=obj",
+                "-C",
+                "opt-level=z",
+                "-C",
+                "codegen-units=1",
+                "-C",
+                "panic=abort",
+                "-o",
+                str(obj_path),
+            ]
+            subprocess.run(rustc_obj_cmd, env=env, check=True)
+
+            link_cmd = [
+                lld_link,
+                "/DLL",
+                "/NODEFAULTLIB",
+                f"/ENTRY:{spec.entry}",
+                "/OPT:REF",
+                "/OPT:ICF",
+                f"/OUT:{out_artifact}",
+            ]
+            for sym in spec.include_syms:
+                link_cmd.append(f"/INCLUDE:{sym}")
+            if spec.export_def:
+                exp_def = repo_root / spec.export_def
+                if not exp_def.is_file():
+                    raise FileNotFoundError(f"Missing export def: {exp_def}")
+                link_cmd.append(f"/DEF:{exp_def}")
+            link_cmd.append(str(obj_path))
+
+            link_res = subprocess.run(link_cmd, env=env, capture_output=True, text=True)
+            if link_res.returncode != 0:
+                print(
+                    f"[rust-pe] warning: direct obj+lld-link failed for {spec.name} "
+                    f"(falling back to cdylib): {link_res.stderr.strip()}",
+                    file=sys.stderr,
+                )
+                cdylib_cmd = [
+                    rustc,
+                    str(src_path),
+                    "--edition",
+                    "2024",
+                    "--target",
+                    TARGET_TRIPLE,
+                    "--crate-name",
+                    spec.name,
+                    "--crate-type",
+                    "cdylib",
+                    "-C",
+                    "opt-level=z",
+                    "-C",
+                    "lto=fat",
+                    "-C",
+                    "codegen-units=1",
+                    "-C",
+                    "panic=abort",
+                    "-C",
+                    "strip=symbols",
+                    "-C",
+                    f"linker={lld_link}",
+                    "-C",
+                    "link-arg=/NODEFAULTLIB",
+                    "-C",
+                    f"link-arg=/ENTRY:{spec.entry}",
+                    "-C",
+                    "link-arg=/OPT:REF",
+                    "-C",
+                    "link-arg=/OPT:ICF",
+                    "-C",
+                    "link-arg=/DLL",
+                    "-o",
+                    str(out_artifact),
+                ]
+                for sym in spec.include_syms:
+                    cdylib_cmd.extend(["-C", f"link-arg=/INCLUDE:{sym}"])
+                if spec.export_def:
+                    cdylib_cmd.extend(["-C", f"link-arg=/DEF:{repo_root / spec.export_def}"])
+                subprocess.run(cdylib_cmd, env=env, check=True)
+        else:
+            cmd = [
+                rustc,
+                str(src_path),
+                "--edition",
+                "2024",
+                "--target",
+                TARGET_TRIPLE,
+                "--crate-name",
+                spec.name,
+                "--crate-type",
+                "bin",
+                "-C",
+                "opt-level=z",
+                "-C",
+                "lto=fat",
+                "-C",
+                "codegen-units=1",
+                "-C",
+                "panic=abort",
+                "-C",
+                "strip=symbols",
+                "-C",
+                f"linker={lld_link}",
+                "-C",
+                "link-arg=/NODEFAULTLIB",
+                "-C",
+                f"link-arg=/ENTRY:{spec.entry}",
+                "-C",
+                "link-arg=/OPT:REF",
+                "-C",
+                "link-arg=/OPT:ICF",
+                "-C",
+                f"link-arg=/SUBSYSTEM:{spec.subsystem}",
+                "-o",
+                str(out_artifact),
+            ]
+            if spec.import_defs:
+                cmd.extend(["-L", f"native={lib_dir}"])
+            subprocess.run(cmd, env=env, check=True)
+
+        if spec.wine_builtin:
+            stamp_wine_builtin_signature(out_artifact)
+        shutil.copy2(out_artifact, dest_path)
+
+    return dest_path
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--target",
+        default="all",
+        choices=["all", *TARGETS.keys()],
+        help="Target to compile (default: all)",
+    )
+    parser.add_argument(
+        "--stage-dir",
+        type=Path,
+        default=None,
+        help="Stage root directory; writes into <stage-dir>/<target.default_stage_subdir>/<output_name>",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="Flat output directory for all compiled PE files (overrides --stage-dir)",
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent,
+        help="Repository root path",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    repo_root = args.repo_root.resolve()
+    rustc = os.environ.get("RUSTC") or find_tool("rustc", repo_root)
+    lld_link = find_tool("lld-link", repo_root)
+    llvm_dlltool = find_tool("llvm-dlltool", repo_root)
+
+    selected = list(TARGETS.values()) if args.target == "all" else [TARGETS[args.target]]
+    stage_dir = args.stage_dir or (repo_root / "build/stage")
+
+    for spec in selected:
+        if args.out_dir is not None:
+            dest = args.out_dir / spec.output_name
+        else:
+            dest = stage_dir / spec.default_stage_subdir / spec.output_name
+        built = compile_target(spec, repo_root, dest, rustc, lld_link, llvm_dlltool)
+        size = built.stat().st_size
+        print(f"[rust-pe] built {spec.name} -> {built} ({size} bytes)")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

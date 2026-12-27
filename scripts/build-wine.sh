@@ -5,7 +5,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 FULL_ICONS="${DOLPHIN_PROTON_FULL_ICONS:-0}"
 PATCH_HASH="$(hash_patches "$REPO_ROOT/patches/wine")"
-STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-ultra-slim-icons${FULL_ICONS}-v5:${PATCH_HASH}"
+STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-ultra-slim-icons${FULL_ICONS}-v6:${PATCH_HASH}"
 
 if stamp_matches "wine" "$STAMP_KEY" && [[ -x "$STAGE_DIR/wine/usr/bin/wine" ]]; then
     echo "[wine] stamp matches ($STAMP_KEY), skipping build"
@@ -156,6 +156,8 @@ WINE_DISABLED_MODULES=(
     enable_msidb=no enable_unlodctr=no enable_setx=no enable_attrib=no
     enable_arp=no enable_certutil=no enable_icinfo=no enable_runas=no
     enable_regini=no enable_winver=no enable_taskmgr=no enable_control=no
+    # Zero-importer DB DLL across Wine, wine.inf, and all 14 supported games
+    enable_winsqlite3=no
 )
 
 cd "$WINE_OBJ"

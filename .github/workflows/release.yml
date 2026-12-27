@@ -77,9 +77,10 @@ jobs:
                 "$DXVK_REPO" "$DXVK_REF" "$VKD3D_PROTON_REPO" "$VKD3D_PROTON_REF" \
                 "$DXVK_NVAPI_REPO" "$DXVK_NVAPI_REF" "$ICU_RELEASE" "$ICU_WIN64_URL" "$ICU_WIN64_SHA256"
               sha256sum scripts/build-dxvk.sh scripts/build-vkd3d.sh scripts/build-nvapi.sh \
-                scripts/build-icu.sh scripts/trim-icudt.py scripts/build-shim.sh scripts/common.sh scripts/fetch-llvm-mingw.sh
-              if [[ -d helpers ]]; then
-                find helpers -type f | LC_ALL=C sort | xargs -r sha256sum
+                scripts/build-icu.sh scripts/trim-icudt.py scripts/build-shim.sh \
+                scripts/build-rust-pe.sh scripts/build-rust-pe.py scripts/common.sh scripts/fetch-llvm-mingw.sh
+              if [[ -d win32 ]]; then
+                find win32 -type f | LC_ALL=C sort | xargs -r sha256sum
               fi
             } | sha256sum | cut -c1-12
           )"
@@ -342,7 +343,13 @@ jobs:
             ccache-win-dlls-clang-${{ hashFiles('scripts/build-dxvk.sh', 'scripts/build-vkd3d.sh', 'scripts/build-nvapi.sh') }}-
             ccache-win-dlls-clang-
 
-      - name: Build DXVK, VKD3D-Proton, NVAPI, ICU, and Steam shim (Clang + ThinLTO)
+      - name: Setup Rust toolchain for PE64 builds
+        if: steps.win-dlls-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build DXVK, VKD3D-Proton, NVAPI, ICU, and Rust PE64 targets (Clang + ThinLTO + Rust)
         if: steps.win-dlls-cache.outputs.cache-hit != 'true'
         env:
           CCACHE_MAXSIZE: 2G
@@ -351,13 +358,13 @@ jobs:
           ./scripts/build.sh --component vkd3d
           ./scripts/build.sh --component nvapi
           ./scripts/build.sh --component icu
-          ./scripts/build.sh --component shim
+          ./scripts/build.sh --component rust-pe
           ccache -s || true
 
       - name: Pack Windows DLLs stage archive
         if: steps.win-dlls-cache.outputs.cache-hit != 'true'
         run: |
-          tar --zstd -cf build/stage-windows-dlls.tar.zst -C build/stage dxvk vkd3d nvapi icu shim
+          tar --zstd -cf build/stage-windows-dlls.tar.zst -C build/stage dxvk vkd3d nvapi icu shim rust-pe
 
       - name: Publish prebuilt Windows DLLs stage to build-cache release
         if: steps.win-dlls-cache.outputs.cache-hit != 'true'

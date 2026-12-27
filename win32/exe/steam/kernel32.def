@@ -1,0 +1,14 @@
+LIBRARY KERNEL32.dll
+EXPORTS
+    CloseHandle
+    CreateProcessW
+    ExitProcess
+    GetCommandLineW
+    GetExitCodeProcess
+    GetLastError
+    GetModuleHandleW
+    GetProcAddress
+    GetProcessHeap
+    HeapFree
+    WaitForSingleObject
+    WideCharToMultiByte

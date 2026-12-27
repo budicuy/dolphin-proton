@@ -4,20 +4,20 @@ set -euo pipefail
 SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPTS_DIR/common.sh"
 
-SRC_FILE="$REPO_ROOT/helpers/steam_shim.c"
-OUT_DIR="$STAGE_DIR/shim/x86_64-windows"
-OUT_BIN="$OUT_DIR/steam.exe"
-STAMP_KEY="$(sha256sum "$SRC_FILE" | awk '{print $1}'):clang-thinlto"
+OUT_BIN="$STAGE_DIR/shim/x86_64-windows/steam.exe"
+INPUT_HASH="$(
+    {
+        sha256sum "$SCRIPTS_DIR/build-rust-pe.py"
+        find "$REPO_ROOT/win32/common" "$REPO_ROOT/win32/exe/steam" -type f | LC_ALL=C sort | xargs -r sha256sum
+    } | sha256sum | awk '{print $1}'
+)"
+STAMP_KEY="shim-rust:${INPUT_HASH}:x86_64-pc-windows-msvc"
 
 if stamp_matches shim "$STAMP_KEY" && [[ -f "$OUT_BIN" ]]; then
     echo "[shim] up to date"
     exit 0
 fi
 
-mkdir -p "$OUT_DIR"
-echo "[shim] compiling native steam.exe shim (clang + thinlto)"
-x86_64-w64-mingw32-clang -O2 -g0 -flto=thin -fuse-ld=lld -DNDEBUG -Wall -Wextra -municode -mconsole -s \
-    -o "$OUT_BIN" "$SRC_FILE"
-
+python3 "$SCRIPTS_DIR/build-rust-pe.py" --target steam --stage-dir "$STAGE_DIR"
 write_stamp shim "$STAMP_KEY"
 echo "[shim] staged $OUT_BIN"

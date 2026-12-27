@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPTS_DIR/common.sh"
+
+INPUT_HASH="$(
+    {
+        sha256sum "$SCRIPTS_DIR/build-rust-pe.py"
+        if [[ -d "$REPO_ROOT/win32" ]]; then
+            find "$REPO_ROOT/win32" -type f | LC_ALL=C sort | xargs -r sha256sum
+        fi
+    } | sha256sum | awk '{print $1}'
+)"
+STAMP_KEY="rust-pe:${INPUT_HASH}:x86_64-pc-windows-msvc"
+
+if stamp_matches rust-pe "$STAMP_KEY" \
+    && [[ -f "$STAGE_DIR/shim/x86_64-windows/steam.exe" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/wined3d.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/msxml3.dll" ]]; then
+    echo "[rust-pe] up to date"
+    exit 0
+fi
+
+python3 "$SCRIPTS_DIR/build-rust-pe.py" --target all --stage-dir "$STAGE_DIR"
+write_stamp rust-pe "$STAMP_KEY"
+echo "[rust-pe] staged all targets"

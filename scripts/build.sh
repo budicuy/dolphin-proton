@@ -12,7 +12,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h|--help)
-            echo "Usage: $0 [--component all|rust|wine|dxvk|vkd3d|nvapi|icu|shim|gstreamer]"
+            echo "Usage: $0 [--component all|rust|wine|dxvk|vkd3d|nvapi|icu|shim|rust-pe|gstreamer]"
             exit 0
             ;;
         *)
@@ -51,14 +51,14 @@ build_rust() {
 case "$COMPONENT" in
     all)
         ensure_llvm_mingw
-        check_tools cargo clang ld.lld lld-link x86_64-w64-mingw32-clang meson ninja glslangValidator bison flex curl unzip python3
+        check_tools cargo rustc clang ld.lld lld-link llvm-dlltool x86_64-w64-mingw32-clang meson ninja glslangValidator bison flex curl unzip python3
         build_rust
         bash "$SCRIPTS_DIR/build-wine.sh"
         bash "$SCRIPTS_DIR/build-dxvk.sh"
         bash "$SCRIPTS_DIR/build-vkd3d.sh"
         bash "$SCRIPTS_DIR/build-nvapi.sh"
         bash "$SCRIPTS_DIR/build-icu.sh"
-        bash "$SCRIPTS_DIR/build-shim.sh"
+        bash "$SCRIPTS_DIR/build-rust-pe.sh"
         if [[ "${DOLPHIN_PROTON_BUNDLE_GSTREAMER:-1}" == "1" ]]; then
             bash "$SCRIPTS_DIR/build-gstreamer.sh"
         fi
@@ -92,9 +92,12 @@ case "$COMPONENT" in
         bash "$SCRIPTS_DIR/build-icu.sh"
         ;;
     shim)
-        ensure_llvm_mingw
-        check_tools x86_64-w64-mingw32-clang
+        check_tools rustc lld-link llvm-dlltool python3
         bash "$SCRIPTS_DIR/build-shim.sh"
+        ;;
+    rust-pe)
+        check_tools rustc lld-link llvm-dlltool python3
+        bash "$SCRIPTS_DIR/build-rust-pe.sh"
         ;;
     gstreamer)
         check_tools clang meson ninja pkg-config make

@@ -31,7 +31,8 @@ mkdir -p \
     "$STAGE_DIR/vkd3d/x86_64-windows" \
     "$STAGE_DIR/nvapi/x86_64-windows" \
     "$STAGE_DIR/icu/x86_64-windows" \
-    "$STAGE_DIR/shim/x86_64-windows"
+    "$STAGE_DIR/shim/x86_64-windows" \
+    "$STAGE_DIR/rust-pe/x86_64-windows"
 
 printf '#!/usr/bin/env bash\nexit 0\n' > "$STAGE_DIR/wine/usr/bin/wine"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$STAGE_DIR/wine/usr/bin/wineserver"
@@ -44,6 +45,9 @@ chmod +x \
     "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/wine64-preloader"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/ntdll.so"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/kernel32.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/wined3d.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/msxml3.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/winsqlite3.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/libkernel32.a"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/winedbg.exe"
 touch "$STAGE_DIR/wine/usr/lib/wine/i386-windows/winedbg.exe"
@@ -92,6 +96,8 @@ for dll in icudt68.dll icuin68.dll icuuc68.dll; do
     printf '%s' "$dll" > "$STAGE_DIR/icu/x86_64-windows/$dll"
 done
 printf 'steam-shim' > "$STAGE_DIR/shim/x86_64-windows/steam.exe"
+printf 'rust-wined3d' > "$STAGE_DIR/rust-pe/x86_64-windows/wined3d.dll"
+printf 'rust-msxml3' > "$STAGE_DIR/rust-pe/x86_64-windows/msxml3.dll"
 
 bash "$REPO_ROOT/scripts/package-runner.sh" \
     --stage-dir "$STAGE_DIR" \
@@ -146,10 +152,13 @@ for path in \
     [[ -f "$RUNNER_DIR/$path" ]] || { echo "Missing $path"; exit 1; }
 done
 
-if find "$RUNNER_DIR" \( -name 'd3d9.dll' -o -name 'ddraw.dll' -o -name '*.a' -o -name 'winedbg.exe' -o -name 'light.msstyles' -o -name '*.dll16' -o -name 'cards.dll' -o -name 'extra32.dll' -o -name 'c_037.nls' \) | grep -q .; then
-    echo "ERROR: forbidden artifact (d3d9.dll, ddraw.dll, *.a, winedbg.exe, light.msstyles, *.dll16, cards.dll, extra32.dll, or c_037.nls) found in runner!"
+if find "$RUNNER_DIR" \( -name 'd3d9.dll' -o -name 'ddraw.dll' -o -name '*.a' -o -name 'winedbg.exe' -o -name 'light.msstyles' -o -name '*.dll16' -o -name 'cards.dll' -o -name 'extra32.dll' -o -name 'c_037.nls' -o -name 'winsqlite3.dll' \) | grep -q .; then
+    echo "ERROR: forbidden artifact (d3d9.dll, ddraw.dll, *.a, winedbg.exe, light.msstyles, *.dll16, cards.dll, extra32.dll, c_037.nls, or winsqlite3.dll) found in runner!"
     exit 1
 fi
+
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/wined3d.dll")" == "rust-wined3d" ]] || { echo "ERROR: wined3d.dll was not overridden by rust-pe"; exit 1; }
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/msxml3.dll")" == "rust-msxml3" ]] || { echo "ERROR: msxml3.dll was not overridden by rust-pe"; exit 1; }
 
 WOW64_COUNT="$(find "$RUNNER_DIR/files/lib/wine/i386-windows" -maxdepth 1 -type f | wc -l)"
 if [[ "$WOW64_COUNT" -ne 68 ]]; then

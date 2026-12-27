@@ -261,6 +261,51 @@ pub fn target_quantum_frames(requested_period_hns: i64, rate: u32, host_min_quan
     TARGET_QUANTUM_FRAMES.max(min_q).min(MAX_QUANTUM_FRAMES)
 }
 
+/// Phase-locked period timer grid steering wakeups against PipeWire (`source=1`)
+/// or `CLOCK_MONOTONIC` (`source=2`) so wakeup overshoot cannot accumulate drift.
+pub struct TimerGrid {
+    last_time_usec: u64,
+    clock_source: u8,
+    valid: bool,
+}
+
+impl TimerGrid {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            last_time_usec: 0,
+            clock_source: 0,
+            valid: false,
+        }
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.valid = false;
+        self.clock_source = 0;
+    }
+
+    pub fn next_delay_usec(&mut self, period_usec: u64, source: u8, now_usec: u64) -> u64 {
+        let period = period_usec.max(1000);
+        if !self.valid || self.clock_source != source {
+            self.last_time_usec = now_usec;
+            self.clock_source = source;
+            self.valid = true;
+            return period;
+        }
+        let target = self.last_time_usec.saturating_add(period);
+        let adjust = (target as i128) - (now_usec as i128);
+        if adjust > 1_000_000 || adjust < -1_000_000 {
+            self.valid = false;
+            return period;
+        }
+        let half = (period / 2) as i64;
+        let adjust_clamped = (adjust as i64).clamp(-half, half);
+        self.last_time_usec = target;
+        ((period as i64) + adjust_clamped).max(500) as u64
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,5 +462,39 @@ mod tests {
         assert_eq!(target_quantum_frames(100_000, 48_000, 128), 480);
         assert_eq!(target_quantum_frames(10_000, 48_000, 128), 128);
         assert_eq!(target_quantum_frames(50_000_000, 48_000, 128), MAX_QUANTUM_FRAMES);
+    }
+
+    #[test]
+    fn timer_grid_compensates_wakeup_overshoot() {
+        let mut grid = TimerGrid::new();
+        let period = 10_000u64;
+        let mut now = 1_000_000u64;
+        let mut next = grid.next_delay_usec(period, 1, now);
+        assert_eq!(next, period);
+
+        for _ in 0..100 {
+            // Simulate +600 us OS timer slack/overshoot on every wakeup.
+            now += next + 600;
+            next = grid.next_delay_usec(period, 1, now);
+            assert!((period / 2..=period + period / 2).contains(&next));
+        }
+        let expected_end = 1_000_000u64 + 100 * period;
+        assert_eq!(grid.last_time_usec, expected_end);
+        assert_eq!(next, period - 600);
+    }
+
+    #[test]
+    fn timer_grid_reacquires_on_jump_and_source_switch() {
+        let mut grid = TimerGrid::new();
+        let period = 10_000u64;
+        assert_eq!(grid.next_delay_usec(period, 1, 50_000), period);
+        // Jump > 1s forward resets grid without giant negative delay.
+        assert_eq!(grid.next_delay_usec(period, 1, 2_050_000), period);
+        // Re-acquires cleanly on the following tick.
+        assert_eq!(grid.next_delay_usec(period, 1, 2_060_000), period);
+        assert_eq!(grid.next_delay_usec(period, 1, 2_070_500), period - 500);
+        // Switching clock source (PipeWire -> monotonic) resets cleanly.
+        assert_eq!(grid.next_delay_usec(period, 2, 9_000_000), period);
+        assert_eq!(grid.next_delay_usec(period, 2, 9_010_400), period - 400);
     }
 }

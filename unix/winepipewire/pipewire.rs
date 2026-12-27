@@ -36,6 +36,7 @@ type PwStreamAddListenerFn =
     unsafe extern "C" fn(*mut c_void, *mut SpaHook, *const PwStreamEvents, *mut c_void);
 type PwStreamConnectFn =
     unsafe extern "C" fn(*mut c_void, c_int, u32, u32, *const *const c_void, u32) -> c_int;
+type PwStreamDisconnectFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type PwStreamGetStateFn = unsafe extern "C" fn(*mut c_void, *mut *const c_char) -> c_int;
 type PwStreamSetActiveFn = unsafe extern "C" fn(*mut c_void, bool) -> c_int;
 type PwStreamFlushFn = unsafe extern "C" fn(*mut c_void, bool) -> c_int;
@@ -43,6 +44,7 @@ type PwStreamSetControlFn = unsafe extern "C" fn(*mut c_void, u32, u32, *mut f32
 type PwStreamDequeueBufferFn = unsafe extern "C" fn(*mut c_void) -> *mut PwBuffer;
 type PwStreamQueueBufferFn = unsafe extern "C" fn(*mut c_void, *mut PwBuffer) -> c_int;
 type PwStreamGetDataLoopFn = unsafe extern "C" fn(*mut c_void) -> *mut PwLoop;
+type PwStreamGetTimeNFn = unsafe extern "C" fn(*mut c_void, *mut PwTime, usize) -> c_int;
 type PwLoopInvokeFn = unsafe extern "C" fn(
     *mut PwLoop,
     unsafe extern "C" fn(*mut c_void, bool, u32, *const c_void, usize, *mut c_void) -> c_int,
@@ -53,9 +55,23 @@ type PwLoopInvokeFn = unsafe extern "C" fn(
     *mut c_void,
 ) -> c_int;
 
+#[repr(C)]
+struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+#[repr(C)]
+struct RLimit64 {
+    rlim_cur: u64,
+    rlim_max: u64,
+}
+
 unsafe extern "C" {
     fn calloc(nmemb: usize, size: usize) -> *mut c_void;
     fn free(ptr: *mut c_void);
+    fn getenv(name: *const c_char) -> *mut c_char;
+    fn clock_gettime(clk_id: c_int, tp: *mut Timespec) -> c_int;
     fn usleep(usec: u32) -> c_int;
 }
 
@@ -83,6 +99,7 @@ pub struct PwApi {
     stream_destroy: PwStreamDestroyFn,
     stream_add_listener: PwStreamAddListenerFn,
     stream_connect: PwStreamConnectFn,
+    stream_disconnect: Option<PwStreamDisconnectFn>,
     stream_get_state: PwStreamGetStateFn,
     stream_set_active: PwStreamSetActiveFn,
     stream_flush: PwStreamFlushFn,
@@ -91,6 +108,7 @@ pub struct PwApi {
     stream_queue_buffer: PwStreamQueueBufferFn,
     /// `>= 1.2.0` probe symbol; `None` triggers fallback to PulseAudio/ALSA.
     stream_get_data_loop: Option<PwStreamGetDataLoopFn>,
+    stream_get_time_n: Option<PwStreamGetTimeNFn>,
     loop_invoke: PwLoopInvokeFn,
 }
 
@@ -103,15 +121,58 @@ const WATCH_MAX_NODES: usize = 64;
 const SPA_ID_INVALID: u32 = u32::MAX;
 const DISCONNECT_REASON_SERVER_SHUTDOWN: u32 = 1;
 
-// Linux x86_64 glibc/kernel signal & futex constants verified via clang _Static_assert.
+// Linux x86_64 glibc/kernel signal, futex, and prlimit64 constants verified via cc.
 const SYS_RT_SIGPROCMASK: isize = 14;
 const SYS_FUTEX: isize = 202;
+const SYS_PRLIMIT64: isize = 302;
+const RLIMIT_RTTIME: usize = 15;
+const RT_TIME_FLOOR_USEC: u64 = 20_000;
+const CLOCK_MONOTONIC: c_int = 1;
 const FUTEX_WAIT_PRIVATE: c_int = 128;
 const FUTEX_WAKE_PRIVATE: c_int = 129;
 const SIGQUIT: u32 = 3;
 const SIG_BLOCK: c_int = 0;
 const SIG_SETMASK: c_int = 2;
 const SIGSET_SIZE: usize = 8;
+
+static RT_RENDER: AtomicBool = AtomicBool::new(true);
+static RT_ENV_CHECKED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn rt_time_soft_limit_usec() -> u64 {
+    let mut rl = RLimit64 {
+        rlim_cur: u64::MAX,
+        rlim_max: u64::MAX,
+    };
+    let ret: isize;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") SYS_PRLIMIT64 => ret,
+            in("rdi") 0usize,
+            in("rsi") RLIMIT_RTTIME,
+            in("rdx") 0usize,
+            in("r10") &raw mut rl,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    if ret < 0 { u64::MAX } else { rl.rlim_cur }
+}
+
+fn rt_render_enabled() -> bool {
+    if !RT_ENV_CHECKED.swap(true, Ordering::AcqRel) {
+        let p = unsafe { getenv(c"WINEPIPEWIRE_RT".as_ptr()) };
+        if !p.is_null() {
+            let v = unsafe { cstr_bytes(p) };
+            if v == b"0" {
+                RT_RENDER.store(false, Ordering::Release);
+            }
+        }
+    }
+    RT_RENDER.load(Ordering::Acquire)
+}
 
 #[inline]
 unsafe fn rt_sigprocmask(how: c_int, set: *const u64, oset: *mut u64) -> isize {
@@ -327,6 +388,7 @@ fn load_api() -> Option<PwApi> {
         stream_destroy: dlopen::sym(lib, c"pw_stream_destroy")?,
         stream_add_listener: dlopen::sym(lib, c"pw_stream_add_listener")?,
         stream_connect: dlopen::sym(lib, c"pw_stream_connect")?,
+        stream_disconnect: dlopen::sym(lib, c"pw_stream_disconnect"),
         stream_get_state: dlopen::sym(lib, c"pw_stream_get_state")?,
         stream_set_active: dlopen::sym(lib, c"pw_stream_set_active")?,
         stream_flush: dlopen::sym(lib, c"pw_stream_flush")?,
@@ -334,6 +396,7 @@ fn load_api() -> Option<PwApi> {
         stream_dequeue_buffer: dlopen::sym(lib, c"pw_stream_dequeue_buffer")?,
         stream_queue_buffer: dlopen::sym(lib, c"pw_stream_queue_buffer")?,
         stream_get_data_loop: dlopen::sym(lib, c"pw_stream_get_data_loop"),
+        stream_get_time_n: dlopen::sym(lib, c"pw_stream_get_time_n"),
         loop_invoke: dlopen::sym(lib, c"pw_loop_invoke")?,
     };
     Some(api)
@@ -1666,7 +1729,15 @@ pub fn create_stream(
         return Err(AUDCLNT_E_ENDPOINT_CREATE_FAILED);
     }
     let pod_ptr = pod_buf.as_ptr().cast::<c_void>();
-    let flags = PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_INACTIVE;
+    let mut flags =
+        PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_INACTIVE;
+    if !is_capture && rt_render_enabled() {
+        if rt_time_soft_limit_usec() < RT_TIME_FLOOR_USEC {
+            RT_RENDER.store(false, Ordering::Release);
+        } else {
+            flags |= PW_STREAM_FLAG_RT_PROCESS;
+        }
+    }
     let dir = if is_capture {
         PW_DIRECTION_INPUT
     } else {
@@ -1686,27 +1757,52 @@ pub fn create_stream(
         return Err(AUDCLNT_E_ENDPOINT_CREATE_FAILED);
     }
 
-    let mut ok = false;
-    for _ in 0..8 {
-        let pw = unsafe { (*raw).pw };
-        if pw.is_null() {
-            break;
+    let await_ready = || {
+        let mut ready = false;
+        for _ in 0..8 {
+            let pw = unsafe { (*raw).pw };
+            if pw.is_null() {
+                break;
+            }
+            let mut err: *const c_char = ptr::null();
+            let st = unsafe { (api.stream_get_state)(pw, &raw mut err) };
+            if st == PW_STREAM_STATE_PAUSED || st == PW_STREAM_STATE_STREAMING {
+                ready = true;
+                break;
+            }
+            if st == PW_STREAM_STATE_ERROR || st == PW_STREAM_STATE_UNCONNECTED {
+                break;
+            }
+            if unsafe { (api.tl_timed_wait)(tl, 1) } != 0 {
+                break;
+            }
         }
-        let mut err: *const c_char = ptr::null();
-        let st = unsafe { (api.stream_get_state)(pw, &raw mut err) };
-        if st == PW_STREAM_STATE_PAUSED || st == PW_STREAM_STATE_STREAMING {
-            ok = true;
-            break;
+        ready && !unsafe { (*raw).pw }.is_null()
+    };
+
+    let mut ok = await_ready();
+    // Re-check RLIMIT_RTTIME after connect in case module-rt/RTKit clamped it.
+    if ok && (flags & PW_STREAM_FLAG_RT_PROCESS) != 0 && rt_time_soft_limit_usec() < RT_TIME_FLOOR_USEC
+    {
+        RT_RENDER.store(false, Ordering::Release);
+        if let Some(disc) = api.stream_disconnect {
+            let pw = unsafe { (*raw).pw };
+            if pw.is_null() || unsafe { disc(pw) } < 0 {
+                ok = false;
+            } else {
+                let rc2 = unsafe {
+                    (api.stream_connect)(
+                        pw,
+                        dir,
+                        PW_ID_ANY,
+                        flags & !PW_STREAM_FLAG_RT_PROCESS,
+                        &raw const pod_ptr,
+                        1,
+                    )
+                };
+                ok = rc2 >= 0 && await_ready();
+            }
         }
-        if st == PW_STREAM_STATE_ERROR || st == PW_STREAM_STATE_UNCONNECTED {
-            break;
-        }
-        if unsafe { (api.tl_timed_wait)(tl, 1) } != 0 {
-            break;
-        }
-    }
-    if unsafe { (*raw).pw }.is_null() {
-        ok = false;
     }
     unsafe { (api.tl_unlock)(tl) };
     PW_GLOBAL_LOCK.unlock();
@@ -1849,6 +1945,65 @@ pub fn destroy_stream(stream: *mut PwStream) {
     }
     PW_GLOBAL_LOCK.unlock();
     unsafe { free(stream.cast()) };
+}
+
+pub fn stream_time_usec(stream: *mut PwStream) -> Option<u64> {
+    if stream.is_null() {
+        return None;
+    }
+    let s = unsafe { &*stream };
+    let api = unsafe { &*s.api };
+    let get_time_n = api.stream_get_time_n?;
+    let mut pwt = PwTime {
+        now: 0,
+        rate_num: 0,
+        rate_denom: 0,
+        ticks: 0,
+        delay: 0,
+        queued: 0,
+        buffered: 0,
+        queued_buffers: 0,
+        avail_buffers: 0,
+        size: 0,
+    };
+    PW_GLOBAL_LOCK.lock();
+    let tl = PW_LOOP_GLOBAL.load(Ordering::Acquire) as *mut c_void;
+    if tl.is_null() {
+        PW_GLOBAL_LOCK.unlock();
+        return None;
+    }
+    let rc = unsafe {
+        (api.tl_lock)(tl);
+        let r = if !s.pw.is_null() {
+            get_time_n(s.pw, &raw mut pwt, core::mem::size_of::<PwTime>())
+        } else {
+            -1
+        };
+        (api.tl_unlock)(tl);
+        r
+    };
+    PW_GLOBAL_LOCK.unlock();
+
+    if rc != 0 || pwt.now <= 0 || pwt.rate_denom == 0 {
+        return None;
+    }
+    let mut ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe { clock_gettime(CLOCK_MONOTONIC, &raw mut ts) };
+    let mono_ns = (ts.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec as u64);
+    let pwt_now = pwt.now as u64;
+    if mono_ns < pwt_now || mono_ns - pwt_now >= 1_000_000_000 {
+        return None;
+    }
+    let ticks_us = ((pwt.ticks as u128)
+        .saturating_mul(pwt.rate_num as u128)
+        .saturating_mul(1_000_000)
+        / (pwt.rate_denom as u128)) as u64;
+    Some(ticks_us.saturating_add((mono_ns - pwt_now) / 1000))
 }
 
 pub fn sleep_ms(ms: u32) {

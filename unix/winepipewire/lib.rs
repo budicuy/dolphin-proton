@@ -139,6 +139,17 @@ fn query_qpc() -> u64 {
         .saturating_add((ts.tv_nsec as u64) / 100)
 }
 
+fn monotonic_usec() -> u64 {
+    let mut ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe { clock_gettime(CLOCK_MONOTONIC, &raw mut ts) };
+    (ts.tv_sec as u64)
+        .saturating_mul(1_000_000)
+        .saturating_add((ts.tv_nsec as u64) / 1000)
+}
+
 fn monotonic_ms() -> u64 {
     let mut ts = Timespec {
         tv_sec: 0,
@@ -165,8 +176,9 @@ struct Stream {
     frame_size: usize,
     bufsize_frames: usize,
     period_bytes: usize,
-    period_usec: u64,
+    period_usec: AtomicU64,
     def_period: i64,
+    held_bytes: usize,
     ring: SpscRing,
     ring_buf: *mut u8,
     ring_from_nt: bool,
@@ -180,34 +192,71 @@ struct Stream {
     started: AtomicBool,
     event: AtomicUsize,
     timer_thread: *mut c_void,
+    timer_active: AtomicBool,
     timer_quit: AtomicBool,
     lock: SpinLock,
 }
 
+#[inline]
+fn render_held_bytes(s: &Stream) -> usize {
+    if s.timer_active.load(Ordering::Acquire) {
+        s.held_bytes
+    } else {
+        s.ring.len()
+    }
+}
+
 unsafe extern "C" fn timer_thread_entry(arg: *mut c_void) {
-    let s = unsafe { &*(arg as *const Stream) };
+    let s = unsafe { &mut *(arg as *mut Stream) };
     let fns = ntdll_bridge::cached_fns();
     let delay_fn = fns.nt_delay_execution;
     let set_ev_fn = fns.nt_set_event;
     let term_fn = fns.ps_terminate_system_thread;
-    let delay_100ns = -((s.period_usec.max(1000) as i64) * 10);
+    let mut grid = ring::TimerGrid::new();
+    let mut delay_100ns = -((s.period_usec.load(Ordering::Acquire).max(1000) as i64) * 10);
 
     while !s.timer_quit.load(Ordering::Acquire) {
         if let Some(delay) = delay_fn {
             let _ = unsafe { delay(0, &raw const delay_100ns) };
         } else {
-            unsafe { usleep(s.period_usec.max(1000) as u32) };
+            let sleep_us = ((-delay_100ns) / 10).max(500) as u32;
+            unsafe { usleep(sleep_us) };
         }
         if s.timer_quit.load(Ordering::Acquire) {
             break;
         }
+        let period_usec = s.period_usec.load(Ordering::Acquire).max(1000);
         if s.started.load(Ordering::Acquire) {
+            // Query PipeWire clock outside s.lock to preserve lock ordering.
+            let (source, now_usec) = match s.backend {
+                BackendStream::PipeWire(p) => {
+                    if let Some(pw_us) = pipewire::stream_time_usec(p) {
+                        (1u8, pw_us)
+                    } else {
+                        (2u8, monotonic_usec())
+                    }
+                }
+                BackendStream::Pulse(_) | BackendStream::Alsa(_) => (2u8, monotonic_usec()),
+            };
+            let next_us = grid.next_delay_usec(period_usec, source, now_usec);
+            delay_100ns = -(next_us as i64) * 10;
+
+            if !s.is_capture {
+                s.lock.lock();
+                let adv = s.period_bytes.min(s.held_bytes);
+                s.held_bytes -= adv;
+                s.lock.unlock();
+            }
+
             let ev = s.event.load(Ordering::Acquire) as *mut c_void;
             if !ev.is_null() {
                 if let Some(set_ev) = set_ev_fn {
                     let _ = unsafe { set_ev(ev, ptr::null_mut()) };
                 }
             }
+        } else {
+            grid.reset();
+            delay_100ns = -(period_usec as i64) * 10;
         }
     }
     if let Some(term) = term_fn {
@@ -219,7 +268,9 @@ fn maybe_start_timer_thread(s: &mut Stream) {
     if !s.timer_thread.is_null() {
         return;
     }
-    if s.flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK == 0 {
+    // Run the clock-steered timer for all render streams so WASAPI held_bytes advances
+    // independently of the 2x ring cushion; capture streams need it for EVENTCALLBACK.
+    if s.is_capture && (s.flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK == 0) {
         return;
     }
     let fns = ntdll_bridge::cached_fns();
@@ -241,6 +292,13 @@ fn maybe_start_timer_thread(s: &mut Stream) {
     };
     if st == STATUS_SUCCESS && !handle.is_null() {
         s.timer_thread = handle;
+        s.lock.lock();
+        if !s.is_capture {
+            let max_bytes = s.bufsize_frames.saturating_mul(s.frame_size);
+            s.held_bytes = s.ring.len().min(max_bytes);
+        }
+        s.timer_active.store(true, Ordering::Release);
+        s.lock.unlock();
         if let Some(set_info) = fns.nt_set_information_thread {
             if let Some(rtl_init) = fns.rtl_init_unicode_string {
                 const NAME: [u16; 19] = [
@@ -292,6 +350,7 @@ fn stop_timer_thread(s: &mut Stream) {
         let _ = unsafe { close(s.timer_thread) };
     }
     s.timer_thread = ptr::null_mut();
+    s.timer_active.store(false, Ordering::Release);
 }
 
 unsafe fn find_device(flow: u32, name: *const c_char) -> Option<DeviceEntry> {
@@ -616,8 +675,9 @@ unsafe extern "C" fn pw_create_stream(args: *mut c_void) -> NtStatus {
                 frame_size,
                 bufsize_frames,
                 period_bytes,
-                period_usec: (effective_period_hns as u64 / 10).max(1000),
+                period_usec: AtomicU64::new((effective_period_hns as u64 / 10).max(1000)),
                 def_period: effective_period_hns,
+                held_bytes: 0,
                 ring: SpscRing::new(ring_cap),
                 ring_buf,
                 ring_from_nt,
@@ -631,6 +691,7 @@ unsafe extern "C" fn pw_create_stream(args: *mut c_void) -> NtStatus {
                 started: AtomicBool::new(false),
                 event: AtomicUsize::new(0),
                 timer_thread: ptr::null_mut(),
+                timer_active: AtomicBool::new(false),
                 timer_quit: AtomicBool::new(false),
                 lock: SpinLock::new(),
             },
@@ -814,6 +875,7 @@ unsafe extern "C" fn pw_reset(args: *mut c_void) -> NtStatus {
         BackendStream::Alsa(p) => alsa::reset_stream(p),
     };
     if hr == S_OK {
+        s.held_bytes = 0;
         s.clock_written.store(0, Ordering::Release);
         s.clock_lastpos.store(0, Ordering::Release);
     }
@@ -845,7 +907,7 @@ unsafe extern "C" fn pw_get_render_buffer(args: *mut c_void) -> NtStatus {
         params.result = S_OK;
         return STATUS_SUCCESS;
     }
-    let padding_frames = s.ring.len() / s.frame_size;
+    let padding_frames = render_held_bytes(s) / s.frame_size;
     if (padding_frames as u64) + (params.frames as u64) > s.bufsize_frames as u64 {
         s.lock.unlock();
         params.result = AUDCLNT_E_BUFFER_TOO_LARGE;
@@ -872,7 +934,7 @@ unsafe extern "C" fn pw_get_render_buffer(args: *mut c_void) -> NtStatus {
             params.result = AUDCLNT_E_OUT_OF_ORDER;
             return STATUS_SUCCESS;
         }
-        let padding_frames = s.ring.len() / s.frame_size;
+        let padding_frames = render_held_bytes(s) / s.frame_size;
         if (padding_frames as u64) + (params.frames as u64) > s.bufsize_frames as u64 {
             s.lock.unlock();
             free_mem(nb, nb_from_nt);
@@ -933,7 +995,12 @@ unsafe extern "C" fn pw_release_render_buffer(args: *mut c_void) -> NtStatus {
         silence_pcm(s.info.format, src);
     }
     let pushed = unsafe { s.ring.push(s.ring_buf, src) };
-    s.clock_written.fetch_add(pushed as u64, Ordering::Release);
+    let timer_on = s.timer_active.load(Ordering::Acquire);
+    if timer_on {
+        s.held_bytes = s.held_bytes.saturating_add(written_bytes);
+    }
+    let clock_add = if timer_on { written_bytes } else { pushed };
+    s.clock_written.fetch_add(clock_add as u64, Ordering::Release);
     s.locked_bytes = 0;
     s.lock.unlock();
     params.result = S_OK;
@@ -1201,7 +1268,12 @@ unsafe extern "C" fn pw_get_current_padding(args: *mut c_void) -> NtStatus {
     }
     let s = unsafe { &*raw };
     s.lock.lock();
-    let pad = (s.ring.len() / s.frame_size) as u32;
+    let held = if s.is_capture {
+        s.ring.len()
+    } else {
+        render_held_bytes(s)
+    };
+    let pad = (held / s.frame_size) as u32;
     s.lock.unlock();
     unsafe { *params.padding = pad };
     params.result = S_OK;
@@ -1266,7 +1338,11 @@ unsafe extern "C" fn pw_get_position(args: *mut c_void) -> NtStatus {
     let s = unsafe { &*raw };
     s.lock.lock();
     let written = s.clock_written.load(Ordering::Acquire);
-    let held = s.ring.len() as u64;
+    let held = if s.is_capture {
+        s.ring.len()
+    } else {
+        render_held_bytes(s)
+    } as u64;
     let mut pos_bytes = written.saturating_sub(held);
     let last = s.clock_lastpos.load(Ordering::Acquire);
     if pos_bytes < last {
@@ -1367,16 +1443,18 @@ unsafe extern "C" fn pw_set_sample_rate(args: *mut c_void) -> NtStatus {
                 if reset_hr != S_OK {
                     reset_hr
                 } else {
+                    s.held_bytes = 0;
                     s.clock_written.store(0, Ordering::Release);
                     s.clock_lastpos.store(0, Ordering::Release);
                     s.locked_bytes = 0;
                     let hr = pipewire::set_sample_rate(p, params.rate);
                     if hr == S_OK {
                         s.period_bytes = new_period_bytes;
-                        s.period_usec = (((new_period_bytes / s.frame_size) as u64)
+                        let new_period_usec = (((new_period_bytes / s.frame_size) as u64)
                             .saturating_mul(1_000_000)
                             / new_rate as u64)
                             .max(1000);
+                        s.period_usec.store(new_period_usec, Ordering::Release);
                         s.info.rate = new_rate;
                     }
                     hr

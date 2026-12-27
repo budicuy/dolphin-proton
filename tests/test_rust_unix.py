@@ -4638,6 +4638,279 @@ assert funcs[1](None) == 0
 """
             subprocess.run([sys.executable, "-c", bad_child], env=pw_env, check=True)
 
+        # Isolated subprocess tests for RT_PROCESS flag gating (default, WINEPIPEWIRE_RT=0, RLIMIT_RTTIME=0)
+        # and decoupled WASAPI held_bytes with clock-steered timer thread.
+        with tempfile.TemporaryDirectory() as tmp:
+            rt_c = Path(tmp) / "fake_pw_rt.c"
+            rt_so = Path(tmp) / "libpipewire-0.3.so.0"
+            rt_c.write_text(
+                r"""#define _POSIX_C_SOURCE 200809L
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static uint32_t last_connect_flags;
+static int connect_calls;
+static int disconnect_calls;
+static int get_time_calls;
+static int stream_state;
+
+void pw_init(int *argc, char ***argv) { (void)argc; (void)argv; }
+void pw_deinit(void) {}
+void *pw_thread_loop_new(const char *name, const void *props) { (void)name; (void)props; return (void *)0x1001; }
+void pw_thread_loop_destroy(void *tl) { (void)tl; }
+void *pw_thread_loop_get_loop(void *tl) { (void)tl; return (void *)0x1002; }
+int pw_thread_loop_start(void *tl) { (void)tl; return 0; }
+void pw_thread_loop_stop(void *tl) { (void)tl; }
+void pw_thread_loop_lock(void *tl) { (void)tl; }
+void pw_thread_loop_unlock(void *tl) { (void)tl; }
+void pw_thread_loop_signal(void *tl, int wait) { (void)tl; (void)wait; }
+int pw_thread_loop_timed_wait(void *tl, int sec) { (void)tl; (void)sec; return 0; }
+void *pw_context_new(void *loop, void *props, size_t sz) { (void)loop; (void)props; (void)sz; return (void *)0x1003; }
+void pw_context_destroy(void *ctx) { (void)ctx; }
+
+static int core_add_listener_stub(void *d, void *h, const void *e, void *u) { (void)d; (void)h; (void)e; (void)u; return 0; }
+static int core_sync_stub(void *d, uint32_t id, int seq) { (void)d; (void)id; (void)seq; return 1; }
+static void *core_get_registry_stub(void *d, uint32_t v, size_t sz) { (void)d; (void)v; (void)sz; return NULL; }
+struct fake_core_methods { uint32_t ver; void *add_l; void *hello; void *sync; void *pong; void *err; void *get_reg; void *create; void *destroy; };
+static struct fake_core_methods g_core_methods = { 0, core_add_listener_stub, NULL, core_sync_stub, NULL, NULL, core_get_registry_stub, NULL, NULL };
+struct fake_spa_iface { const char *t; uint32_t v; void *funcs; void *data; };
+static struct fake_spa_iface g_core = { "PipeWire:Interface:Core", 3, &g_core_methods, NULL };
+
+void *pw_context_connect(void *ctx, void *props, size_t sz) { (void)ctx; (void)props; (void)sz; return &g_core; }
+int pw_core_disconnect(void *core) { (void)core; return 0; }
+void pw_proxy_destroy(void *p) { (void)p; }
+void *pw_properties_new(const char *k, ...) { (void)k; return (void *)0x1004; }
+int pw_properties_set(void *p, const char *k, const char *v) { (void)p; (void)k; (void)v; return 0; }
+void *pw_stream_new(void *c, const char *n, void *p) { (void)c; (void)n; (void)p; return (void *)0x2001; }
+void pw_stream_destroy(void *s) { (void)s; }
+void pw_stream_add_listener(void *s, void *h, const void *e, void *d) { (void)s; (void)h; (void)e; (void)d; }
+int pw_stream_connect(void *s, int dir, uint32_t id, uint32_t fl, const void **p, uint32_t n) {
+    (void)s; (void)dir; (void)id; (void)p; (void)n;
+    last_connect_flags = fl;
+    connect_calls++;
+    stream_state = 2; /* PAUSED */
+    return 0;
+}
+int pw_stream_disconnect(void *s) { (void)s; disconnect_calls++; stream_state = 0; return 0; }
+int pw_stream_get_state(void *s, const char **err) { (void)s; if (err) *err = NULL; return stream_state; }
+int pw_stream_set_active(void *s, int a) { (void)s; stream_state = a ? 3 : 2; return 0; }
+int pw_stream_flush(void *s, int d) { (void)s; (void)d; return 0; }
+int pw_stream_set_control(void *s, uint32_t id, uint32_t n, float *v, uint32_t o) {
+    (void)s; (void)id; (void)n; (void)v; (void)o; return 0;
+}
+void *pw_stream_dequeue_buffer(void *s) { (void)s; return NULL; }
+int pw_stream_queue_buffer(void *s, void *b) { (void)s; (void)b; return 0; }
+void *pw_stream_get_data_loop(void *s) { (void)s; return (void *)0x1005; }
+int pw_stream_get_time_n(void *s, void *tm, size_t sz) {
+    (void)s;
+    if (!tm || sz < 64) return -1;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t now_ns = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+    uint32_t rnum = 1, rden = 48000;
+    uint64_t ticks = (uint64_t)(now_ns / 1000000000LL) * 48000ULL + (uint64_t)((now_ns % 1000000000LL) * 48ULL / 1000000ULL);
+    memset(tm, 0, sz);
+    memcpy((uint8_t *)tm + 0, &now_ns, 8);
+    memcpy((uint8_t *)tm + 8, &rnum, 4);
+    memcpy((uint8_t *)tm + 12, &rden, 4);
+    memcpy((uint8_t *)tm + 16, &ticks, 8);
+    get_time_calls++;
+    return 0;
+}
+int pw_loop_invoke(void *l, void *cb, uint32_t seq, const void *d, size_t sz, int bl, void *u) {
+    (void)l; (void)cb; (void)seq; (void)d; (void)sz; (void)bl; (void)u; return 0;
+}
+uint32_t test_get_flags(void) { return last_connect_flags; }
+int test_get_stat(int idx) {
+    return idx == 0 ? connect_calls : idx == 1 ? disconnect_calls : get_time_calls;
+}
+""",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["clang", "-shared", "-fPIC", "-Wl,-soname,libpipewire-0.3.so.0", str(rt_c), "-o", str(rt_so)],
+                check=True,
+            )
+
+            # Part A: RT_PROCESS gating under default, WINEPIPEWIRE_RT=0, and RLIMIT_RTTIME=0
+            for mode in ("default", "env_off", "rlimit_zero"):
+                rt_env = os.environ.copy()
+                rt_env["LD_LIBRARY_PATH"] = f"{tmp}:{rt_env['LD_LIBRARY_PATH']}" if rt_env.get("LD_LIBRARY_PATH") else tmp
+                rt_env.pop("WINEPIPEWIRE_RT", None)
+                if mode == "env_off":
+                    rt_env["WINEPIPEWIRE_RT"] = "0"
+                rlim_code = (
+                    "import resource; resource.setrlimit(resource.RLIMIT_RTTIME, (0, 0))"
+                    if mode == "rlimit_zero"
+                    else ""
+                )
+                expect_rt = mode == "default"
+                rt_child = f"""
+import ctypes
+{rlim_code}
+lib = ctypes.CDLL({str(so_path)!r})
+ENTRY = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
+arr = (ctypes.c_void_p * 39).in_dll(lib, "__wine_unix_call_funcs")
+funcs = [ENTRY(arr[i]) for i in range(39)]
+class WFX(ctypes.Structure):
+    _layout_ = "ms"
+    _pack_ = 2
+    _fields_ = [("tag", ctypes.c_uint16), ("ch", ctypes.c_uint16), ("rate", ctypes.c_uint32), ("avg", ctypes.c_uint32), ("align", ctypes.c_uint16), ("bits", ctypes.c_uint16), ("cb", ctypes.c_uint16)]
+class CS(ctypes.Structure):
+    _fields_ = [("name", ctypes.c_void_p), ("dev", ctypes.c_char_p), ("flow", ctypes.c_uint32), ("share", ctypes.c_uint32), ("flags", ctypes.c_uint32), ("dur", ctypes.c_int64), ("per", ctypes.c_int64), ("fmt", ctypes.c_void_p), ("res", ctypes.c_uint32), ("ch", ctypes.POINTER(ctypes.c_uint32)), ("st", ctypes.POINTER(ctypes.c_uint64)), ("cat", ctypes.c_uint32)]
+class RS(ctypes.Structure):
+    _fields_ = [("st", ctypes.c_uint64), ("res", ctypes.c_uint32)]
+assert funcs[0](None) == 0
+wfx = WFX(3, 2, 48000, 48000*8, 8, 32, 0)
+ch, st = ctypes.c_uint32(0), ctypes.c_uint64(0)
+cs = CS(None, b"", 0, 0, 0, 300_000, 100_000, ctypes.cast(ctypes.byref(wfx), ctypes.c_void_p), 1, ctypes.pointer(ch), ctypes.pointer(st), 0)
+assert funcs[5](ctypes.byref(cs)) == 0 and cs.res == 0
+pw = ctypes.CDLL("libpipewire-0.3.so.0")
+flags = pw.test_get_flags()
+expected = {expect_rt!r}
+assert bool(flags & 16) == expected, f"mode={mode!r} flags={{flags:#x}} expected_rt={{expected}}"
+assert funcs[6](ctypes.byref(RS(st.value, 9))) == 0
+assert funcs[3](None) == 0
+assert funcs[1](None) == 0
+"""
+                subprocess.run([sys.executable, "-c", rt_child], env=rt_env, check=True)
+
+            # Part B: Fake ntdll.so with real pthread timer thread verifying clock steering,
+            # EVENTCALLBACK firing, and decoupled held_bytes against the 2x ring cushion.
+            nt_c = Path(tmp) / "fake_ntdll_timer.c"
+            nt_so = Path(tmp) / "ntdll.so"
+            nt_c.write_text(
+                r"""#define _POSIX_C_SOURCE 200809L
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <time.h>
+
+static int event_count;
+
+struct thread_ctx {
+    void (*entry)(void *);
+    void *arg;
+};
+
+static void *thread_trampoline(void *p) {
+    struct thread_ctx *ctx = (struct thread_ctx *)p;
+    void (*entry)(void *) = ctx->entry;
+    void *arg = ctx->arg;
+    free(ctx);
+    entry(arg);
+    return NULL;
+}
+
+uint32_t PsCreateSystemThread(void **handle, uint32_t access, void *attr, void *proc, void *cid, void (*entry)(void *), void *arg) {
+    (void)access; (void)attr; (void)proc; (void)cid;
+    struct thread_ctx *ctx = (struct thread_ctx *)malloc(sizeof(*ctx));
+    if (!ctx) return 0xC0000017;
+    ctx->entry = entry;
+    ctx->arg = arg;
+    pthread_t *tid = (pthread_t *)malloc(sizeof(*tid));
+    if (!tid) { free(ctx); return 0xC0000017; }
+    if (pthread_create(tid, NULL, thread_trampoline, ctx) != 0) { free(tid); free(ctx); return 0xC0000001; }
+    *handle = tid;
+    return 0;
+}
+uint32_t PsTerminateSystemThread(uint32_t status) { (void)status; return 0; }
+uint32_t NtWaitForSingleObject(void *h, uint8_t a, const int64_t *t) {
+    (void)a; (void)t;
+    pthread_t *tid = (pthread_t *)h;
+    if (tid) pthread_join(*tid, NULL);
+    return 0;
+}
+uint32_t NtClose(void *h) { free(h); return 0; }
+uint32_t NtDelayExecution(uint8_t a, const int64_t *d) {
+    (void)a; (void)d;
+    struct timespec ts = { 0, 2000000L }; /* 2 ms for fast test */
+    nanosleep(&ts, NULL);
+    return 0;
+}
+uint32_t NtSetEvent(void *h, int32_t *prev) {
+    (void)h; (void)prev;
+    __atomic_add_fetch(&event_count, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+uint32_t NtSetInformationThread(void *h, uint32_t c, const void *i, uint32_t l) { (void)h; (void)c; (void)i; (void)l; return 0; }
+void RtlInitUnicodeString(void *dst, const uint16_t *src) { (void)dst; (void)src; }
+int test_get_event_count(void) { return __atomic_load_n(&event_count, __ATOMIC_ACQUIRE); }
+""",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["clang", "-shared", "-fPIC", "-pthread", "-Wl,-soname,ntdll.so", str(nt_c), "-o", str(nt_so)],
+                check=True,
+            )
+            timer_env = os.environ.copy()
+            timer_env["LD_LIBRARY_PATH"] = f"{tmp}:{timer_env['LD_LIBRARY_PATH']}" if timer_env.get("LD_LIBRARY_PATH") else tmp
+            timer_child = f"""
+import ctypes, time
+nt = ctypes.CDLL({str(nt_so)!r})
+lib = ctypes.CDLL({str(so_path)!r})
+ENTRY = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
+arr = (ctypes.c_void_p * 39).in_dll(lib, "__wine_unix_call_funcs")
+funcs = [ENTRY(arr[i]) for i in range(39)]
+class WFX(ctypes.Structure):
+    _layout_ = "ms"
+    _pack_ = 2
+    _fields_ = [("tag", ctypes.c_uint16), ("ch", ctypes.c_uint16), ("rate", ctypes.c_uint32), ("avg", ctypes.c_uint32), ("align", ctypes.c_uint16), ("bits", ctypes.c_uint16), ("cb", ctypes.c_uint16)]
+class CS(ctypes.Structure):
+    _fields_ = [("name", ctypes.c_void_p), ("dev", ctypes.c_char_p), ("flow", ctypes.c_uint32), ("share", ctypes.c_uint32), ("flags", ctypes.c_uint32), ("dur", ctypes.c_int64), ("per", ctypes.c_int64), ("fmt", ctypes.c_void_p), ("res", ctypes.c_uint32), ("ch", ctypes.POINTER(ctypes.c_uint32)), ("st", ctypes.POINTER(ctypes.c_uint64)), ("cat", ctypes.c_uint32)]
+class GRB(ctypes.Structure):
+    _fields_ = [("st", ctypes.c_uint64), ("frames", ctypes.c_uint32), ("res", ctypes.c_uint32), ("data", ctypes.POINTER(ctypes.c_void_p))]
+class RRB(ctypes.Structure):
+    _fields_ = [("st", ctypes.c_uint64), ("frames", ctypes.c_uint32), ("flags", ctypes.c_uint32), ("res", ctypes.c_uint32)]
+class SU(ctypes.Structure):
+    _fields_ = [("st", ctypes.c_uint64), ("res", ctypes.c_uint32), ("ptr", ctypes.POINTER(ctypes.c_uint32))]
+class SEH(ctypes.Structure):
+    _fields_ = [("st", ctypes.c_uint64), ("ev", ctypes.c_void_p), ("res", ctypes.c_uint32)]
+class SR(ctypes.Structure):
+    _fields_ = [("st", ctypes.c_uint64), ("res", ctypes.c_uint32)]
+assert funcs[0](None) == 0
+wfx = WFX(3, 2, 48000, 48000*8, 8, 32, 0)
+ch, st = ctypes.c_uint32(0), ctypes.c_uint64(0)
+# 30 ms duration (1440 frames), 10 ms period (480 frames), EVENTCALLBACK
+cs = CS(None, b"", 0, 0, 0x0004_0000, 300_000, 100_000, ctypes.cast(ctypes.byref(wfx), ctypes.c_void_p), 1, ctypes.pointer(ch), ctypes.pointer(st), 0)
+assert funcs[5](ctypes.byref(cs)) == 0 and cs.res == 0
+bs = ctypes.c_uint32(0)
+assert funcs[18](ctypes.byref(SU(st.value, 9, ctypes.pointer(bs)))) == 0
+assert bs.value == 1440
+seh = SEH(st.value, ctypes.c_void_p(0x1234), 9)
+assert funcs[25](ctypes.byref(seh)) == 0 and seh.res == 0
+# Pre-fill full buffer before start (fake PipeWire never drains SpscRing!)
+bp = ctypes.c_void_p(0)
+grb = GRB(st.value, 1440, 1, ctypes.pointer(bp))
+assert funcs[10](ctypes.byref(grb)) == 0 and grb.res == 0
+rrb = RRB(st.value, 1440, 2, 1)
+assert funcs[11](ctypes.byref(rrb)) == 0 and rrb.res == 0
+sr = SR(st.value, 9)
+assert funcs[7](ctypes.byref(sr)) == 0 and sr.res == 0
+pad = ctypes.c_uint32(1440)
+deadline = time.monotonic() + 0.5
+while (nt.test_get_event_count() < 2 or pad.value >= 1440) and time.monotonic() < deadline:
+    time.sleep(0.005)
+    assert funcs[20](ctypes.byref(SU(st.value, 9, ctypes.pointer(pad)))) == 0
+assert nt.test_get_event_count() >= 2, f"expected >=2 timer events, got {{nt.test_get_event_count()}}"
+assert pad.value < 1440, f"expected decoupled held_bytes padding < 1440, got {{pad.value}}"
+pw = ctypes.CDLL("libpipewire-0.3.so.0")
+assert pw.test_get_stat(2) >= 1, "expected pw_stream_get_time_n to be queried by timer thread"
+# Pushing one period succeeds into the 2x SpscRing cushion without AUDCLNT_E_BUFFER_TOO_LARGE!
+grb2 = GRB(st.value, 480, 1, ctypes.pointer(bp))
+assert funcs[10](ctypes.byref(grb2)) == 0 and grb2.res == 0
+rrb2 = RRB(st.value, 480, 2, 1)
+assert funcs[11](ctypes.byref(rrb2)) == 0 and rrb2.res == 0
+assert funcs[8](ctypes.byref(sr)) == 0 and sr.res == 0
+assert funcs[9](ctypes.byref(sr)) == 0 and sr.res == 0
+assert funcs[6](ctypes.byref(sr)) == 0 and sr.res == 0
+assert funcs[3](None) == 0
+assert funcs[1](None) == 0
+"""
+            subprocess.run([sys.executable, "-c", timer_child], env=timer_env, check=True)
+
 
 if __name__ == "__main__":
     unittest.main()

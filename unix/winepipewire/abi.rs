@@ -642,6 +642,7 @@ pub const PW_DIRECTION_OUTPUT: c_int = 1;
 pub const PW_STREAM_FLAG_AUTOCONNECT: u32 = 1;
 pub const PW_STREAM_FLAG_INACTIVE: u32 = 2;
 pub const PW_STREAM_FLAG_MAP_BUFFERS: u32 = 4;
+pub const PW_STREAM_FLAG_RT_PROCESS: u32 = 16;
 
 pub const PW_STREAM_STATE_ERROR: c_int = -1;
 pub const PW_STREAM_STATE_UNCONNECTED: c_int = 0;
@@ -909,6 +910,20 @@ pub struct PwStreamEvents {
 }
 
 #[repr(C)]
+pub struct PwTime {
+    pub now: i64,
+    pub rate_num: u32,
+    pub rate_denom: u32,
+    pub ticks: u64,
+    pub delay: i64,
+    pub queued: u64,
+    pub buffered: u64,
+    pub queued_buffers: u32,
+    pub avail_buffers: u32,
+    pub size: u64,
+}
+
+#[repr(C)]
 pub struct PwLoop {
     pub system: *mut c_void,
     pub spa_loop: *mut c_void,
@@ -924,6 +939,10 @@ const _: () = {
     assert!(size_of::<SpaData>() == 40);
     assert!(size_of::<SpaBuffer>() == 24);
     assert!(size_of::<PwBuffer>() == 40);
+    assert!(size_of::<PwTime>() == 64);
+    assert!(offset_of!(PwTime, rate_num) == 8);
+    assert!(offset_of!(PwTime, rate_denom) == 12);
+    assert!(offset_of!(PwTime, ticks) == 16);
     assert!(size_of::<PwCoreMethods>() == 72);
     assert!(size_of::<PwCoreEvents>() == 80);
     assert!(size_of::<PwRegistryMethods>() == 32);

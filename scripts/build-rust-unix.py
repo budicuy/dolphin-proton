@@ -116,6 +116,13 @@ TARGETS: dict[str, UnixTarget] = {
         expected_funcs=7,
         expected_wow64_funcs=0,
     ),
+    "winebus": UnixTarget(
+        name="winebus",
+        source="unix/winebus/lib.rs",
+        output_name="winebus.so",
+        expected_funcs=17,
+        expected_wow64_funcs=0,
+    ),
 }
 
 

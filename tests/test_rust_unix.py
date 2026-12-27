@@ -205,6 +205,9 @@ class TestRustUnixBuildAndAbi(unittest.TestCase):
                     size_limit = 58 * 1024
                 elif name == "nsiproxy":
                     size_limit = 60 * 1024
+                elif name == "winebus":
+                    # Baseline Wine C winebus.so is 88,152 B; keep Rust winebus.so strictly smaller.
+                    size_limit = 88 * 1024
                 else:
                     size_limit = 32 * 1024
                 self.assertLess(
@@ -3429,6 +3432,199 @@ assert uk.raw[4:8] == bytes([127, 0, 0, 1])
 assert int.from_bytes(us2.raw[0:4], "little") == 5151
 """
             subprocess.run([sys.executable, "-c", child], check=True)
+
+    def test_winebus_abi_and_behavior(self) -> None:
+        self.assertIn("winebus", self.built, "target 'winebus' not registered in build-rust-unix.py")
+        so_path = self.built["winebus"]
+        self.assertTrue(is_elf64_dyn(so_path), f"{so_path} is not ELF64 ET_DYN")
+        self.assertLess(so_path.stat().st_size, 88 * 1024)
+        needed = read_elf_needed(so_path)
+        self.assertLessEqual(needed, {"libc.so.6"}, f"unexpected DT_NEEDED for winebus: {needed}")
+        self.assertNotIn("libudev.so.1", needed)
+        self.assertFalse(any("SDL" in lib for lib in needed), f"unexpected SDL dep: {needed}")
+        max_ver = read_max_glibc_version(so_path)
+        self.assertTrue(
+            max_ver is None or max_ver <= (2, 35),
+            f"winebus.so requires GLIBC_{max_ver}, exceeding (2, 35)",
+        )
+
+        syms = read_dynsym_sizes(so_path)
+        self.assertEqual(syms.get("__wine_unix_call_funcs"), 17 * 8)
+        self.assertNotIn("__wine_unix_call_wow64_funcs", syms)
+
+        lib = ctypes.CDLL(str(so_path))
+        funcs = load_entry_table(lib, "__wine_unix_call_funcs", 17)
+
+        # SDL (0..2) and IOHID (6..8) backends are compiled out cleanly (STATUS_NOT_IMPLEMENTED)
+        for idx in (0, 1, 2, 6, 7, 8):
+            self.assertEqual(funcs[idx](None), 0xC000_0002)
+
+        # Null-pointer guards across udev and device entry points
+        for idx in (3, 4, 9, 10, 11, 12, 13, 14, 15, 16):
+            self.assertEqual(funcs[idx](None), 0xC000_000D, f"slot {idx} failed null guard")
+
+        class _Guid(ctypes.Structure):
+            _fields_ = [
+                ("Data1", ctypes.c_uint32),
+                ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        class _DeviceDesc(ctypes.Structure):
+            _fields_ = [
+                ("vid", ctypes.c_uint32),
+                ("pid", ctypes.c_uint32),
+                ("version", ctypes.c_uint32),
+                ("input", ctypes.c_uint32),
+                ("uid", ctypes.c_uint32),
+                ("bus_type", ctypes.c_uint32),
+                ("is_gamepad", ctypes.c_int32),
+                ("is_hidraw", ctypes.c_int32),
+                ("manufacturer", ctypes.c_uint16 * 260),
+                ("product", ctypes.c_uint16 * 260),
+                ("serialnumber", ctypes.c_uint16 * 260),
+                ("bus_container_id", _Guid),
+            ]
+
+        class _DeviceCreateParams(ctypes.Structure):
+            _fields_ = [("desc", _DeviceDesc), ("device", ctypes.c_uint64)]
+
+        class _DeviceHandleParams(ctypes.Structure):
+            _fields_ = [("device", ctypes.c_uint64)]
+
+        class _DeviceDescriptorParams(ctypes.Structure):
+            _fields_ = [
+                ("device", ctypes.c_uint64),
+                ("buffer", ctypes.c_void_p),
+                ("length", ctypes.c_uint32),
+                ("out_length", ctypes.POINTER(ctypes.c_uint32)),
+            ]
+
+        class _HidXferPacket(ctypes.Structure):
+            _fields_ = [
+                ("reportBuffer", ctypes.c_void_p),
+                ("reportBufferLen", ctypes.c_uint32),
+                ("reportId", ctypes.c_ubyte),
+            ]
+
+        class _IoStatusBlock(ctypes.Structure):
+            _fields_ = [("Status", ctypes.c_uint64), ("Information", ctypes.c_size_t)]
+
+        class _DeviceReportParams(ctypes.Structure):
+            _fields_ = [
+                ("device", ctypes.c_uint64),
+                ("packet", ctypes.POINTER(_HidXferPacket)),
+                ("io", ctypes.POINTER(_IoStatusBlock)),
+            ]
+
+        class _ListEntry(ctypes.Structure):
+            _fields_ = [("next", ctypes.c_void_p), ("prev", ctypes.c_void_p)]
+
+        class _BusOptions(ctypes.Structure):
+            _fields_ = [
+                ("disable_sdl", ctypes.c_int32),
+                ("disable_hidraw", ctypes.c_int32),
+                ("disable_input", ctypes.c_int32),
+                ("disable_udevd", ctypes.c_int32),
+                ("split_controllers", ctypes.c_int32),
+                ("map_controllers", ctypes.c_int32),
+                ("mappings_count", ctypes.c_uint32),
+                ("devices", _ListEntry),
+                ("mappings", ctypes.c_void_p),
+            ]
+
+        self.assertEqual(ctypes.sizeof(_DeviceDesc), 1608)
+        self.assertEqual(ctypes.sizeof(_DeviceCreateParams), 1616)
+        self.assertEqual(ctypes.sizeof(_BusOptions), 56)
+
+        # Verify synthetic mouse_create (slot 9) & keyboard_create (slot 10)
+        for slot, exp_pid in ((9, 0x0001), (10, 0x0002)):
+            cp = _DeviceCreateParams()
+            self.assertEqual(funcs[slot](ctypes.byref(cp)), 0)
+            self.assertEqual(cp.desc.vid, 0x845E)
+            self.assertEqual(cp.desc.pid, exp_pid)
+            self.assertNotEqual(cp.device, 0)
+
+            hp = _DeviceHandleParams(cp.device)
+            self.assertEqual(funcs[12](ctypes.byref(hp)), 0)  # device_start
+
+            out_len = ctypes.c_uint32(0)
+            dp_probe = _DeviceDescriptorParams(cp.device, None, 0, ctypes.pointer(out_len))
+            self.assertEqual(funcs[13](ctypes.byref(dp_probe)), 0xC000_0023)  # STATUS_BUFFER_TOO_SMALL
+            self.assertGreater(out_len.value, 10)
+            dbuf = ctypes.create_string_buffer(out_len.value)
+            dp_fill = _DeviceDescriptorParams(
+                cp.device, ctypes.cast(dbuf, ctypes.c_void_p), out_len.value, ctypes.pointer(out_len)
+            )
+            self.assertEqual(funcs[13](ctypes.byref(dp_fill)), 0)
+            # First byte is HID Usage Page item (0x06), last byte is End Collection (0xC0)
+            self.assertEqual(dbuf.raw[0], 0x06)
+            self.assertEqual(dbuf.raw[-1], 0xC0)
+
+            rbuf = ctypes.create_string_buffer(8)
+            pkt = _HidXferPacket(ctypes.cast(rbuf, ctypes.c_void_p), 8, 99)
+            iosb = _IoStatusBlock(0, 123)
+            rp = _DeviceReportParams(cp.device, ctypes.pointer(pkt), ctypes.pointer(iosb))
+            for rslot in (14, 15, 16):
+                self.assertEqual(funcs[rslot](ctypes.byref(rp)), 0)
+                self.assertEqual(iosb.Status & 0xFFFF_FFFF, 0xC000_0002)
+                self.assertEqual(iosb.Information, 0)
+
+            self.assertEqual(funcs[11](ctypes.byref(hp)), 0)  # device_remove
+
+        # Verify udev_init -> udev_stop -> udev_wait clean shutdown (with both subsystems disabled)
+        opts = _BusOptions(disable_sdl=1, disable_hidraw=1, disable_input=1, disable_udevd=1)
+        self.assertEqual(funcs[3](ctypes.byref(opts)), 0)
+        self.assertEqual(funcs[5](None), 0)
+        ev_buf = ctypes.create_string_buffer(65554)
+        self.assertEqual(funcs[4](ctypes.cast(ev_buf, ctypes.c_void_p)), 0)
+
+        # Verify udev_init with PROTON_DISABLE_HIDRAW=1 scans sysfs cleanly and stops cleanly
+        old_dis = os.environ.get("PROTON_DISABLE_HIDRAW")
+        os.environ["PROTON_DISABLE_HIDRAW"] = "1"
+        try:
+            opts2 = _BusOptions(disable_sdl=1, disable_hidraw=0, disable_input=0, disable_udevd=1)
+            self.assertEqual(funcs[3](ctypes.byref(opts2)), 0)
+            self.assertEqual(funcs[5](None), 0)
+            while True:
+                st = funcs[4](ctypes.cast(ev_buf, ctypes.c_void_p))
+                if st == 0:
+                    break
+                self.assertEqual(st, 0x0000_0103)  # STATUS_PENDING
+                ev_type = int.from_bytes(ev_buf.raw[0:4], "little")
+                if ev_type == 2:  # BUS_EVENT_TYPE_DEVICE_CREATED
+                    is_hidraw = int.from_bytes(ev_buf.raw[16 + 28 : 16 + 32], "little", signed=True)
+                    dev_ptr = int.from_bytes(ev_buf.raw[8:16], "little")
+                    self.assertEqual(is_hidraw, 0, "PROTON_DISABLE_HIDRAW=1 must suppress hidraw devices")
+                    if dev_ptr:
+                        self.assertEqual(funcs[11](ctypes.byref(_DeviceHandleParams(dev_ptr))), 0)
+        finally:
+            if old_dis is None:
+                os.environ.pop("PROTON_DISABLE_HIDRAW", None)
+            else:
+                os.environ["PROTON_DISABLE_HIDRAW"] = old_dis
+
+        # Run host Rust unit tests in unix/winebus/mappings.rs
+        with tempfile.TemporaryDirectory() as tmp:
+            test_bin = Path(tmp) / "test_winebus"
+            subprocess.run(
+                [
+                    self.driver.resolve_rustc(),
+                    "--edition",
+                    "2024",
+                    "--test",
+                    "--crate-type",
+                    "lib",
+                    "-D",
+                    "warnings",
+                    str(REPO_ROOT / "unix" / "winebus" / "mappings.rs"),
+                    "-o",
+                    str(test_bin),
+                ],
+                check=True,
+            )
+            subprocess.run([str(test_bin)], check=True)
 
 
 if __name__ == "__main__":

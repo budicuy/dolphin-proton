@@ -34,6 +34,10 @@ if stamp_matches rust-pe "$STAMP_KEY" \
     && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/wmvdecod.dll" ]] \
     && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/wmadmod.dll" ]] \
     && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/mfasfsrcsnk.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/avicap32.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/difxapi.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/sensapi.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/wevtsvc.dll" ]] \
     && [[ -f "$STAGE_DIR/bridges/x86_64-windows/dolphin-endfield-bridge.exe" ]] \
     && [[ -f "$STAGE_DIR/bridges/x86_64-windows/dolphin-silver-palace-bridge.exe" ]] \
     && [[ -f "$STAGE_DIR/bridges/x86_64-windows/dolphin-xxmi-bridge.exe" ]]; then

@@ -359,6 +359,64 @@ class RustPeTests(unittest.TestCase):
             self.assertNotEqual(sig, WINE_BUILTIN_SIG)
             self.assertEqual(set(_parse_imports(self.readobj, path).keys()), expected_dlls)
 
+    def test_phase0_ember2_dlls(self) -> None:
+        expected_specs = {
+            "avicap32.dll": (
+                set(),
+                {
+                    1: "capCreateCaptureWindowA",
+                    2: "capCreateCaptureWindowW",
+                    3: "capGetDriverDescriptionA",
+                    4: "capGetDriverDescriptionW",
+                },
+            ),
+            "difxapi.dll": (
+                set(),
+                {
+                    1: "DIFXAPISetLogCallbackA",
+                    2: "DIFXAPISetLogCallbackW",
+                    3: "DriverPackageGetPathA",
+                    4: "DriverPackageGetPathW",
+                    5: "DriverPackageInstallA",
+                    6: "DriverPackageInstallW",
+                    7: "DriverPackagePreinstallA",
+                    8: "DriverPackagePreinstallW",
+                    9: "DriverPackageUninstallA",
+                    10: "DriverPackageUninstallW",
+                    11: "SetDifxLogCallbackA",
+                    12: "SetDifxLogCallbackW",
+                },
+            ),
+            "sensapi.dll": (
+                set(),
+                {
+                    1: "IsDestinationReachableA",
+                    2: "IsDestinationReachableW",
+                    3: "IsNetworkAlive",
+                },
+            ),
+            "wevtsvc.dll": (
+                {"advapi32.dll", "kernel32.dll"},
+                {
+                    1: "ServiceMain",
+                },
+            ),
+        }
+        for dll_name, (allowed_dlls, expected_by_ord) in expected_specs.items():
+            with self.subTest(dll=dll_name):
+                path = self.out_dir / dll_name
+                self.assertTrue(path.is_file(), f"missing {dll_name}")
+                self.assertLess(path.stat().st_size, 16 * 1024)
+                machine, opt_magic, pe_off, sig = _parse_pe_header(path)
+                self.assertEqual((machine, opt_magic, sig), (0x8664, 0x020B, WINE_BUILTIN_SIG))
+                self.assertGreaterEqual(pe_off, 0x60)
+                imports = _parse_imports(self.readobj, path)
+                self.assertEqual(set(imports.keys()), allowed_dlls)
+                self.assertNotIn("ucrtbase.dll", imports)
+                self.assertNotIn("msvcrt.dll", imports)
+                exports = _parse_exports(self.readobj, path)
+                self.assertEqual({o: n for o, n, _ in exports}, expected_by_ord)
+
     def test_builtin_signature_and_exports_survive_llvm_strip(self) -> None:
         strip_bin = _find_llvm_tool("llvm-strip")
         if not strip_bin:
@@ -381,6 +439,10 @@ class RustPeTests(unittest.TestCase):
                 ("wmvdecod.dll", 4),
                 ("wmadmod.dll", 4),
                 ("mfasfsrcsnk.dll", 3),
+                ("avicap32.dll", 4),
+                ("difxapi.dll", 12),
+                ("sensapi.dll", 3),
+                ("wevtsvc.dll", 1),
                 ("opengl32.dll", 361),
                 ("wined3d.dll", 371),
             ):

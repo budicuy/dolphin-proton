@@ -1,0 +1,3 @@
+LIBRARY wevtsvc.dll
+EXPORTS
+    ServiceMain @1

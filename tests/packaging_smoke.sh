@@ -79,7 +79,7 @@ touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/avicap32.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/difxapi.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/sensapi.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/wevtsvc.dll"
-for w1a in icmp.dll normaliz.dll security.dll sfc.dll wmi.dll usp10.dll lz32.dll shfolder.dll iprop.dll psapi.dll audioses.dll mferror.dll bcryptprimitives.dll msimg32.dll avrt.dll; do
+for w1a in icmp.dll normaliz.dll security.dll sfc.dll wmi.dll usp10.dll lz32.dll shfolder.dll iprop.dll psapi.dll audioses.dll mferror.dll bcryptprimitives.dll msimg32.dll avrt.dll atlthunk.dll nsi.dll dwmapi.dll powrprof.dll cryptbase.dll; do
     touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/$w1a"
 done
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/dsdmo.dll"
@@ -179,7 +179,7 @@ printf 'rust-avicap32' > "$STAGE_DIR/rust-pe/x86_64-windows/avicap32.dll"
 printf 'rust-difxapi' > "$STAGE_DIR/rust-pe/x86_64-windows/difxapi.dll"
 printf 'rust-sensapi' > "$STAGE_DIR/rust-pe/x86_64-windows/sensapi.dll"
 printf 'rust-wevtsvc' > "$STAGE_DIR/rust-pe/x86_64-windows/wevtsvc.dll"
-for w1a in icmp.dll normaliz.dll security.dll sfc.dll wmi.dll usp10.dll lz32.dll shfolder.dll iprop.dll psapi.dll audioses.dll mferror.dll bcryptprimitives.dll msimg32.dll avrt.dll; do
+for w1a in icmp.dll normaliz.dll security.dll sfc.dll wmi.dll usp10.dll lz32.dll shfolder.dll iprop.dll psapi.dll audioses.dll mferror.dll bcryptprimitives.dll msimg32.dll avrt.dll atlthunk.dll nsi.dll dwmapi.dll powrprof.dll cryptbase.dll; do
     printf 'rust-%s' "${w1a%.dll}" > "$STAGE_DIR/rust-pe/x86_64-windows/$w1a"
 done
 printf 'rust-crypt32-so' > "$STAGE_DIR/rust-unix/x86_64-unix/crypt32.so"
@@ -269,7 +269,7 @@ fi
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/difxapi.dll")" == "rust-difxapi" ]] || { echo "ERROR: difxapi.dll was not overridden by rust-pe"; exit 1; }
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/sensapi.dll")" == "rust-sensapi" ]] || { echo "ERROR: sensapi.dll was not overridden by rust-pe"; exit 1; }
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/wevtsvc.dll")" == "rust-wevtsvc" ]] || { echo "ERROR: wevtsvc.dll was not overridden by rust-pe"; exit 1; }
-for w1a in icmp.dll normaliz.dll security.dll sfc.dll wmi.dll usp10.dll lz32.dll shfolder.dll iprop.dll psapi.dll audioses.dll mferror.dll bcryptprimitives.dll msimg32.dll avrt.dll; do
+for w1a in icmp.dll normaliz.dll security.dll sfc.dll wmi.dll usp10.dll lz32.dll shfolder.dll iprop.dll psapi.dll audioses.dll mferror.dll bcryptprimitives.dll msimg32.dll avrt.dll atlthunk.dll nsi.dll dwmapi.dll powrprof.dll cryptbase.dll; do
     expected="rust-${w1a%.dll}"
     [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/$w1a")" == "$expected" ]] || { echo "ERROR: $w1a was not overridden by rust-pe"; exit 1; }
 done

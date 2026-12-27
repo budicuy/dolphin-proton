@@ -359,6 +359,24 @@ fn ensure_prefix_ready(
     Ok(())
 }
 
+fn maybe_prestart_rust_wineserver(rt: &RuntimeEnv) -> Result<(), String> {
+    if !rt.env.contains_key("DOLPHIN_WINESERVER_UPSTREAM") {
+        return Ok(());
+    }
+    // Wine's ntdll (loader.c) checks bin_dir/wineserver before $WINESERVER, so
+    // pre-starting dolphin-wineserver after prefix prep guarantees the Rust
+    // proxy owns <server_dir>/socket before wine connects.
+    let status = Command::new(&rt.wineserver_bin)
+        .env_clear()
+        .envs(&rt.env)
+        .status()
+        .map_err(|err| format!("failed to start dolphin-wineserver: {err}"))?;
+    match status.code() {
+        Some(0) | Some(2) => Ok(()),
+        other => Err(format!("dolphin-wineserver exited with status {other:?}")),
+    }
+}
+
 fn run_in_prefix(runner_root: &Path, args: &[String]) -> Result<i32, String> {
     let exe = args
         .first()
@@ -389,6 +407,7 @@ fn run_in_prefix(runner_root: &Path, args: &[String]) -> Result<i32, String> {
     let _ = raise_nofile_limit(TARGET_NOFILE_SOFT);
 
     ensure_prefix_ready(runner_root, &layout, &manifest.version, &rt)?;
+    maybe_prestart_rust_wineserver(&rt)?;
 
     let mut cmd = Command::new(&rt.wine_bin);
     cmd.arg(exe).args(exe_args).env_clear().envs(&rt.env);
@@ -468,6 +487,7 @@ fn run_launch(runner_root: &Path, wait_for_exit: bool, args: &[String]) -> Resul
     let _ = raise_nofile_limit(TARGET_NOFILE_SOFT);
 
     ensure_prefix_ready(runner_root, &layout, &manifest.version, &rt)?;
+    maybe_prestart_rust_wineserver(&rt)?;
 
     let launch_exe = match ensure_game_drive_mapping(&layout.wineprefix, Path::new(exe)) {
         Ok(Some(dos_path)) => dos_path,

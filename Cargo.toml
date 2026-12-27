@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "wineserver-rs"]
+default-members = [".", "wineserver-rs"]
+
 [package]
 name = "dolphin-proton"
 version = "0.3.0"

@@ -462,10 +462,34 @@ vaapivp9dec:NONE,vaapiav1dec:NONE,vaapimpeg2dec:NONE";
             .or_insert_with(|| "warn".to_string());
     }
 
+    let upstream_wineserver = runner_bin.join("wineserver");
+    let wineserver_bin = if is_env_enabled(&env, "DOLPHIN_PROTON_RUST_WINESERVER") {
+        let candidate = env
+            .get("DOLPHIN_PROTON_RUST_WINESERVER_BIN")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| runner_bin.join("dolphin-wineserver"));
+        if candidate.is_file() {
+            env.insert(
+                "WINESERVER".to_string(),
+                candidate.to_string_lossy().into_owned(),
+            );
+            env.insert(
+                "DOLPHIN_WINESERVER_UPSTREAM".to_string(),
+                upstream_wineserver.to_string_lossy().into_owned(),
+            );
+            candidate
+        } else {
+            upstream_wineserver
+        }
+    } else {
+        upstream_wineserver
+    };
+
     RuntimeEnv {
         env,
         wine_bin: runner_bin.join("wine"),
-        wineserver_bin: runner_bin.join("wineserver"),
+        wineserver_bin,
         nvapi_enabled,
     }
 }
@@ -1093,6 +1117,50 @@ mod tests {
         assert_eq!(
             fallback_env.get("GST_REGISTRY_1_0").map(String::as_str),
             Some("/tmp/compat/gstreamer-registry.bin")
+        );
+    }
+
+    #[test]
+    fn rust_wineserver_opt_in_wires_env_when_binary_exists() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let runner_root = tmp.path();
+        let fake_rs = runner_root.join("dolphin-wineserver");
+        std::fs::write(&fake_rs, b"stub").expect("write fake dolphin-wineserver");
+        let layout = test_layout(Some(PathBuf::from("/tmp/compat")));
+
+        // Default: unchanged C wineserver
+        let empty = BTreeMap::new();
+        let rt_default = build_runtime_env_with_sync(runner_root, &layout, &empty, true, true);
+        assert_eq!(
+            rt_default.wineserver_bin,
+            runner_root.join("files/bin/wineserver")
+        );
+        assert_eq!(rt_default.env.get("WINESERVER"), None);
+
+        // Opt-in with explicit binary path
+        let mut opt_in = BTreeMap::new();
+        opt_in.insert("DOLPHIN_PROTON_RUST_WINESERVER".to_string(), "1".to_string());
+        opt_in.insert(
+            "DOLPHIN_PROTON_RUST_WINESERVER_BIN".to_string(),
+            fake_rs.to_string_lossy().into_owned(),
+        );
+        let rt_rs = build_runtime_env_with_sync(runner_root, &layout, &opt_in, true, true);
+        assert_eq!(rt_rs.wineserver_bin, fake_rs);
+        assert_eq!(
+            rt_rs.env.get("WINESERVER").map(String::as_str),
+            Some(fake_rs.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            rt_rs
+                .env
+                .get("DOLPHIN_WINESERVER_UPSTREAM")
+                .map(String::as_str),
+            Some(
+                runner_root
+                    .join("files/bin/wineserver")
+                    .to_string_lossy()
+                    .as_ref()
+            )
         );
     }
 }

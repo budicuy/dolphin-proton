@@ -1,0 +1,20 @@
+[package]
+name = "wineserver-rs"
+version = "0.3.0"
+edition = "2024"
+description = "Incremental Rust wineserver Strangler Fig daemon for Dolphin Proton"
+license = "MIT"
+
+[lib]
+name = "wineserver_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dolphin-wineserver"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3.13"

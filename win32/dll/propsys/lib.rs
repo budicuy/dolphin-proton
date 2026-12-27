@@ -469,6 +469,7 @@ unsafe extern "system" {
     fn SafeArrayUnaccessData(psa: *mut SafeArray) -> i32;
     fn SysAllocString(psz: *const u16) -> *mut u16;
     fn SysAllocStringLen(psz: *const u16, len: u32) -> *mut u16;
+    fn SysFreeString(bstr: *mut u16);
     fn SysStringLen(bstr: *const u16) -> u32;
     fn SystemTimeToVariantTime(st: *mut SystemTime, date: *mut f64) -> i32;
     fn VariantInit(pvarg: *mut Variant);
@@ -537,6 +538,12 @@ pub(crate) mod sys {
     #[inline]
     pub(crate) unsafe fn sys_alloc_string_len(s: *const u16, len: u32) -> *mut u16 {
         unsafe { SysAllocStringLen(s, len) }
+    }
+    #[inline]
+    pub(crate) unsafe fn sys_free_string(bstr: *mut u16) {
+        if !bstr.is_null() {
+            unsafe { SysFreeString(bstr) };
+        }
     }
     #[inline]
     pub(crate) unsafe fn sys_string_len(bstr: *const u16) -> u32 {
@@ -625,11 +632,18 @@ pub(crate) mod sys {
 #[cfg(any(not(target_os = "windows"), test))]
 pub(crate) mod sys {
     use super::*;
+    #[cfg(test)]
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     unsafe extern "C" {
         fn calloc(nmemb: usize, size: usize) -> *mut c_void;
         fn free(ptr: *mut c_void);
     }
+
+    #[cfg(test)]
+    pub(crate) static FAIL_NEXT_PROPVAR_COPY: AtomicBool = AtomicBool::new(false);
+    #[cfg(test)]
+    pub(crate) static BSTR_ALLOC_DELTA: AtomicUsize = AtomicUsize::new(0);
 
     pub(crate) unsafe fn cs_init(_cs: *mut CriticalSection) {}
     pub(crate) unsafe fn cs_enter(_cs: *mut CriticalSection) {}
@@ -660,6 +674,8 @@ pub(crate) mod sys {
         if raw.is_null() {
             return ptr::null_mut();
         }
+        #[cfg(test)]
+        BSTR_ALLOC_DELTA.fetch_add(1, Ordering::Relaxed);
         unsafe {
             ptr::write_unaligned(raw as *mut u32, byte_len as u32);
             let dst = raw.add(4) as *mut u16;
@@ -687,8 +703,10 @@ pub(crate) mod sys {
         byte_len / 2
     }
 
-    unsafe fn sys_free_string(bstr: *mut u16) {
+    pub(crate) unsafe fn sys_free_string(bstr: *mut u16) {
         if !bstr.is_null() {
+            #[cfg(test)]
+            BSTR_ALLOC_DELTA.fetch_sub(1, Ordering::Relaxed);
             unsafe { free((bstr as *mut u8).sub(4) as *mut c_void) };
         }
     }
@@ -728,6 +746,10 @@ pub(crate) mod sys {
     pub(crate) unsafe fn propvar_copy(dst: *mut PropVariant, src: *const PropVariant) -> i32 {
         if dst.is_null() || src.is_null() {
             return E_POINTER;
+        }
+        #[cfg(test)]
+        if FAIL_NEXT_PROPVAR_COPY.swap(false, Ordering::Relaxed) {
+            return E_OUTOFMEMORY;
         }
         let s = unsafe { *src };
         unsafe {
@@ -883,11 +905,24 @@ pub(crate) mod sys {
         if psa.is_null() { 0 } else { unsafe { (*psa).c_dims as u32 } }
     }
     pub(crate) unsafe fn sa_get_element(
-        _psa: *mut SafeArray,
-        _idx: *const i32,
-        _pv: *mut c_void,
+        psa: *mut SafeArray,
+        idx: *const i32,
+        pv: *mut c_void,
     ) -> i32 {
-        E_NOTIMPL
+        if psa.is_null() || idx.is_null() || pv.is_null() {
+            return E_INVALIDARG;
+        }
+        unsafe {
+            let bound = (*psa).rgsabound[0];
+            let i = *idx;
+            if i < bound.l_lbound || (i - bound.l_lbound) as u32 >= bound.c_elements {
+                return 0x8002_000Bu32 as i32; // DISP_E_BADINDEX
+            }
+            let off = (i - bound.l_lbound) as usize;
+            let src = *((*psa).pv_data as *const *const u16).add(off);
+            *(pv as *mut *mut u16) = sys_alloc_string(src);
+        }
+        S_OK
     }
 
     pub(crate) unsafe fn mb_to_wc(
@@ -1404,6 +1439,219 @@ mod tests {
             assert_eq!(state, PSC_NORMAL);
 
             assert_eq!(((*vtbl).commit)(store), S_OK);
+            assert_eq!(((*vtbl).release)(store), 0);
+        }
+    }
+
+    #[test]
+    fn test_round1_review_fixes() {
+        use core::sync::atomic::Ordering;
+
+        unsafe {
+            // 1. All 5 System.Audio.* keys must use FMTID_AudioSummaryInformation data4[1] == 0x70.
+            for name in [
+                "System.Audio.Format",
+                "System.Audio.EncodingBitrate",
+                "System.Audio.SampleRate",
+                "System.Audio.SampleSize",
+                "System.Audio.ChannelCount",
+            ] {
+                let w = to_utf16(name);
+                let mut k = PropertyKey::ZERO;
+                assert_eq!(PSGetPropertyKeyFromName(w.as_ptr(), &mut k), S_OK, "{name}");
+                assert_eq!(k.fmtid.data1, 0x6444_0490, "{name}");
+                assert_eq!(k.fmtid.data4[0], 0x8B, "{name}");
+                assert_eq!(k.fmtid.data4[1], 0x70, "{name}");
+            }
+
+            // 2. PropVariantCompareEx: VT_BOOL, NaN (VT_R4/VT_R8), and VT_FILETIME.
+            let mut b_false = PropVariant::empty();
+            b_false.vt = VT_BOOL;
+            b_false.data = PropVariantData { bool_val: 0 };
+            let mut b_true = PropVariant::empty();
+            b_true.vt = VT_BOOL;
+            b_true.data = PropVariantData { bool_val: VARIANT_TRUE };
+            assert_eq!(PropVariantCompareEx(&b_false, &b_true, 0, 0), -1);
+            assert_eq!(PropVariantCompareEx(&b_true, &b_false, 0, 0), 1);
+            assert_eq!(PropVariantCompareEx(&b_true, &b_true, 0, 0), 0);
+
+            let mut r8_nan = PropVariant::empty();
+            r8_nan.vt = VT_R8;
+            r8_nan.data = PropVariantData { dbl_val: f64::NAN };
+            let mut r8_one = PropVariant::empty();
+            r8_one.vt = VT_R8;
+            r8_one.data = PropVariantData { dbl_val: 1.0 };
+            assert_eq!(PropVariantCompareEx(&r8_nan, &r8_nan, 0, 0), 0);
+            assert_eq!(PropVariantCompareEx(&r8_nan, &r8_one, 0, 0), -1);
+            assert_eq!(PropVariantCompareEx(&r8_one, &r8_nan, 0, 0), 1);
+
+            let mut r4_nan = PropVariant::empty();
+            r4_nan.vt = VT_R4;
+            r4_nan.data = PropVariantData { flt_val: f32::NAN };
+            let mut r4_one = PropVariant::empty();
+            r4_one.vt = VT_R4;
+            r4_one.data = PropVariantData { flt_val: 1.0 };
+            assert_eq!(PropVariantCompareEx(&r4_nan, &r4_one, 0, 0), -1);
+            assert_eq!(PropVariantCompareEx(&r4_one, &r4_nan, 0, 0), 1);
+
+            let mut ft1 = PropVariant::empty();
+            ft1.vt = VT_FILETIME;
+            ft1.data = PropVariantData {
+                filetime: FileTime { dw_low_date_time: 10, dw_high_date_time: 1 },
+            };
+            let mut ft2 = PropVariant::empty();
+            ft2.vt = VT_FILETIME;
+            ft2.data = PropVariantData {
+                filetime: FileTime { dw_low_date_time: 5, dw_high_date_time: 2 },
+            };
+            assert_eq!(PropVariantCompareEx(&ft1, &ft2, 0, 0), -1);
+            assert_eq!(PropVariantCompareEx(&ft2, &ft1, 0, 0), 1);
+
+            // 3. PropVariantToUInt64 above i64::MAX + overflow + float non-finite rejection.
+            let mut s_max = to_utf16("18446744073709551615");
+            let mut pv_u64s = PropVariant::empty();
+            pv_u64s.vt = VT_LPWSTR;
+            pv_u64s.data = PropVariantData { pwsz_val: s_max.as_mut_ptr() };
+            let mut out_u64 = 0u64;
+            assert_eq!(PropVariantToUInt64(&pv_u64s, &mut out_u64), S_OK);
+            assert_eq!(out_u64, u64::MAX);
+
+            let mut s_mid = to_utf16("9223372036854775808");
+            pv_u64s.data = PropVariantData { pwsz_val: s_mid.as_mut_ptr() };
+            assert_eq!(PropVariantToUInt64(&pv_u64s, &mut out_u64), S_OK);
+            assert_eq!(out_u64, (i64::MAX as u64) + 1);
+
+            let mut s_ovf = to_utf16("18446744073709551616");
+            pv_u64s.data = PropVariantData { pwsz_val: s_ovf.as_mut_ptr() };
+            assert!(failed(PropVariantToUInt64(&pv_u64s, &mut out_u64)));
+
+            let mut r8_inf = PropVariant::empty();
+            r8_inf.vt = VT_R8;
+            r8_inf.data = PropVariantData { dbl_val: f64::INFINITY };
+            let mut out_i64 = 0i64;
+            assert!(failed(PropVariantToInt64(&r8_inf, &mut out_i64)));
+            assert!(failed(PropVariantToInt64(&r8_nan, &mut out_i64)));
+
+            let mut pv_u64_hi = PropVariant::empty();
+            pv_u64_hi.vt = VT_UI8;
+            pv_u64_hi.data = PropVariantData { uh_val: u64::MAX };
+            let mut out_d = 0.0f64;
+            assert_eq!(PropVariantToDouble(&pv_u64_hi, &mut out_d), S_OK);
+            assert!(out_d > 1e19);
+
+            // 4. PropVariantToBoolean on VT_UI8 >= 2^63 + untouched *ret on error.
+            let mut b_out = 77i32;
+            assert_eq!(PropVariantToBoolean(&pv_u64_hi, &mut b_out), S_OK);
+            assert_eq!(b_out, 1);
+
+            let mut b_sentinel = 77i32;
+            let mut s_bad = to_utf16("not-a-bool");
+            let mut pv_bad = PropVariant::empty();
+            pv_bad.vt = VT_LPWSTR;
+            pv_bad.data = PropVariantData { pwsz_val: s_bad.as_mut_ptr() };
+            assert!(failed(PropVariantToBoolean(&pv_bad, &mut b_sentinel)));
+            assert_eq!(b_sentinel, 77);
+
+            // 5. PropVariantToVariant / VariantToPropVariant leave dst.vt == VT_EMPTY on error,
+            //    and VariantToPropVariant preserves embedded NULs in VT_BSTR.
+            let mut pv_unsup = PropVariant::empty();
+            pv_unsup.vt = VT_FILETIME;
+            let mut var_out = Variant::empty();
+            var_out.vt = VT_I4;
+            assert!(failed(PropVariantToVariant(&pv_unsup, &mut var_out)));
+            assert_eq!(var_out.vt, VT_EMPTY);
+
+            let mut var_unsup = Variant::empty();
+            var_unsup.vt = VT_DATE;
+            let mut pv_out = PropVariant::empty();
+            pv_out.vt = VT_I4;
+            assert!(failed(VariantToPropVariant(&var_unsup, &mut pv_out)));
+            assert_eq!(pv_out.vt, VT_EMPTY);
+
+            let embedded: [u16; 3] = [b'a' as u16, 0, b'b' as u16];
+            let b_emb = sys::sys_alloc_string_len(embedded.as_ptr(), 3);
+            let mut var_bstr = Variant::empty();
+            var_bstr.vt = VT_BSTR;
+            var_bstr.data = VariantData { bstr_val: b_emb };
+            let mut pv_bstr = PropVariant::empty();
+            assert_eq!(VariantToPropVariant(&var_bstr, &mut pv_bstr), S_OK);
+            assert_eq!(pv_bstr.vt, VT_BSTR);
+            assert_eq!(sys::sys_string_len(pv_bstr.data.bstr_val), 3);
+            assert_eq!(*pv_bstr.data.bstr_val.add(2), b'b' as u16);
+            sys::propvar_clear(&mut pv_bstr);
+            sys::sys_free_string(b_emb);
+
+            // 6. Out-param clearing on failure in PropVariantToStringAlloc / PropVariantToBSTR /
+            //    PSCreatePropertyStoreFromObject.
+            let mut out_w: *mut u16 = 0x1234usize as *mut u16;
+            assert!(failed(PropVariantToStringAlloc(&pv_unsup, &mut out_w)));
+            assert!(out_w.is_null());
+
+            let mut pv_null_lpwstr = PropVariant::empty();
+            pv_null_lpwstr.vt = VT_LPWSTR;
+            out_w = 0x1234usize as *mut u16;
+            assert_eq!(PropVariantToStringAlloc(&pv_null_lpwstr, &mut out_w), E_INVALIDARG);
+            assert!(out_w.is_null());
+
+            let mut pv_null_bstr = PropVariant::empty();
+            pv_null_bstr.vt = VT_BSTR;
+            assert_eq!(PropVariantToStringAlloc(&pv_null_bstr, &mut out_w), S_OK);
+            assert!(!out_w.is_null());
+            assert_eq!(*out_w, 0);
+            sys::co_free(out_w as *mut c_void);
+
+            let mut out_bstr: *mut u16 = 0x1234usize as *mut u16;
+            assert!(failed(PropVariantToBSTR(&pv_unsup, &mut out_bstr)));
+            assert!(out_bstr.is_null());
+
+            let mut out_store: *mut c_void = 0x1234usize as *mut c_void;
+            assert_eq!(
+                PSCreatePropertyStoreFromObject(ptr::null_mut(), 0, &IID_IPROPERTY_STORE, &mut out_store),
+                E_POINTER
+            );
+            assert!(out_store.is_null());
+
+            // 7. PropVariantGetStringElem frees SafeArrayGetElement's temporary BSTR.
+            let before_bstr = sys::BSTR_ALLOC_DELTA.load(Ordering::Relaxed);
+            let s_elem = to_utf16("hello");
+            let mut elems = [s_elem.as_ptr()];
+            let mut sa = SafeArray {
+                c_dims: 1,
+                f_features: 0,
+                cb_elements: size_of::<*mut u16>() as u32,
+                c_locks: 0,
+                pv_data: elems.as_mut_ptr() as *mut c_void,
+                rgsabound: [SafeArrayBound { c_elements: 1, l_lbound: 0 }],
+            };
+            let mut pv_sa = PropVariant::empty();
+            pv_sa.vt = VT_BSTR | VT_ARRAY;
+            pv_sa.data = PropVariantData { parray: &mut sa };
+            let mut elem_out: *mut u16 = ptr::null_mut();
+            assert_eq!(PropVariantGetStringElem(&pv_sa, 0, &mut elem_out), S_OK);
+            assert_eq!(from_utf16_nul(elem_out), "hello");
+            sys::co_free(elem_out as *mut c_void);
+            assert_eq!(sys::BSTR_ALLOC_DELTA.load(Ordering::Relaxed), before_bstr);
+
+            // 8. ps_set_value / ps_set_value_and_state do not create phantom entries on copy failure.
+            let mut raw_ps: *mut c_void = ptr::null_mut();
+            assert_eq!(PSCreateMemoryPropertyStore(&IID_IPROPERTY_STORE_CACHE, &mut raw_ps), S_OK);
+            let store = raw_ps as *mut PropertyStore;
+            let vtbl = (*store).vtbl;
+            let key = PropertyKey { fmtid: IID_IPROPERTY_STORE, pid: 77 };
+            let mut val = PropVariant::empty();
+            val.vt = VT_UI4;
+            val.data = PropVariantData { ul_val: 42 };
+
+            sys::FAIL_NEXT_PROPVAR_COPY.store(true, Ordering::Relaxed);
+            assert_eq!(((*vtbl).set_value)(store, &key, &val), E_OUTOFMEMORY);
+            let mut count = 99u32;
+            assert_eq!(((*vtbl).get_count)(store, &mut count), S_OK);
+            assert_eq!(count, 0);
+
+            sys::FAIL_NEXT_PROPVAR_COPY.store(true, Ordering::Relaxed);
+            assert_eq!(((*vtbl).set_value_and_state)(store, &key, &val, 2), E_OUTOFMEMORY);
+            assert_eq!(((*vtbl).get_count)(store, &mut count), S_OK);
+            assert_eq!(count, 0);
             assert_eq!(((*vtbl).release)(store), 0);
         }
     }

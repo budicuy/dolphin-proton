@@ -32,9 +32,15 @@ fn validate_vartype(vt_in: u16) -> i32 {
     DISP_E_BADVARTYPE
 }
 
+struct ParsedInt {
+    val: u64,
+    negative: bool,
+    overflow: bool,
+}
+
 /// Parses an integer with base 0 semantics (optional leading whitespace, sign, `0x`/`0` prefix)
 /// from either ASCII bytes or UTF-16 code units. Returns `None` if no digits were parsed.
-unsafe fn parse_int_generic(ptr_bytes: *const u8, ptr_wide: *const u16) -> Option<i64> {
+unsafe fn parse_int_generic(ptr_bytes: *const u8, ptr_wide: *const u16) -> Option<ParsedInt> {
     let read = |idx: usize| -> u16 {
         if !ptr_wide.is_null() {
             unsafe { ptr::read_volatile(ptr_wide.add(idx)) }
@@ -89,6 +95,7 @@ unsafe fn parse_int_generic(ptr_bytes: *const u8, ptr_wide: *const u16) -> Optio
 
     let mut acc = 0u64;
     let mut digits = 0usize;
+    let mut overflow = false;
     loop {
         let ch = read(i);
         let d = if ch >= b'0' as u16 && ch <= b'9' as u16 {
@@ -103,7 +110,10 @@ unsafe fn parse_int_generic(ptr_bytes: *const u8, ptr_wide: *const u16) -> Optio
         if d >= base {
             break;
         }
-        acc = acc.saturating_mul(base).saturating_add(d);
+        match acc.checked_mul(base).and_then(|v| v.checked_add(d)) {
+            Some(v) => acc = v,
+            None => overflow = true,
+        }
         digits += 1;
         i += 1;
     }
@@ -111,116 +121,183 @@ unsafe fn parse_int_generic(ptr_bytes: *const u8, ptr_wide: *const u16) -> Optio
     if digits == 0 {
         return None;
     }
-    if negative {
-        let limit = (i64::MAX as u64) + 1;
-        if acc >= limit {
-            Some(i64::MIN)
-        } else {
-            Some(-(acc as i64))
-        }
-    } else if acc > i64::MAX as u64 {
-        Some(i64::MAX)
-    } else {
-        Some(acc as i64)
+    Some(ParsedInt {
+        val: acc,
+        negative: negative && acc != 0,
+        overflow,
+    })
+}
+
+fn check_float_to_int(f: f64, dest_signed: bool, res: &mut u64, is_neg: &mut bool) -> i32 {
+    if !f.is_finite() {
+        return hresult_from_win32(ERROR_ARITHMETIC_OVERFLOW);
     }
+    if dest_signed {
+        // -2^63 and +2^63 are both exact in IEEE 754 f64.
+        if f < -9_223_372_036_854_775_808.0 || f >= 9_223_372_036_854_775_808.0 {
+            return hresult_from_win32(ERROR_ARITHMETIC_OVERFLOW);
+        }
+        let v = f as i64;
+        *res = v as u64;
+        *is_neg = v < 0;
+    } else {
+        // 2^64 is exact in IEEE 754 f64.
+        if f < 0.0 || f >= 18_446_744_073_709_551_616.0 {
+            return hresult_from_win32(ERROR_ARITHMETIC_OVERFLOW);
+        }
+        *res = f as u64;
+        *is_neg = false;
+    }
+    S_OK
 }
 
 unsafe fn convert_number(
     pv: *const PropVariant,
     dest_bits: u32,
     dest_signed: bool,
-    res: &mut i64,
+    res: &mut u64,
+    is_neg: &mut bool,
 ) -> i32 {
     if pv.is_null() {
         return E_POINTER;
     }
     let p = unsafe { &*pv };
-    let src_signed: bool;
+    let val: u64;
+    let neg: bool;
     unsafe {
         match p.vt {
             VT_I1 => {
-                src_signed = true;
-                *res = p.data.c_val as i64;
+                let v = p.data.c_val as i64;
+                val = v as u64;
+                neg = v < 0;
             }
             VT_UI1 => {
-                src_signed = false;
-                *res = p.data.b_val as i64;
+                val = p.data.b_val as u64;
+                neg = false;
             }
             VT_I2 => {
-                src_signed = true;
-                *res = p.data.i_val as i64;
+                let v = p.data.i_val as i64;
+                val = v as u64;
+                neg = v < 0;
             }
             VT_UI2 => {
-                src_signed = false;
-                *res = p.data.ui_val as i64;
+                val = p.data.ui_val as u64;
+                neg = false;
             }
             VT_I4 => {
-                src_signed = true;
-                *res = p.data.l_val as i64;
+                let v = p.data.l_val as i64;
+                val = v as u64;
+                neg = v < 0;
             }
             VT_UI4 => {
-                src_signed = false;
-                *res = p.data.ul_val as i64;
+                val = p.data.ul_val as u64;
+                neg = false;
             }
             VT_I8 => {
-                src_signed = true;
-                *res = p.data.h_val;
+                let v = p.data.h_val;
+                val = v as u64;
+                neg = v < 0;
             }
             VT_UI8 => {
-                src_signed = false;
-                *res = p.data.uh_val as i64;
+                val = p.data.uh_val;
+                neg = false;
             }
             VT_EMPTY => {
-                src_signed = false;
-                *res = 0;
+                val = 0;
+                neg = false;
             }
             VT_LPSTR => {
                 if p.data.psz_val.is_null() {
                     return DISP_E_TYPEMISMATCH;
                 }
-                let Some(v) = parse_int_generic(p.data.psz_val, ptr::null()) else {
+                let Some(parsed) = parse_int_generic(p.data.psz_val, ptr::null()) else {
                     return DISP_E_TYPEMISMATCH;
                 };
-                *res = v;
-                src_signed = v < 0;
+                if parsed.overflow {
+                    return hresult_from_win32(ERROR_ARITHMETIC_OVERFLOW);
+                }
+                if parsed.negative {
+                    if !dest_signed || parsed.val > (1u64 << 63) {
+                        return hresult_from_win32(ERROR_ARITHMETIC_OVERFLOW);
+                    }
+                    val = parsed.val.wrapping_neg();
+                    neg = true;
+                } else {
+                    val = parsed.val;
+                    neg = false;
+                }
             }
             VT_LPWSTR | VT_BSTR => {
                 if p.data.pwsz_val.is_null() {
                     return DISP_E_TYPEMISMATCH;
                 }
-                let Some(v) = parse_int_generic(ptr::null(), p.data.pwsz_val) else {
+                let Some(parsed) = parse_int_generic(ptr::null(), p.data.pwsz_val) else {
                     return DISP_E_TYPEMISMATCH;
                 };
-                *res = v;
-                src_signed = v < 0;
+                if parsed.overflow {
+                    return hresult_from_win32(ERROR_ARITHMETIC_OVERFLOW);
+                }
+                if parsed.negative {
+                    if !dest_signed || parsed.val > (1u64 << 63) {
+                        return hresult_from_win32(ERROR_ARITHMETIC_OVERFLOW);
+                    }
+                    val = parsed.val.wrapping_neg();
+                    neg = true;
+                } else {
+                    val = parsed.val;
+                    neg = false;
+                }
+            }
+            VT_R4 => {
+                let mut fval = 0u64;
+                let mut fneg = false;
+                let hr = check_float_to_int(p.data.flt_val as f64, dest_signed, &mut fval, &mut fneg);
+                if failed(hr) {
+                    return hr;
+                }
+                val = fval;
+                neg = fneg;
             }
             VT_R8 => {
-                src_signed = true;
-                *res = p.data.dbl_val as i64;
+                let mut fval = 0u64;
+                let mut fneg = false;
+                let hr = check_float_to_int(p.data.dbl_val, dest_signed, &mut fval, &mut fneg);
+                if failed(hr) {
+                    return hr;
+                }
+                val = fval;
+                neg = fneg;
             }
             _ => return E_NOTIMPL,
         }
     }
 
-    if *res < 0 && src_signed != dest_signed {
-        return hresult_from_win32(ERROR_ARITHMETIC_OVERFLOW);
-    }
-
-    if dest_bits < 64 {
-        if dest_signed {
-            let max_pos = (1i64 << (dest_bits - 1)) - 1;
-            let min_neg = -(1i64 << (dest_bits - 1));
-            if *res > max_pos || *res < min_neg {
-                return hresult_from_win32(ERROR_ARITHMETIC_OVERFLOW);
-            }
-        } else {
-            let ulimit = 1u64 << dest_bits;
-            if (*res as u64) >= ulimit {
+    if dest_signed {
+        if !neg && val > (i64::MAX as u64) {
+            return hresult_from_win32(ERROR_ARITHMETIC_OVERFLOW);
+        }
+        if dest_bits < 64 {
+            let max_pos = (1u64 << (dest_bits - 1)) - 1;
+            let max_neg_mag = 1u64 << (dest_bits - 1);
+            if neg {
+                if val.wrapping_neg() > max_neg_mag {
+                    return hresult_from_win32(ERROR_ARITHMETIC_OVERFLOW);
+                }
+            } else if val > max_pos {
                 return hresult_from_win32(ERROR_ARITHMETIC_OVERFLOW);
             }
         }
+    } else {
+        if neg {
+            return hresult_from_win32(ERROR_ARITHMETIC_OVERFLOW);
+        }
+        if dest_bits < 64 && val >= (1u64 << dest_bits) {
+            return hresult_from_win32(ERROR_ARITHMETIC_OVERFLOW);
+        }
     }
 
+    *res = val;
+    *is_neg = neg;
     S_OK
 }
 
@@ -240,11 +317,16 @@ pub unsafe extern "system" fn PropVariantToDouble(pv: *const PropVariant, ret: *
                 *ret = p.data.flt_val as f64;
                 S_OK
             }
+            VT_UI8 => {
+                *ret = p.data.uh_val as f64;
+                S_OK
+            }
             _ => {
-                let mut res = 0i64;
-                let hr = convert_number(pv, 64, true, &mut res);
+                let mut res = 0u64;
+                let mut is_neg = false;
+                let hr = convert_number(pv, 64, true, &mut res, &mut is_neg);
                 if succeeded(hr) {
-                    *ret = res as f64;
+                    *ret = if is_neg { (res as i64) as f64 } else { res as f64 };
                 }
                 hr
             }
@@ -257,10 +339,11 @@ pub unsafe extern "system" fn PropVariantToInt16(pv: *const PropVariant, ret: *m
     if ret.is_null() {
         return E_POINTER;
     }
-    let mut res = 0i64;
-    let hr = unsafe { convert_number(pv, 16, true, &mut res) };
+    let mut res = 0u64;
+    let mut is_neg = false;
+    let hr = unsafe { convert_number(pv, 16, true, &mut res, &mut is_neg) };
     if succeeded(hr) {
-        unsafe { *ret = res as i16 };
+        unsafe { *ret = (res as i64) as i16 };
     }
     hr
 }
@@ -270,10 +353,11 @@ pub unsafe extern "system" fn PropVariantToInt32(pv: *const PropVariant, ret: *m
     if ret.is_null() {
         return E_POINTER;
     }
-    let mut res = 0i64;
-    let hr = unsafe { convert_number(pv, 32, true, &mut res) };
+    let mut res = 0u64;
+    let mut is_neg = false;
+    let hr = unsafe { convert_number(pv, 32, true, &mut res, &mut is_neg) };
     if succeeded(hr) {
-        unsafe { *ret = res as i32 };
+        unsafe { *ret = (res as i64) as i32 };
     }
     hr
 }
@@ -283,10 +367,11 @@ pub unsafe extern "system" fn PropVariantToInt64(pv: *const PropVariant, ret: *m
     if ret.is_null() {
         return E_POINTER;
     }
-    let mut res = 0i64;
-    let hr = unsafe { convert_number(pv, 64, true, &mut res) };
+    let mut res = 0u64;
+    let mut is_neg = false;
+    let hr = unsafe { convert_number(pv, 64, true, &mut res, &mut is_neg) };
     if succeeded(hr) {
-        unsafe { *ret = res };
+        unsafe { *ret = res as i64 };
     }
     hr
 }
@@ -296,8 +381,9 @@ pub unsafe extern "system" fn PropVariantToUInt16(pv: *const PropVariant, ret: *
     if ret.is_null() {
         return E_POINTER;
     }
-    let mut res = 0i64;
-    let hr = unsafe { convert_number(pv, 16, false, &mut res) };
+    let mut res = 0u64;
+    let mut is_neg = false;
+    let hr = unsafe { convert_number(pv, 16, false, &mut res, &mut is_neg) };
     if succeeded(hr) {
         unsafe { *ret = res as u16 };
     }
@@ -309,8 +395,9 @@ pub unsafe extern "system" fn PropVariantToUInt32(pv: *const PropVariant, ret: *
     if ret.is_null() {
         return E_POINTER;
     }
-    let mut res = 0i64;
-    let hr = unsafe { convert_number(pv, 32, false, &mut res) };
+    let mut res = 0u64;
+    let mut is_neg = false;
+    let hr = unsafe { convert_number(pv, 32, false, &mut res, &mut is_neg) };
     if succeeded(hr) {
         unsafe { *ret = res as u32 };
     }
@@ -322,8 +409,9 @@ pub unsafe extern "system" fn PropVariantToUInt32WithDefault(
     pv: *const PropVariant,
     default_val: u32,
 ) -> u32 {
-    let mut res = 0i64;
-    let hr = unsafe { convert_number(pv, 32, false, &mut res) };
+    let mut res = 0u64;
+    let mut is_neg = false;
+    let hr = unsafe { convert_number(pv, 32, false, &mut res, &mut is_neg) };
     if succeeded(hr) {
         res as u32
     } else {
@@ -336,10 +424,11 @@ pub unsafe extern "system" fn PropVariantToUInt64(pv: *const PropVariant, ret: *
     if ret.is_null() {
         return E_POINTER;
     }
-    let mut res = 0i64;
-    let hr = unsafe { convert_number(pv, 64, false, &mut res) };
+    let mut res = 0u64;
+    let mut is_neg = false;
+    let hr = unsafe { convert_number(pv, 64, false, &mut res, &mut is_neg) };
     if succeeded(hr) {
-        unsafe { *ret = res as u64 };
+        unsafe { *ret = res };
     }
     hr
 }
@@ -349,7 +438,6 @@ pub unsafe extern "system" fn PropVariantToBoolean(pv: *const PropVariant, ret: 
     if pv.is_null() || ret.is_null() {
         return E_POINTER;
     }
-    unsafe { *ret = 0 };
     let p = unsafe { &*pv };
     let t_w: [u16; 5] = [b't' as u16, b'r' as u16, b'u' as u16, b'e' as u16, 0];
     let f_w: [u16; 6] = [b'f' as u16, b'a' as u16, b'l' as u16, b's' as u16, b'e' as u16, 0];
@@ -360,6 +448,10 @@ pub unsafe extern "system" fn PropVariantToBoolean(pv: *const PropVariant, ret: 
         match p.vt {
             VT_BOOL => {
                 *ret = if p.data.bool_val == VARIANT_TRUE { 1 } else { 0 };
+                return S_OK;
+            }
+            VT_UI8 => {
+                *ret = if p.data.uh_val != 0 { 1 } else { 0 };
                 return S_OK;
             }
             VT_LPWSTR | VT_BSTR => {
@@ -378,6 +470,14 @@ pub unsafe extern "system" fn PropVariantToBoolean(pv: *const PropVariant, ret: 
                     *ret = 0;
                     return S_OK;
                 }
+                let Some(parsed) = parse_int_generic(ptr::null(), p.data.pwsz_val) else {
+                    return DISP_E_TYPEMISMATCH;
+                };
+                if parsed.overflow {
+                    return hresult_from_win32(ERROR_ARITHMETIC_OVERFLOW);
+                }
+                *ret = if parsed.val != 0 { 1 } else { 0 };
+                return S_OK;
             }
             VT_LPSTR => {
                 if p.data.psz_val.is_null() {
@@ -395,12 +495,23 @@ pub unsafe extern "system" fn PropVariantToBoolean(pv: *const PropVariant, ret: 
                     *ret = 0;
                     return S_OK;
                 }
+                let Some(parsed) = parse_int_generic(p.data.psz_val, ptr::null()) else {
+                    return DISP_E_TYPEMISMATCH;
+                };
+                if parsed.overflow {
+                    return hresult_from_win32(ERROR_ARITHMETIC_OVERFLOW);
+                }
+                *ret = if parsed.val != 0 { 1 } else { 0 };
+                return S_OK;
             }
             _ => {}
         }
-        let mut res = 0i64;
-        let hr = convert_number(pv, 64, true, &mut res);
-        *ret = if res != 0 { 1 } else { 0 };
+        let mut res = 0u64;
+        let mut is_neg = false;
+        let hr = convert_number(pv, 64, true, &mut res, &mut is_neg);
+        if succeeded(hr) {
+            *ret = if res != 0 { 1 } else { 0 };
+        }
         hr
     }
 }
@@ -447,7 +558,11 @@ pub unsafe extern "system" fn PropVariantToStringAlloc(
     pv: *const PropVariant,
     ret: *mut *mut u16,
 ) -> i32 {
-    if pv.is_null() || ret.is_null() {
+    if ret.is_null() {
+        return E_POINTER;
+    }
+    unsafe { *ret = ptr::null_mut() };
+    if pv.is_null() {
         return E_POINTER;
     }
     let p = unsafe { &*pv };
@@ -463,44 +578,64 @@ pub unsafe extern "system" fn PropVariantToStringAlloc(
                 *res = 0;
             }
             VT_LPSTR => {
-                if !p.data.psz_val.is_null() {
-                    let len = sys::mb_to_wc(p.data.psz_val, -1, ptr::null_mut(), 0);
-                    if len <= 0 {
-                        *ret = ptr::null_mut();
-                        return E_FAIL;
-                    }
-                    res = sys::co_alloc((len as usize) * 2) as *mut u16;
+                if p.data.psz_val.is_null() {
+                    return E_INVALIDARG;
+                }
+                let len = sys::mb_to_wc(p.data.psz_val, -1, ptr::null_mut(), 0);
+                if len <= 0 {
+                    return E_FAIL;
+                }
+                res = sys::co_alloc((len as usize) * 2) as *mut u16;
+                if res.is_null() {
+                    return E_OUTOFMEMORY;
+                }
+                let _ = sys::mb_to_wc(p.data.psz_val, -1, res, len);
+            }
+            VT_LPWSTR => {
+                if p.data.pwsz_val.is_null() {
+                    return E_INVALIDARG;
+                }
+                let count = wcslen_volatile(p.data.pwsz_val) + 1;
+                res = sys::co_alloc(count * 2) as *mut u16;
+                if res.is_null() {
+                    return E_OUTOFMEMORY;
+                }
+                ptr::copy_nonoverlapping(p.data.pwsz_val, res, count);
+            }
+            VT_BSTR => {
+                if p.data.bstr_val.is_null() {
+                    res = sys::co_alloc(2) as *mut u16;
                     if res.is_null() {
                         return E_OUTOFMEMORY;
                     }
-                    let _ = sys::mb_to_wc(p.data.psz_val, -1, res, len);
-                }
-            }
-            VT_LPWSTR | VT_BSTR => {
-                if !p.data.pwsz_val.is_null() {
-                    let count = wcslen_volatile(p.data.pwsz_val) + 1;
+                    *res = 0;
+                } else {
+                    let count = wcslen_volatile(p.data.bstr_val) + 1;
                     res = sys::co_alloc(count * 2) as *mut u16;
                     if res.is_null() {
                         return E_OUTOFMEMORY;
                     }
-                    ptr::copy_nonoverlapping(p.data.pwsz_val, res, count);
+                    ptr::copy_nonoverlapping(p.data.bstr_val, res, count);
                 }
             }
             VT_CLSID => {
-                if !p.data.puuid.is_null() {
-                    res = sys::co_alloc((GUID_STR_LEN + 1) * 2) as *mut u16;
-                    if res.is_null() {
-                        return E_OUTOFMEMORY;
-                    }
-                    let _ = sys::string_from_guid2(p.data.puuid, res, (GUID_STR_LEN + 1) as i32);
+                if p.data.puuid.is_null() {
+                    return E_INVALIDARG;
                 }
+                res = sys::co_alloc((GUID_STR_LEN + 1) * 2) as *mut u16;
+                if res.is_null() {
+                    return E_OUTOFMEMORY;
+                }
+                let _ = sys::string_from_guid2(p.data.puuid, res, (GUID_STR_LEN + 1) as i32);
             }
             VT_I1 | VT_I2 | VT_I4 | VT_I8 | VT_UI1 | VT_UI2 | VT_UI4 | VT_UI8 => {
                 hr = string_alloc_from_int(p, &mut res);
             }
             _ => hr = E_FAIL,
         }
-        *ret = res;
+        if succeeded(hr) {
+            *ret = res;
+        }
     }
     hr
 }
@@ -513,6 +648,7 @@ pub unsafe extern "system" fn PropVariantToBSTR(
     if bstr.is_null() {
         return E_POINTER;
     }
+    unsafe { *bstr = ptr::null_mut() };
     let mut s: *mut u16 = ptr::null_mut();
     let hr = unsafe { PropVariantToStringAlloc(pv, &mut s) };
     if failed(hr) {
@@ -521,8 +657,12 @@ pub unsafe extern "system" fn PropVariantToBSTR(
     unsafe {
         let out = sys::sys_alloc_string(s);
         sys::co_free(s as *mut c_void);
-        *bstr = out;
-        if out.is_null() { E_OUTOFMEMORY } else { S_OK }
+        if out.is_null() {
+            E_OUTOFMEMORY
+        } else {
+            *bstr = out;
+            S_OK
+        }
     }
 }
 
@@ -721,8 +861,10 @@ unsafe fn convert_filetime(ft: &FileTime, dest: *mut PropVariant, vt: u16) -> i3
         milliseconds: 0,
     };
     unsafe {
-        let _ = sys::ft_to_st(ft, &mut st);
-        let buf = sys::heap_alloc_zeroed(64) as *mut u8;
+        if sys::ft_to_st(ft, &mut st) == 0 {
+            return E_INVALIDARG;
+        }
+        let buf = sys::co_alloc(64) as *mut u8;
         if buf.is_null() {
             return E_OUTOFMEMORY;
         }
@@ -769,17 +911,19 @@ pub unsafe extern "system" fn PropVariantChangeType(
     unsafe {
         match vt {
             VT_I1 => {
-                let mut res = 0i64;
-                let hr = convert_number(src, 8, true, &mut res);
+                let mut res = 0u64;
+                let mut is_neg = false;
+                let hr = convert_number(src, 8, true, &mut res, &mut is_neg);
                 if succeeded(hr) {
                     (*dest).vt = VT_I1;
-                    (*dest).data.c_val = res as i8;
+                    (*dest).data.c_val = (res as i64) as i8;
                 }
                 hr
             }
             VT_UI1 => {
-                let mut res = 0i64;
-                let hr = convert_number(src, 8, false, &mut res);
+                let mut res = 0u64;
+                let mut is_neg = false;
+                let hr = convert_number(src, 8, false, &mut res, &mut is_neg);
                 if succeeded(hr) {
                     (*dest).vt = VT_UI1;
                     (*dest).data.b_val = res as u8;
@@ -1235,6 +1379,16 @@ fn cmp_ord<T: PartialOrd>(a: T, b: T) -> i32 {
     }
 }
 
+#[inline]
+fn cmp_f64_ord(a: f64, b: f64) -> i32 {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => 0,
+        (true, false) => -1,
+        (false, true) => 1,
+        (false, false) => cmp_ord(a, b),
+    }
+}
+
 unsafe fn cmp_bytes(a: *const u8, b: *const u8, len: usize) -> i32 {
     let mut i = 0usize;
     while i < len {
@@ -1302,8 +1456,16 @@ pub unsafe extern "system" fn PropVariantCompareEx(
             VT_UI4 => cmp_ord(p1.data.ul_val, p2_cmp.data.ul_val),
             VT_I8 => cmp_ord(p1.data.h_val, p2_cmp.data.h_val),
             VT_UI8 => cmp_ord(p1.data.uh_val, p2_cmp.data.uh_val),
-            VT_R4 => cmp_ord(p1.data.flt_val, p2_cmp.data.flt_val),
-            VT_R8 => cmp_ord(p1.data.dbl_val, p2_cmp.data.dbl_val),
+            VT_R4 => cmp_f64_ord(p1.data.flt_val as f64, p2_cmp.data.flt_val as f64),
+            VT_R8 => cmp_f64_ord(p1.data.dbl_val, p2_cmp.data.dbl_val),
+            VT_BOOL => cmp_ord(p1.data.bool_val != 0, p2_cmp.data.bool_val != 0),
+            VT_FILETIME => {
+                let t1 = ((p1.data.filetime.dw_high_date_time as u64) << 32)
+                    | (p1.data.filetime.dw_low_date_time as u64);
+                let t2 = ((p2_cmp.data.filetime.dw_high_date_time as u64) << 32)
+                    | (p2_cmp.data.filetime.dw_low_date_time as u64);
+                cmp_ord(t1, t2)
+            }
             VT_BSTR | VT_LPWSTR => {
                 if p1.data.bstr_val.is_null() || p2_cmp.data.bstr_val.is_null() {
                     -1
@@ -1384,56 +1546,74 @@ pub unsafe extern "system" fn PropVariantToVariant(
     let p = unsafe { &*pv };
     unsafe {
         sys::variant_init(var_out);
-        (*var_out).vt = p.vt;
         match p.vt {
-            VT_EMPTY | VT_NULL => S_OK,
+            VT_EMPTY | VT_NULL => {
+                (*var_out).vt = p.vt;
+                S_OK
+            }
             VT_I1 => {
                 (*var_out).data.c_val = p.data.c_val;
+                (*var_out).vt = VT_I1;
                 S_OK
             }
             VT_I2 => {
                 (*var_out).data.i_val = p.data.i_val;
+                (*var_out).vt = VT_I2;
                 S_OK
             }
             VT_I4 => {
                 (*var_out).data.l_val = p.data.l_val;
+                (*var_out).vt = VT_I4;
                 S_OK
             }
             VT_I8 => {
                 (*var_out).data.ll_val = p.data.h_val;
+                (*var_out).vt = VT_I8;
                 S_OK
             }
             VT_UI1 => {
                 (*var_out).data.b_val = p.data.b_val;
+                (*var_out).vt = VT_UI1;
                 S_OK
             }
             VT_UI2 => {
                 (*var_out).data.ui_val = p.data.ui_val;
+                (*var_out).vt = VT_UI2;
                 S_OK
             }
             VT_UI4 => {
                 (*var_out).data.ul_val = p.data.ul_val;
+                (*var_out).vt = VT_UI4;
                 S_OK
             }
             VT_UI8 => {
                 (*var_out).data.ull_val = p.data.uh_val;
+                (*var_out).vt = VT_UI8;
                 S_OK
             }
             VT_BOOL => {
                 (*var_out).data.bool_val = p.data.bool_val;
+                (*var_out).vt = VT_BOOL;
                 S_OK
             }
             VT_R4 => {
                 (*var_out).data.flt_val = p.data.flt_val;
+                (*var_out).vt = VT_R4;
                 S_OK
             }
             VT_R8 => {
                 (*var_out).data.dbl_val = p.data.dbl_val;
+                (*var_out).vt = VT_R8;
                 S_OK
             }
             VT_LPSTR | VT_LPWSTR | VT_BSTR | VT_CLSID => {
-                (*var_out).vt = VT_BSTR;
-                PropVariantToBSTR(pv, &mut (*var_out).data.bstr_val)
+                let mut b: *mut u16 = ptr::null_mut();
+                let hr = PropVariantToBSTR(pv, &mut b);
+                if succeeded(hr) {
+                    (*var_out).data.bstr_val = b;
+                    (*var_out).vt = VT_BSTR;
+                }
+                hr
             }
             _ => E_INVALIDARG,
         }
@@ -1455,56 +1635,84 @@ pub unsafe extern "system" fn VariantToPropVariant(
     }
     unsafe {
         *pv = PropVariant::empty();
-        (*pv).vt = v.vt;
         match v.vt {
-            VT_EMPTY | VT_NULL => S_OK,
+            VT_EMPTY | VT_NULL => {
+                (*pv).vt = v.vt;
+                S_OK
+            }
             VT_I1 => {
                 (*pv).data.c_val = v.data.c_val;
+                (*pv).vt = VT_I1;
                 S_OK
             }
             VT_I2 => {
                 (*pv).data.i_val = v.data.i_val;
+                (*pv).vt = VT_I2;
                 S_OK
             }
             VT_I4 => {
                 (*pv).data.l_val = v.data.l_val;
+                (*pv).vt = VT_I4;
                 S_OK
             }
             VT_I8 => {
                 (*pv).data.h_val = v.data.ll_val;
+                (*pv).vt = VT_I8;
                 S_OK
             }
             VT_UI1 => {
                 (*pv).data.b_val = v.data.b_val;
+                (*pv).vt = VT_UI1;
                 S_OK
             }
             VT_UI2 => {
                 (*pv).data.ui_val = v.data.ui_val;
+                (*pv).vt = VT_UI2;
                 S_OK
             }
             VT_UI4 => {
                 (*pv).data.ul_val = v.data.ul_val;
+                (*pv).vt = VT_UI4;
                 S_OK
             }
             VT_UI8 => {
                 (*pv).data.uh_val = v.data.ull_val;
+                (*pv).vt = VT_UI8;
                 S_OK
             }
             VT_BOOL => {
                 (*pv).data.bool_val = v.data.bool_val;
+                (*pv).vt = VT_BOOL;
                 S_OK
             }
             VT_R4 => {
                 (*pv).data.flt_val = v.data.flt_val;
+                (*pv).vt = VT_R4;
                 S_OK
             }
             VT_R8 => {
                 (*pv).data.dbl_val = v.data.dbl_val;
+                (*pv).vt = VT_R8;
                 S_OK
             }
             VT_BSTR => {
-                (*pv).data.bstr_val = sys::sys_alloc_string(v.data.bstr_val);
-                S_OK
+                if v.data.bstr_val.is_null() {
+                    (*pv).data.bstr_val = ptr::null_mut();
+                    (*pv).vt = VT_BSTR;
+                    S_OK
+                } else {
+                    let b = sys::sys_alloc_string_len(
+                        v.data.bstr_val,
+                        sys::sys_string_len(v.data.bstr_val),
+                    );
+                    if b.is_null() {
+                        E_OUTOFMEMORY
+                    } else {
+                        (*pv).data.bstr_val = b;
+                        (*pv).vt = VT_BSTR;
+                        S_OK
+                    }
+                }
             }
             _ => E_INVALIDARG,
         }
@@ -1525,7 +1733,8 @@ pub unsafe extern "system" fn PropVariantGetStringElem(
         return E_INVALIDARG;
     }
     let p = unsafe { &*pv };
-    let mut wstr: *const u16 = ptr::null();
+    let mut wstr: *const u16;
+    let mut owned_bstr: *mut u16 = ptr::null_mut();
     unsafe {
         match p.vt {
             VT_BSTR => {
@@ -1559,14 +1768,18 @@ pub unsafe extern "system" fn PropVariantGetStringElem(
                 if psa.is_null() || sys::sa_get_dim(psa) != 1 {
                     return E_INVALIDARG;
                 }
+                // Match native/Wine convention (dlls/propsys/propvar.c:1328 & tests/propsys.c:3061):
+                // bounds check intentionally compares raw `idx` against `c_elements` and passes `idx`
+                // directly to `SafeArrayGetElement`.
                 if idx >= (*psa).rgsabound[0].c_elements {
                     return E_INVALIDARG;
                 }
                 let l = idx as i32;
-                let hr = sys::sa_get_element(psa, &l, &mut wstr as *mut *const u16 as *mut c_void);
+                let hr = sys::sa_get_element(psa, &l, &mut owned_bstr as *mut *mut u16 as *mut c_void);
                 if failed(hr) {
                     return hr;
                 }
+                wstr = owned_bstr;
             }
             _ => return E_INVALIDARG,
         }
@@ -1577,9 +1790,15 @@ pub unsafe extern "system" fn PropVariantGetStringElem(
         let len = wcslen_volatile(wstr) + 1;
         let out = sys::co_alloc(len * 2) as *mut u16;
         if out.is_null() {
+            if !owned_bstr.is_null() {
+                sys::sys_free_string(owned_bstr);
+            }
             return E_OUTOFMEMORY;
         }
         ptr::copy_nonoverlapping(wstr, out, len);
+        if !owned_bstr.is_null() {
+            sys::sys_free_string(owned_bstr);
+        }
         *ret = out;
     }
     S_OK

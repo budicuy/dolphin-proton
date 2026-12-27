@@ -300,18 +300,24 @@ unsafe extern "system" fn ps_set_value(
     if key.is_null() || propvar.is_null() {
         return E_POINTER;
     }
-    let mut val: *mut PropStoreValue = ptr::null_mut();
+    if unsafe { (*key).fmtid == FMTID_NAMED_PROPERTIES } {
+        return E_FAIL;
+    }
     let mut temp = PropVariant::empty();
-    let mut hr;
+    let copy_hr = unsafe { sys::propvar_copy(&mut temp, propvar) };
+    if failed(copy_hr) {
+        return copy_hr;
+    }
+    let mut val: *mut PropStoreValue = ptr::null_mut();
+    let hr;
     unsafe {
         sys::cs_enter(&mut (*iface).lock);
         hr = lookup_value(iface, key, true, &mut val);
         if succeeded(hr) {
-            hr = sys::propvar_copy(&mut temp, propvar);
-        }
-        if succeeded(hr) {
             sys::propvar_clear(&mut (*val).propvar);
             (*val).propvar = temp;
+        } else {
+            sys::propvar_clear(&mut temp);
         }
         sys::cs_leave(&mut (*iface).lock);
     }
@@ -402,19 +408,25 @@ unsafe extern "system" fn ps_set_value_and_state(
     if key.is_null() || ppropvar.is_null() {
         return E_POINTER;
     }
-    let mut val: *mut PropStoreValue = ptr::null_mut();
+    if unsafe { (*key).fmtid == FMTID_NAMED_PROPERTIES } {
+        return E_FAIL;
+    }
     let mut temp = PropVariant::empty();
-    let mut hr;
+    let copy_hr = unsafe { sys::propvar_copy(&mut temp, ppropvar) };
+    if failed(copy_hr) {
+        return copy_hr;
+    }
+    let mut val: *mut PropStoreValue = ptr::null_mut();
+    let hr;
     unsafe {
         sys::cs_enter(&mut (*iface).lock);
         hr = lookup_value(iface, key, true, &mut val);
         if succeeded(hr) {
-            hr = sys::propvar_copy(&mut temp, ppropvar);
-        }
-        if succeeded(hr) {
             sys::propvar_clear(&mut (*val).propvar);
             (*val).propvar = temp;
             (*val).state = state;
+        } else {
+            sys::propvar_clear(&mut temp);
         }
         sys::cs_leave(&mut (*iface).lock);
     }
@@ -466,6 +478,9 @@ pub unsafe extern "system" fn PSCreatePropertyStoreFromObject(
     riid: *const Guid,
     ret: *mut *mut c_void,
 ) -> i32 {
+    if !ret.is_null() {
+        unsafe { *ret = ptr::null_mut() };
+    }
     if obj.is_null() || ret.is_null() {
         return E_POINTER;
     }
@@ -476,6 +491,7 @@ pub unsafe extern "system" fn PSCreatePropertyStoreFromObject(
             if succeeded(hr) {
                 return hr;
             }
+            unsafe { *ret = ptr::null_mut() };
         }
     }
     E_NOTIMPL

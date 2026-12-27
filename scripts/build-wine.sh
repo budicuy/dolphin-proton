@@ -5,7 +5,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 FULL_ICONS="${DOLPHIN_PROTON_FULL_ICONS:-0}"
 PATCH_HASH="$(hash_patches "$REPO_ROOT/patches/wine")"
-STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-ultra-slim-icons${FULL_ICONS}-v14:${PATCH_HASH}"
+STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-ultra-slim-icons${FULL_ICONS}-v15:${PATCH_HASH}"
 
 if stamp_matches "wine" "$STAMP_KEY" && [[ -x "$STAGE_DIR/wine/usr/bin/wine" ]]; then
     echo "[wine] stamp matches ($STAMP_KEY), skipping build"
@@ -256,9 +256,10 @@ cd "$WINE_OBJ"
     --with-gstreamer \
     --with-freetype \
     --with-fontconfig \
-    --with-pulse \
     --with-udev \
     --with-sdl \
+    --without-pulse \
+    --without-alsa \
     --without-cups \
     --without-sane \
     --without-gphoto \

@@ -47,10 +47,10 @@ chmod +x \
     "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/wine64-preloader"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/ntdll.so"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/opengl32.so"
-touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/crypt32.so"
-touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/dnsapi.so"
-touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/ws2_32.so"
-for dead_so in windows.media.speech.so kerberos.so netapi32.so winedmo.so avicap32.so opencl.so odbc32.so winebth.so; do
+for unix_so in crypt32.so dnsapi.so ws2_32.so winspool.so amd_ags_x64.so msv1_0.so mmdevapi.so wineusb.so dwrite.so mountmgr.so secur32.so bcrypt.so nsiproxy.so winebus.so winepipewire.so; do
+    touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/$unix_so"
+done
+for dead_so in windows.media.speech.so kerberos.so netapi32.so winedmo.so avicap32.so opencl.so odbc32.so winebth.so winepulse.so winealsa.so; do
     touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/$dead_so"
 done
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/kernel32.dll"
@@ -182,9 +182,9 @@ printf 'rust-wevtsvc' > "$STAGE_DIR/rust-pe/x86_64-windows/wevtsvc.dll"
 for w1a in icmp.dll normaliz.dll security.dll sfc.dll wmi.dll usp10.dll lz32.dll shfolder.dll iprop.dll psapi.dll audioses.dll mferror.dll bcryptprimitives.dll msimg32.dll avrt.dll atlthunk.dll nsi.dll dwmapi.dll powrprof.dll cryptbase.dll userenv.dll wtsapi32.dll hid.dll pdh.dll d2d1.dll evr.dll cryptui.dll wldap32.dll mscms.dll dsound.dll cfgmgr32.dll propsys.dll bcrypt.dll iphlpapi.dll winmm.dll shlwapi.dll; do
     printf 'rust-%s' "${w1a%.dll}" > "$STAGE_DIR/rust-pe/x86_64-windows/$w1a"
 done
-printf 'rust-crypt32-so' > "$STAGE_DIR/rust-unix/x86_64-unix/crypt32.so"
-printf 'rust-dnsapi-so' > "$STAGE_DIR/rust-unix/x86_64-unix/dnsapi.so"
-printf 'rust-ws2_32-so' > "$STAGE_DIR/rust-unix/x86_64-unix/ws2_32.so"
+for so in crypt32.so dnsapi.so ws2_32.so winspool.so amd_ags_x64.so msv1_0.so mmdevapi.so wineusb.so dwrite.so mountmgr.so secur32.so bcrypt.so nsiproxy.so winebus.so winepipewire.so; do
+    printf 'rust-%s-so' "${so%.so}" > "$STAGE_DIR/rust-unix/x86_64-unix/$so"
+done
 for exe in dolphin-endfield-bridge.exe dolphin-silver-palace-bridge.exe dolphin-xxmi-bridge.exe; do
     printf '%s' "$exe" > "$STAGE_DIR/bridges/x86_64-windows/$exe"
 done
@@ -289,10 +289,11 @@ done
 [[ -f "$RUNNER_DIR/files/lib/wine/x86_64-windows/riched20.dll" ]] || { echo "ERROR: riched20.dll must be kept (loaded by msftedit.dll for WuWa KRSDK)"; exit 1; }
 [[ -f "$RUNNER_DIR/files/lib/wine/x86_64-windows/msftedit.dll" ]] || { echo "ERROR: msftedit.dll must be kept (required by WuWa KRSDK)"; exit 1; }
 [[ -f "$RUNNER_DIR/files/lib/wine/x86_64-windows/avifil32.dll" ]] || { echo "ERROR: avifil32.dll must be kept (imported by WuWa opencv_world331.dll)"; exit 1; }
-[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-unix/crypt32.so")" == "rust-crypt32-so" ]] || { echo "ERROR: crypt32.so was not overridden by rust-unix"; exit 1; }
-[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-unix/dnsapi.so")" == "rust-dnsapi-so" ]] || { echo "ERROR: dnsapi.so was not overridden by rust-unix"; exit 1; }
-[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-unix/ws2_32.so")" == "rust-ws2_32-so" ]] || { echo "ERROR: ws2_32.so was not overridden by rust-unix"; exit 1; }
-for dead_so in windows.media.speech.so kerberos.so netapi32.so winedmo.so avicap32.so opencl.so odbc32.so winebth.so; do
+for so in crypt32.so dnsapi.so ws2_32.so winspool.so amd_ags_x64.so msv1_0.so mmdevapi.so wineusb.so dwrite.so mountmgr.so secur32.so bcrypt.so nsiproxy.so winebus.so winepipewire.so; do
+    expected="rust-${so%.so}-so"
+    [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-unix/$so")" == "$expected" ]] || { echo "ERROR: $so was not overridden by rust-unix"; exit 1; }
+done
+for dead_so in windows.media.speech.so kerberos.so netapi32.so winedmo.so avicap32.so opencl.so odbc32.so winebth.so winepulse.so winealsa.so; do
     if [[ -e "$RUNNER_DIR/files/lib/wine/x86_64-unix/$dead_so" ]]; then
         echo "ERROR: pruned Unixlib still present: files/lib/wine/x86_64-unix/$dead_so"
         exit 1

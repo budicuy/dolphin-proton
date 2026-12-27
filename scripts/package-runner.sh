@@ -222,12 +222,17 @@ fi
 # Rust `#![no_std]` ELF Unixlib overrides (opt-out: DOLPHIN_PROTON_NO_RUST_UNIX=1)
 if [[ "${DOLPHIN_PROTON_NO_RUST_UNIX:-0}" != "1" ]]; then
     RUST_UNIX_DIR="$ARG_STAGE_DIR/rust-unix/x86_64-unix"
-    for so in crypt32.so dnsapi.so ws2_32.so; do
+    for so in \
+        crypt32.so dnsapi.so ws2_32.so \
+        winspool.so amd_ags_x64.so msv1_0.so mmdevapi.so wineusb.so \
+        dwrite.so mountmgr.so secur32.so \
+        bcrypt.so nsiproxy.so winebus.so \
+        winepipewire.so; do
         src="$RUST_UNIX_DIR/$so"
         [[ -f "$src" ]] || { echo "Missing staged Rust Unixlib: $src" >&2; exit 1; }
         cp -f "$src" "$RUNNER_DIR/files/lib/wine/x86_64-unix/$so"
     done
-    # Remove dead/orphan Unixlib modules (DLL pruned, zero unix_funcs, legacy webcam, or --without-opencl)
+    # Remove dead/orphan Unixlib modules (DLL pruned, zero unix_funcs, legacy webcam, --without-opencl, or replaced by Rust winepipewire)
     for pruned_so in \
         windows.media.speech.so \
         kerberos.so \
@@ -236,7 +241,9 @@ if [[ "${DOLPHIN_PROTON_NO_RUST_UNIX:-0}" != "1" ]]; then
         avicap32.so \
         opencl.so \
         odbc32.so \
-        winebth.so; do
+        winebth.so \
+        winepulse.so \
+        winealsa.so; do
         rm -f "$RUNNER_DIR/files/lib/wine/x86_64-unix/$pruned_so"
     done
 else

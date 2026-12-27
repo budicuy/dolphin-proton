@@ -1511,6 +1511,708 @@ pub extern "C" fn probe_nt_fns_present() -> usize {{
                 else:
                     os.environ["WINEPREFIX"] = old_prefix
 
+    def test_secur32_live_unixlib_abi_and_gnutls(self) -> None:
+        self.assertIn("secur32", self.built, "target 'secur32' not registered in build-rust-unix.py")
+        so_path = self.built["secur32"]
+        self.assertTrue(is_elf64_dyn(so_path), f"{so_path} is not ELF64 ET_DYN")
+        self.assertLess(so_path.stat().st_size, 32 * 1024)
+        self.assertEqual(read_elf_needed(so_path), {"libc.so.6"})
+        max_ver = read_max_glibc_version(so_path)
+        self.assertTrue(
+            max_ver is None or max_ver <= (2, 35),
+            f"secur32.so requires GLIBC_{max_ver}, exceeding (2, 35)",
+        )
+        syms = read_dynsym_sizes(so_path)
+        self.assertEqual(syms.get("__wine_unix_call_funcs"), 22 * 8)
+        self.assertEqual(syms.get("__wine_unix_call_wow64_funcs"), 22 * 8)
+
+        class _SchanCredentials(ctypes.Structure):
+            _fields_ = [
+                ("credential_use", ctypes.c_uint32),
+                ("enabled_protocols", ctypes.c_uint32),
+                ("credentials", ctypes.c_uint64),
+            ]
+
+        class _SessionParams(ctypes.Structure):
+            _fields_ = [("session", ctypes.c_uint64)]
+
+        class _AllocCertCredsParams(ctypes.Structure):
+            _fields_ = [
+                ("c", ctypes.POINTER(_SchanCredentials)),
+                ("cert_encoding", ctypes.c_uint32),
+                ("cert_size", ctypes.c_uint32),
+                ("cert_blob", ctypes.c_void_p),
+                ("key_size", ctypes.c_uint32),
+                ("key_blob", ctypes.c_void_p),
+            ]
+
+        class _CreateSessionParams(ctypes.Structure):
+            _fields_ = [
+                ("cred", ctypes.POINTER(_SchanCredentials)),
+                ("session", ctypes.POINTER(ctypes.c_uint64)),
+            ]
+
+        class _FreeCertCredsParams(ctypes.Structure):
+            _fields_ = [("c", ctypes.POINTER(_SchanCredentials))]
+
+        class _AppProtocol(ctypes.Structure):
+            _fields_ = [
+                ("ProtoNegoStatus", ctypes.c_uint32),
+                ("ProtoNegoExt", ctypes.c_uint32),
+                ("ProtocolIdSize", ctypes.c_uint8),
+                ("ProtocolId", ctypes.c_uint8 * 255),
+            ]
+
+        class _GetAppProtocolParams(ctypes.Structure):
+            _fields_ = [
+                ("session", ctypes.c_uint64),
+                ("protocol", ctypes.POINTER(_AppProtocol)),
+            ]
+
+        class _ConnectionInfo(ctypes.Structure):
+            _fields_ = [
+                ("dwProtocol", ctypes.c_uint32),
+                ("aiCipher", ctypes.c_uint32),
+                ("dwCipherStrength", ctypes.c_uint32),
+                ("aiHash", ctypes.c_uint32),
+                ("dwHashStrength", ctypes.c_uint32),
+                ("aiExch", ctypes.c_uint32),
+                ("dwExchStrength", ctypes.c_uint32),
+            ]
+
+        class _GetConnectionInfoParams(ctypes.Structure):
+            _fields_ = [
+                ("session", ctypes.c_uint64),
+                ("info", ctypes.POINTER(_ConnectionInfo)),
+            ]
+
+        class _CipherInfo(ctypes.Structure):
+            _fields_ = [
+                ("dwVersion", ctypes.c_uint32),
+                ("dwProtocol", ctypes.c_uint32),
+                ("dwCipherSuite", ctypes.c_uint32),
+                ("dwBaseCipherSuite", ctypes.c_uint32),
+                ("szCipherSuite", ctypes.c_uint16 * 64),
+                ("szCipher", ctypes.c_uint16 * 64),
+                ("dwCipherLen", ctypes.c_uint32),
+                ("dwCipherBlockLen", ctypes.c_uint32),
+                ("szHash", ctypes.c_uint16 * 64),
+                ("dwHashLen", ctypes.c_uint32),
+                ("szExchange", ctypes.c_uint16 * 64),
+                ("dwMinExchangeLen", ctypes.c_uint32),
+                ("dwMaxExchangeLen", ctypes.c_uint32),
+                ("szCertificate", ctypes.c_uint16 * 64),
+                ("dwKeyType", ctypes.c_uint32),
+            ]
+
+        class _GetCipherInfoParams(ctypes.Structure):
+            _fields_ = [
+                ("session", ctypes.c_uint64),
+                ("info", ctypes.POINTER(_CipherInfo)),
+            ]
+
+        class _GetPeerCertParams(ctypes.Structure):
+            _fields_ = [
+                ("session", ctypes.c_uint64),
+                ("buffer", ctypes.c_void_p),
+                ("bufsize", ctypes.POINTER(ctypes.c_uint32)),
+                ("retcount", ctypes.POINTER(ctypes.c_uint32)),
+            ]
+
+        class _GetChannelBindingParams(ctypes.Structure):
+            _fields_ = [
+                ("session", ctypes.c_uint64),
+                ("buffer", ctypes.c_void_p),
+                ("bufsize", ctypes.POINTER(ctypes.c_uint32)),
+            ]
+
+        class _SecBuffer(ctypes.Structure):
+            _fields_ = [
+                ("cbBuffer", ctypes.c_uint32),
+                ("BufferType", ctypes.c_uint32),
+                ("pvBuffer", ctypes.c_void_p),
+            ]
+
+        class _SecBufferDesc(ctypes.Structure):
+            _fields_ = [
+                ("ulVersion", ctypes.c_uint32),
+                ("cBuffers", ctypes.c_uint32),
+                ("pBuffers", ctypes.POINTER(_SecBuffer)),
+            ]
+
+        class _HandshakeParams(ctypes.Structure):
+            _fields_ = [
+                ("session", ctypes.c_uint64),
+                ("input", ctypes.POINTER(_SecBufferDesc)),
+                ("input_size", ctypes.c_uint32),
+                ("output", ctypes.POINTER(_SecBufferDesc)),
+                ("input_offset", ctypes.POINTER(ctypes.c_uint32)),
+                ("output_buffer_idx", ctypes.POINTER(ctypes.c_int32)),
+                ("output_offset", ctypes.POINTER(ctypes.c_uint32)),
+                ("control_token", ctypes.c_uint32),
+                ("alert_type", ctypes.c_uint32),
+                ("alert_number", ctypes.c_uint32),
+            ]
+
+        class _RecvParams(ctypes.Structure):
+            _fields_ = [
+                ("session", ctypes.c_uint64),
+                ("input", ctypes.POINTER(_SecBufferDesc)),
+                ("input_size", ctypes.c_uint32),
+                ("buffer", ctypes.c_void_p),
+                ("length", ctypes.POINTER(ctypes.c_uint32)),
+            ]
+
+        class _SendParams(ctypes.Structure):
+            _fields_ = [
+                ("session", ctypes.c_uint64),
+                ("output", ctypes.POINTER(_SecBufferDesc)),
+                ("buffer", ctypes.c_void_p),
+                ("length", ctypes.c_uint32),
+                ("output_buffer_idx", ctypes.POINTER(ctypes.c_int32)),
+                ("output_offset", ctypes.POINTER(ctypes.c_uint32)),
+            ]
+
+        class _SetAppProtocolsParams(ctypes.Structure):
+            _fields_ = [
+                ("session", ctypes.c_uint64),
+                ("buffer", ctypes.c_void_p),
+                ("buflen", ctypes.c_uint32),
+            ]
+
+        class _SetDtlsMtuParams(ctypes.Structure):
+            _fields_ = [("session", ctypes.c_uint64), ("mtu", ctypes.c_uint32)]
+
+        class _SetSessionTargetParams(ctypes.Structure):
+            _fields_ = [("session", ctypes.c_uint64), ("target", ctypes.c_char_p)]
+
+        class _SetDtlsTimeoutsParams(ctypes.Structure):
+            _fields_ = [
+                ("session", ctypes.c_uint64),
+                ("retrans_timeout", ctypes.c_uint32),
+                ("total_timeout", ctypes.c_uint32),
+            ]
+
+        self.assertEqual(ctypes.sizeof(_SchanCredentials), 16)
+        self.assertEqual(ctypes.sizeof(_AppProtocol), 264)
+        self.assertEqual(ctypes.sizeof(_ConnectionInfo), 28)
+        self.assertEqual(ctypes.sizeof(_CipherInfo), 680)
+        self.assertEqual(ctypes.sizeof(_HandshakeParams), 72)
+        self.assertEqual(ctypes.sizeof(_RecvParams), 40)
+        self.assertEqual(ctypes.sizeof(_SendParams), 48)
+        self.assertEqual(ctypes.sizeof(_SetAppProtocolsParams), 24)
+        self.assertEqual(ctypes.sizeof(_SetDtlsTimeoutsParams), 16)
+
+        lib = ctypes.CDLL(str(so_path))
+        funcs = load_entry_table(lib, "__wine_unix_call_funcs", 22)
+        wow = load_entry_table(lib, "__wine_unix_call_wow64_funcs", 22)
+
+        old_prio = os.environ.get("GNUTLS_SYSTEM_PRIORITY_FILE")
+        try:
+            # Before attach, enabled_protocols is 0 and param calls fail cleanly.
+            self.assertEqual(funcs[9](None), 0)
+
+            # Lazy dlopen("libgnutls.so.30") via process_attach (idempotent).
+            self.assertEqual(funcs[0](None), 0)
+            self.assertEqual(funcs[0](None), 0)
+
+            # Null safety on all parameter-taking slots (x64 and WoW64).
+            param_slots = (2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21)
+            for idx in param_slots:
+                self.assertEqual(funcs[idx](None), 0xC000_000D, f"x64 slot {idx} null args")
+                self.assertEqual(wow[idx](None), 0xC000_000D, f"wow64 slot {idx} null args")
+
+            enabled = funcs[9](None)
+            self.assertTrue(enabled & 0x0800, f"TLS 1.2 client missing from enabled=0x{enabled:x}")
+            self.assertTrue(enabled & 0x0400, f"TLS 1.2 server missing from enabled=0x{enabled:x}")
+
+            # Allocate client credentials (no client cert).
+            cred = _SchanCredentials(0x2, 0x0800 | 0x2000, 0)  # SECPKG_CRED_OUTBOUND, TLS1.2 | TLS1.3
+            self.assertEqual(
+                funcs[2](ctypes.byref(_AllocCertCredsParams(ctypes.pointer(cred), 0, 0, None, 0, None))),
+                0,
+            )
+            self.assertNotEqual(cred.credentials, 0)
+
+            try:
+                sess = ctypes.c_uint64(0)
+                self.assertEqual(
+                    funcs[3](ctypes.byref(_CreateSessionParams(ctypes.pointer(cred), ctypes.pointer(sess)))),
+                    0,
+                )
+                self.assertNotEqual(sess.value, 0)
+
+                try:
+                    # Max message size and cipher block size queries.
+                    max_msg = funcs[11](ctypes.byref(_SessionParams(sess.value)))
+                    self.assertGreater(max_msg, 0)
+                    blk_sz = funcs[12](ctypes.byref(_SessionParams(sess.value)))
+                    self.assertGreaterEqual(blk_sz, 1)
+                    self.assertEqual(funcs[10](ctypes.byref(_SessionParams(sess.value))), 0)
+
+                    # SNI target.
+                    self.assertEqual(
+                        funcs[20](ctypes.byref(_SetSessionTargetParams(sess.value, b"example.com"))),
+                        0,
+                    )
+
+                    # ALPN: truncated -> STATUS_INVALID_PARAMETER, unsupported ext -> STATUS_NOT_SUPPORTED.
+                    bad_alpn = ctypes.create_string_buffer(b"\x01\x02", 2)
+                    self.assertEqual(
+                        funcs[18](ctypes.byref(_SetAppProtocolsParams(sess.value, ctypes.cast(bad_alpn, ctypes.c_void_p), 2))),
+                        0xC000_000D,
+                    )
+                    npn_alpn = ctypes.create_string_buffer(
+                        (8).to_bytes(4, "little") + (1).to_bytes(4, "little") + (2).to_bytes(2, "little") + b"\x01a",
+                        12,
+                    )
+                    self.assertEqual(
+                        funcs[18](ctypes.byref(_SetAppProtocolsParams(sess.value, ctypes.cast(npn_alpn, ctypes.c_void_p), 12))),
+                        0xC000_00BB,
+                    )
+                    proto_list = b"\x02h2"
+                    alpn_wire = (
+                        (6 + len(proto_list)).to_bytes(4, "little")
+                        + (2).to_bytes(4, "little")  # SecApplicationProtocolNegotiationExt_ALPN
+                        + len(proto_list).to_bytes(2, "little")
+                        + proto_list
+                    )
+                    alpn_buf = ctypes.create_string_buffer(alpn_wire, len(alpn_wire))
+                    self.assertEqual(
+                        funcs[18](ctypes.byref(_SetAppProtocolsParams(sess.value, ctypes.cast(alpn_buf, ctypes.c_void_p), len(alpn_wire)))),
+                        0,
+                    )
+
+                    # Pre-handshake ALPN query returns zeroed status with SEC_E_OK.
+                    app_proto = _AppProtocol()
+                    app_proto.ProtoNegoStatus = 99
+                    self.assertEqual(
+                        funcs[6](ctypes.byref(_GetAppProtocolParams(sess.value, ctypes.pointer(app_proto)))),
+                        0,
+                    )
+                    self.assertEqual(app_proto.ProtoNegoStatus, 0)
+                    self.assertEqual(app_proto.ProtocolIdSize, 0)
+
+                    # Connection info & cipher info queries.
+                    conn_info = _ConnectionInfo()
+                    self.assertEqual(
+                        funcs[8](ctypes.byref(_GetConnectionInfoParams(sess.value, ctypes.pointer(conn_info)))),
+                        0,
+                    )
+                    ciph_info = _CipherInfo()
+                    ciph_info.dwVersion = 1
+                    self.assertEqual(
+                        funcs[7](ctypes.byref(_GetCipherInfoParams(sess.value, ctypes.pointer(ciph_info)))),
+                        0,
+                    )
+                    self.assertEqual(ciph_info.dwVersion, 1)
+
+                    # No peer cert before handshake -> SEC_E_INTERNAL_ERROR.
+                    bsz = ctypes.c_uint32(0)
+                    rcnt = ctypes.c_uint32(0)
+                    self.assertEqual(
+                        funcs[13](ctypes.byref(_GetPeerCertParams(sess.value, None, ctypes.pointer(bsz), ctypes.pointer(rcnt)))),
+                        0x8009_0304,
+                    )
+
+                    # Handshake emits a TLS ClientHello containing SNI "example.com" and ALPN "h2".
+                    out_raw = ctypes.create_string_buffer(4096)
+                    out_sb = _SecBuffer(4096, 2, ctypes.cast(out_raw, ctypes.c_void_p))
+                    out_desc = _SecBufferDesc(0, 1, ctypes.pointer(out_sb))
+                    in_off = ctypes.c_uint32(0)
+                    out_idx = ctypes.c_int32(-1)
+                    out_off = ctypes.c_uint32(0)
+                    hs_st = funcs[15](ctypes.byref(_HandshakeParams(
+                        sess.value, None, 0, ctypes.pointer(out_desc),
+                        ctypes.pointer(in_off), ctypes.pointer(out_idx), ctypes.pointer(out_off),
+                        0, 0, 0,
+                    )))
+                    self.assertEqual(hs_st, 0x0009_0312)  # SEC_I_CONTINUE_NEEDED
+                    self.assertEqual(out_idx.value, 0)
+                    self.assertGreater(out_off.value, 40)
+                    hello = out_raw.raw[:out_off.value]
+                    self.assertEqual(hello[0:2], b"\x16\x03")
+                    self.assertIn(b"example.com", hello)
+                    self.assertIn(b"\x02h2", hello)
+
+                    # Alert control token writes a TLS alert record.
+                    alert_raw = ctypes.create_string_buffer(512)
+                    alert_sb = _SecBuffer(512, 2, ctypes.cast(alert_raw, ctypes.c_void_p))
+                    alert_desc = _SecBufferDesc(0, 1, ctypes.pointer(alert_sb))
+                    out_idx_a = ctypes.c_int32(-1)
+                    out_off_a = ctypes.c_uint32(0)
+                    al_st = funcs[15](ctypes.byref(_HandshakeParams(
+                        sess.value, None, 0, ctypes.pointer(alert_desc),
+                        ctypes.pointer(in_off), ctypes.pointer(out_idx_a), ctypes.pointer(out_off_a),
+                        2, 1, 0,  # CONTROL_TOKEN_ALERT, TLS1_ALERT_WARNING, TLS1_ALERT_CLOSE_NOTIFY
+                    )))
+                    self.assertEqual(al_st, 0)
+                    self.assertGreater(out_off_a.value, 0)
+
+                    # Pre-handshake recv fails cleanly with SEC_E_INTERNAL_ERROR.
+                    rx_buf = ctypes.create_string_buffer(64)
+                    rx_len = ctypes.c_uint32(64)
+                    self.assertEqual(
+                        funcs[16](ctypes.byref(_RecvParams(sess.value, None, 0, ctypes.cast(rx_buf, ctypes.c_void_p), ctypes.pointer(rx_len)))),
+                        0x8009_0304,
+                    )
+
+                    # Full TLS 1.2 loopback handshake with ephemeral RSA-2048 cert/PRIVATEKEYBLOB.
+                    with tempfile.TemporaryDirectory() as cert_tmp:
+                        cert_der_path = Path(cert_tmp) / "cert.der"
+                        key_der_path = Path(cert_tmp) / "key.der"
+                        subprocess.run(
+                            [
+                                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                                "-keyout", str(Path(cert_tmp) / "key.pem"),
+                                "-out", str(cert_der_path),
+                                "-outform", "DER",
+                                "-days", "1",
+                                "-subj", "/CN=example.com",
+                            ],
+                            check=True,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        subprocess.run(
+                            [
+                                "openssl", "rsa", "-traditional",
+                                "-in", str(Path(cert_tmp) / "key.pem"),
+                                "-outform", "DER",
+                                "-out", str(key_der_path),
+                            ],
+                            check=True,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+
+                        def _read_der_ints(data: bytes) -> list[int]:
+                            def _read_len(buf: bytes, idx: int) -> tuple[int, int]:
+                                first = buf[idx]
+                                idx += 1
+                                if first < 0x80:
+                                    return first, idx
+                                nbytes = first & 0x7F
+                                return int.from_bytes(buf[idx:idx + nbytes], "big"), idx + nbytes
+
+                            assert data[0] == 0x30
+                            seq_len, pos = _read_len(data, 1)
+                            end = pos + seq_len
+                            vals: list[int] = []
+                            while pos < end:
+                                assert data[pos] == 0x02
+                                ilen, pos = _read_len(data, pos + 1)
+                                vals.append(int.from_bytes(data[pos:pos + ilen], "big"))
+                                pos += ilen
+                            return vals
+
+                        _ver, mod_n, pub_e, priv_d, prime_p, prime_q, exp1, exp2, coeff = _read_der_ints(
+                            key_der_path.read_bytes()
+                        )
+                        bitlen = 2048
+                        full, half = bitlen // 8, bitlen // 16
+                        key_blob = (
+                            bytes([7, 2, 0, 0]) + (0x0000_A400).to_bytes(4, "little")  # BLOBHEADER
+                            + b"RSA2" + bitlen.to_bytes(4, "little") + pub_e.to_bytes(4, "little")  # RSAPUBKEY
+                            + mod_n.to_bytes(full, "little")
+                            + prime_p.to_bytes(half, "little")
+                            + prime_q.to_bytes(half, "little")
+                            + exp1.to_bytes(half, "little")
+                            + exp2.to_bytes(half, "little")
+                            + coeff.to_bytes(half, "little")
+                            + priv_d.to_bytes(full, "little")
+                        )
+                        cert_der = cert_der_path.read_bytes()
+                        cert_buf = ctypes.create_string_buffer(cert_der, len(cert_der))
+                        key_buf = ctypes.create_string_buffer(key_blob, len(key_blob))
+
+                        srv_cred = _SchanCredentials(0x1, 0x0400, 0)  # SECPKG_CRED_INBOUND, TLS 1.2 server
+                        cli_cred = _SchanCredentials(0x2, 0x0800, 0)  # SECPKG_CRED_OUTBOUND, TLS 1.2 client
+                        self.assertEqual(
+                            funcs[2](ctypes.byref(_AllocCertCredsParams(
+                                ctypes.pointer(srv_cred), 1, len(cert_der),
+                                ctypes.cast(cert_buf, ctypes.c_void_p),
+                                len(key_blob), ctypes.cast(key_buf, ctypes.c_void_p),
+                            ))),
+                            0,
+                        )
+                        self.assertEqual(
+                            funcs[2](ctypes.byref(_AllocCertCredsParams(
+                                ctypes.pointer(cli_cred), 0, 0, None, 0, None,
+                            ))),
+                            0,
+                        )
+                        try:
+                            srv_s = ctypes.c_uint64(0)
+                            cli_s = ctypes.c_uint64(0)
+                            self.assertEqual(funcs[3](ctypes.byref(_CreateSessionParams(ctypes.pointer(srv_cred), ctypes.pointer(srv_s)))), 0)
+                            self.assertEqual(funcs[3](ctypes.byref(_CreateSessionParams(ctypes.pointer(cli_cred), ctypes.pointer(cli_s)))), 0)
+                            try:
+                                self.assertEqual(funcs[20](ctypes.byref(_SetSessionTargetParams(cli_s.value, b"example.com"))), 0)
+                                self.assertEqual(funcs[18](ctypes.byref(_SetAppProtocolsParams(srv_s.value, ctypes.cast(alpn_buf, ctypes.c_void_p), len(alpn_wire)))), 0)
+                                self.assertEqual(funcs[18](ctypes.byref(_SetAppProtocolsParams(cli_s.value, ctypes.cast(alpn_buf, ctypes.c_void_p), len(alpn_wire)))), 0)
+
+                                def _step_hs(s_handle: int, in_bytes: bytes) -> tuple[int, bytes, int]:
+                                    in_raw = ctypes.create_string_buffer(in_bytes, max(1, len(in_bytes)))
+                                    in_sb = _SecBuffer(len(in_bytes), 2, ctypes.cast(in_raw, ctypes.c_void_p))
+                                    in_desc = _SecBufferDesc(0, 1 if in_bytes else 0, ctypes.pointer(in_sb))
+                                    o_raw = ctypes.create_string_buffer(16384)
+                                    o_sb = _SecBuffer(16384, 2, ctypes.cast(o_raw, ctypes.c_void_p))
+                                    o_desc = _SecBufferDesc(0, 1, ctypes.pointer(o_sb))
+                                    i_off = ctypes.c_uint32(0)
+                                    o_idx = ctypes.c_int32(-1)
+                                    o_off = ctypes.c_uint32(0)
+                                    st = funcs[15](ctypes.byref(_HandshakeParams(
+                                        s_handle, ctypes.pointer(in_desc) if in_bytes else None, len(in_bytes),
+                                        ctypes.pointer(o_desc), ctypes.pointer(i_off),
+                                        ctypes.pointer(o_idx), ctypes.pointer(o_off), 0, 0, 0,
+                                    )))
+                                    return st, o_raw.raw[:o_off.value], i_off.value
+
+                                cli_done = srv_done = False
+                                c2s = b""
+                                s2c = b""
+                                for _ in range(12):
+                                    if not cli_done:
+                                        st_c, out_c, used_c = _step_hs(cli_s.value, s2c)
+                                        self.assertIn(st_c, (0, 0x0009_0312))
+                                        s2c = s2c[used_c:]
+                                        c2s += out_c
+                                        cli_done = (st_c == 0)
+                                    if not srv_done:
+                                        st_s, out_s, used_s = _step_hs(srv_s.value, c2s)
+                                        self.assertIn(st_s, (0, 0x0009_0312))
+                                        c2s = c2s[used_s:]
+                                        s2c += out_s
+                                        srv_done = (st_s == 0)
+                                    if cli_done and srv_done:
+                                        break
+                                self.assertTrue(cli_done and srv_done, "TLS 1.2 loopback handshake did not finish")
+
+                                # ALPN negotiated to "h2".
+                                nego = _AppProtocol()
+                                self.assertEqual(funcs[6](ctypes.byref(_GetAppProtocolParams(cli_s.value, ctypes.pointer(nego)))), 0)
+                                self.assertEqual(nego.ProtoNegoStatus, 1)
+                                self.assertEqual(nego.ProtoNegoExt, 2)
+                                self.assertEqual(bytes(nego.ProtocolId[:nego.ProtocolIdSize]), b"h2")
+
+                                # Connection info, cipher info, and key signature algorithm.
+                                ci = _ConnectionInfo()
+                                self.assertEqual(funcs[8](ctypes.byref(_GetConnectionInfoParams(cli_s.value, ctypes.pointer(ci)))), 0)
+                                self.assertEqual(ci.dwProtocol, 0x0800)  # SP_PROT_TLS1_2_CLIENT
+                                self.assertGreater(ci.dwCipherStrength, 0)
+                                cpi = _CipherInfo()
+                                self.assertEqual(funcs[7](ctypes.byref(_GetCipherInfoParams(cli_s.value, ctypes.pointer(cpi)))), 0)
+                                self.assertEqual(cpi.dwProtocol, 0x303)
+                                suite = bytes(cpi.szCipherSuite).decode("utf-16le").split("\x00", 1)[0]
+                                self.assertTrue(suite.startswith("TLS_"), f"unexpected cipher suite: {suite!r}")
+                                self.assertEqual(funcs[10](ctypes.byref(_SessionParams(cli_s.value))), 0x2400)  # CALG_RSA_SIGN
+
+                                # Peer certificate chain export (probe + fill).
+                                p_sz = ctypes.c_uint32(0)
+                                p_cnt = ctypes.c_uint32(0)
+                                self.assertEqual(
+                                    funcs[13](ctypes.byref(_GetPeerCertParams(cli_s.value, None, ctypes.pointer(p_sz), ctypes.pointer(p_cnt)))),
+                                    0x8009_0321,  # SEC_E_BUFFER_TOO_SMALL
+                                )
+                                self.assertEqual(p_sz.value, 4 + len(cert_der))
+                                p_buf = ctypes.create_string_buffer(p_sz.value)
+                                self.assertEqual(
+                                    funcs[13](ctypes.byref(_GetPeerCertParams(cli_s.value, ctypes.cast(p_buf, ctypes.c_void_p), ctypes.pointer(p_sz), ctypes.pointer(p_cnt)))),
+                                    0,
+                                )
+                                self.assertEqual(p_cnt.value, 1)
+                                self.assertEqual(int.from_bytes(p_buf.raw[0:4], "little"), len(cert_der))
+                                self.assertEqual(p_buf.raw[4:], cert_der)
+
+                                # Unique channel binding (tls-unique, probe + fill).
+                                cb_sz = ctypes.c_uint32(0)
+                                self.assertEqual(
+                                    funcs[14](ctypes.byref(_GetChannelBindingParams(cli_s.value, None, ctypes.pointer(cb_sz)))),
+                                    0x8009_0321,
+                                )
+                                self.assertGreater(cb_sz.value, 0)
+                                cb_buf = ctypes.create_string_buffer(cb_sz.value)
+                                self.assertEqual(
+                                    funcs[14](ctypes.byref(_GetChannelBindingParams(cli_s.value, ctypes.cast(cb_buf, ctypes.c_void_p), ctypes.pointer(cb_sz)))),
+                                    0,
+                                )
+
+                                # Encrypted record send -> recv round-trip.
+                                payload = b"hello schannel over rust gnutls"
+                                tx_in = ctypes.create_string_buffer(payload, len(payload))
+                                tx_raw = ctypes.create_string_buffer(4096)
+                                tx_sb = _SecBuffer(4096, 2, ctypes.cast(tx_raw, ctypes.c_void_p))
+                                tx_desc = _SecBufferDesc(0, 1, ctypes.pointer(tx_sb))
+                                tx_idx = ctypes.c_int32(-1)
+                                tx_off = ctypes.c_uint32(0)
+                                self.assertEqual(
+                                    funcs[17](ctypes.byref(_SendParams(
+                                        cli_s.value, ctypes.pointer(tx_desc),
+                                        ctypes.cast(tx_in, ctypes.c_void_p), len(payload),
+                                        ctypes.pointer(tx_idx), ctypes.pointer(tx_off),
+                                    ))),
+                                    0,
+                                )
+                                self.assertGreater(tx_off.value, len(payload))
+
+                                rec_bytes = tx_raw.raw[:tx_off.value]
+                                r_in = ctypes.create_string_buffer(rec_bytes, len(rec_bytes))
+                                r_sb = _SecBuffer(len(rec_bytes), 2, ctypes.cast(r_in, ctypes.c_void_p))
+                                r_desc = _SecBufferDesc(0, 1, ctypes.pointer(r_sb))
+                                rx_out = ctypes.create_string_buffer(128)
+                                rx_out_len = ctypes.c_uint32(128)
+                                self.assertEqual(
+                                    funcs[16](ctypes.byref(_RecvParams(
+                                        srv_s.value, ctypes.pointer(r_desc), len(rec_bytes),
+                                        ctypes.cast(rx_out, ctypes.c_void_p), ctypes.pointer(rx_out_len),
+                                    ))),
+                                    0,
+                                )
+                                self.assertEqual(rx_out.raw[:rx_out_len.value], payload)
+                            finally:
+                                self.assertEqual(funcs[4](ctypes.byref(_SessionParams(cli_s.value))), 0)
+                                self.assertEqual(funcs[4](ctypes.byref(_SessionParams(srv_s.value))), 0)
+                        finally:
+                            self.assertEqual(funcs[5](ctypes.byref(_FreeCertCredsParams(ctypes.pointer(cli_cred)))), 0)
+                            self.assertEqual(funcs[5](ctypes.byref(_FreeCertCredsParams(ctypes.pointer(srv_cred)))), 0)
+
+                    # DTLS MTU/timeouts calls succeed cleanly on a DTLS session.
+                    dtls_cred = _SchanCredentials(0x2, 0x0008_0000, 0)  # DTLS 1.2 client
+                    if funcs[2](ctypes.byref(_AllocCertCredsParams(ctypes.pointer(dtls_cred), 0, 0, None, 0, None))) == 0:
+                        try:
+                            dtls_sess = ctypes.c_uint64(0)
+                            if funcs[3](ctypes.byref(_CreateSessionParams(ctypes.pointer(dtls_cred), ctypes.pointer(dtls_sess)))) == 0:
+                                try:
+                                    self.assertEqual(funcs[19](ctypes.byref(_SetDtlsMtuParams(dtls_sess.value, 1200))), 0)
+                                    self.assertEqual(funcs[21](ctypes.byref(_SetDtlsTimeoutsParams(dtls_sess.value, 100, 1000))), 0)
+                                finally:
+                                    self.assertEqual(funcs[4](ctypes.byref(_SessionParams(dtls_sess.value))), 0)
+                        finally:
+                            self.assertEqual(funcs[5](ctypes.byref(_FreeCertCredsParams(ctypes.pointer(dtls_cred)))), 0)
+
+                    # Invalid RSA key blob returns STATUS_INTERNAL_ERROR without mutating caller buffer.
+                    bad_cert = ctypes.create_string_buffer(b"\x30\x00", 2)
+                    bad_key = ctypes.create_string_buffer(b"\x00" * 4, 4)
+                    bad_cred = _SchanCredentials(0x1, 0x0400, 0)
+                    self.assertEqual(
+                        funcs[2](ctypes.byref(_AllocCertCredsParams(
+                            ctypes.pointer(bad_cred), 1, 2, ctypes.cast(bad_cert, ctypes.c_void_p),
+                            4, ctypes.cast(bad_key, ctypes.c_void_p),
+                        ))),
+                        0xC000_00E5,
+                    )
+
+                    # WoW64 thunk parity with real 32-bit pointers via MAP_32BIT.
+                    libc = ctypes.CDLL("libc.so.6")
+                    libc.mmap.restype = ctypes.c_void_p
+                    libc.mmap.argtypes = [
+                        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                        ctypes.c_int, ctypes.c_int, ctypes.c_long,
+                    ]
+                    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+                    arena = libc.mmap(None, 65536, 3, 0x62, -1, 0)
+                    if arena and arena != ctypes.c_void_p(-1).value and arena + 65536 <= 0x1_0000_0000:
+                        try:
+                            class _Wow64AllocCred(ctypes.Structure):
+                                _fields_ = [
+                                    ("c", ctypes.c_uint32),
+                                    ("cert_encoding", ctypes.c_uint32),
+                                    ("cert_size", ctypes.c_uint32),
+                                    ("cert_blob", ctypes.c_uint32),
+                                    ("key_size", ctypes.c_uint32),
+                                    ("key_blob", ctypes.c_uint32),
+                                ]
+
+                            class _Wow64CreateSess(ctypes.Structure):
+                                _fields_ = [("cred", ctypes.c_uint32), ("session", ctypes.c_uint32)]
+
+                            class _Wow64FreeCred(ctypes.Structure):
+                                _fields_ = [("c", ctypes.c_uint32)]
+
+                            class _Wow64SecBuffer32(ctypes.Structure):
+                                _fields_ = [
+                                    ("cbBuffer", ctypes.c_uint32),
+                                    ("BufferType", ctypes.c_uint32),
+                                    ("pvBuffer", ctypes.c_uint32),
+                                ]
+
+                            class _Wow64SecBufferDesc32(ctypes.Structure):
+                                _fields_ = [
+                                    ("ulVersion", ctypes.c_uint32),
+                                    ("cBuffers", ctypes.c_uint32),
+                                    ("pBuffers", ctypes.c_uint32),
+                                ]
+
+                            class _Wow64Handshake32(ctypes.Structure):
+                                _fields_ = [
+                                    ("session", ctypes.c_uint64),
+                                    ("input", ctypes.c_uint32),
+                                    ("input_size", ctypes.c_uint32),
+                                    ("output", ctypes.c_uint32),
+                                    ("input_offset", ctypes.c_uint32),
+                                    ("output_buffer_idx", ctypes.c_uint32),
+                                    ("output_offset", ctypes.c_uint32),
+                                    ("control_token", ctypes.c_uint32),
+                                    ("alert_type", ctypes.c_uint32),
+                                    ("alert_number", ctypes.c_uint32),
+                                ]
+
+                            w_cred_addr = arena
+                            w_sess_addr = arena + 32
+                            w_sb_addr = arena + 64
+                            w_desc_addr = arena + 96
+                            w_in_off_addr = arena + 128
+                            w_out_idx_addr = arena + 132
+                            w_out_off_addr = arena + 136
+                            w_out_buf_addr = arena + 256
+
+                            wc = _SchanCredentials.from_address(w_cred_addr)
+                            wc.credential_use = 0x2
+                            wc.enabled_protocols = 0x0800
+                            wc.credentials = 0
+
+                            self.assertEqual(wow[2](ctypes.byref(_Wow64AllocCred(w_cred_addr, 0, 0, 0, 0, 0))), 0)
+                            self.assertNotEqual(wc.credentials, 0)
+                            self.assertEqual(wow[3](ctypes.byref(_Wow64CreateSess(w_cred_addr, w_sess_addr))), 0)
+                            w_sess = ctypes.c_uint64.from_address(w_sess_addr).value
+                            self.assertNotEqual(w_sess, 0)
+
+                            wsb = _Wow64SecBuffer32.from_address(w_sb_addr)
+                            wsb.cbBuffer = 4096
+                            wsb.BufferType = 2
+                            wsb.pvBuffer = w_out_buf_addr
+                            wdesc = _Wow64SecBufferDesc32.from_address(w_desc_addr)
+                            wdesc.ulVersion = 0
+                            wdesc.cBuffers = 1
+                            wdesc.pBuffers = w_sb_addr
+
+                            self.assertEqual(
+                                wow[15](ctypes.byref(_Wow64Handshake32(
+                                    w_sess, 0, 0, w_desc_addr, w_in_off_addr,
+                                    w_out_idx_addr, w_out_off_addr, 0, 0, 0,
+                                ))),
+                                0x0009_0312,
+                            )
+                            self.assertGreater(ctypes.c_uint32.from_address(w_out_off_addr).value, 40)
+                            self.assertEqual(ctypes.string_at(w_out_buf_addr, 2), b"\x16\x03")
+
+                            self.assertEqual(wow[4](ctypes.byref(_SessionParams(w_sess))), 0)
+                            self.assertEqual(wow[5](ctypes.byref(_Wow64FreeCred(w_cred_addr))), 0)
+                        finally:
+                            libc.munmap(arena, 65536)
+                finally:
+                    self.assertEqual(funcs[4](ctypes.byref(_SessionParams(sess.value))), 0)
+            finally:
+                self.assertEqual(funcs[5](ctypes.byref(_FreeCertCredsParams(ctypes.pointer(cred)))), 0)
+        finally:
+            self.assertEqual(funcs[1](None), 0)
+            self.assertEqual(funcs[1](None), 0)
+            if old_prio is None:
+                os.environ.pop("GNUTLS_SYSTEM_PRIORITY_FILE", None)
+            else:
+                os.environ["GNUTLS_SYSTEM_PRIORITY_FILE"] = old_prio
+
 
 if __name__ == "__main__":
     unittest.main()

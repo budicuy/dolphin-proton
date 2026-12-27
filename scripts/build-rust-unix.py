@@ -95,6 +95,13 @@ TARGETS: dict[str, UnixTarget] = {
         expected_funcs=20,
         expected_wow64_funcs=0,
     ),
+    "secur32": UnixTarget(
+        name="secur32",
+        source="unix/secur32/lib.rs",
+        output_name="secur32.so",
+        expected_funcs=22,
+        expected_wow64_funcs=22,
+    ),
 }
 
 

@@ -4,16 +4,15 @@
 //! buffered/unbuffered `mmioRead`/`Write`/`Seek`/`Flush`/`Advance`, and
 //! even-byte-aligned RIFF chunk `Descend`/`Ascend`/`CreateChunk`.
 
-use crate::ascii_upper;
+use crate::{MMIOINFO, MMSYSERR_INVALPARAM, ascii_upper};
 #[cfg(not(test))]
 use crate::{
     CP_ACP, CREATE_ALWAYS, CreateFileA, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
     GENERIC_READ, GENERIC_WRITE, GetFileAttributesA, GetFullPathNameA, INVALID_FILE_ATTRIBUTES,
-    INVALID_HANDLE_VALUE, MAX_PATH, MMCKINFO, MMIOINFO, MMSYSERR_ERROR, MMSYSERR_INVALHANDLE,
-    MMSYSERR_INVALPARAM, MMSYSERR_NOERROR, MMSYSERR_NOMEM, MoveFileA, MultiByteToWideChar,
-    OPEN_EXISTING, SearchPathA, SrwLock, SyncCell, WideCharToMultiByte, _hwrite, _lclose, _llseek,
-    _lread, copy_bytes, copy_cstr_trunc, heap_alloc_zero, heap_free, wcstr_len_max,
-    wide_to_acp_alloc, zero_bytes,
+    INVALID_HANDLE_VALUE, MAX_PATH, MMCKINFO, MMSYSERR_ERROR, MMSYSERR_INVALHANDLE,
+    MMSYSERR_NOERROR, MMSYSERR_NOMEM, MoveFileA, MultiByteToWideChar, OPEN_EXISTING, SearchPathA,
+    SrwLock, SyncCell, WideCharToMultiByte, _hwrite, _lclose, _llseek, _lread, copy_bytes,
+    copy_cstr_trunc, heap_alloc_zero, heap_free, wcstr_len_max, wide_to_acp_alloc, zero_bytes,
 };
 #[cfg(not(test))]
 use core::ffi::c_void;
@@ -118,6 +117,51 @@ pub fn next_chunk_offset(data_offset: u32, cksize: u32) -> Option<u32> {
 #[inline]
 pub fn chunk_in_parent(pos: u32, parent_data_offset: u32, parent_cksize: u32) -> bool {
     pos >= parent_data_offset && pos < parent_data_offset.saturating_add(parent_cksize)
+}
+
+/// Validates that an 8-byte chunk header starting at `old_pos` fits inside `parent`
+/// without overflowing `u32`, returning the candidate payload offset `old_pos + 8`.
+#[inline]
+pub fn descend_step_allowed(old_pos: u32, parent: Option<(u32, u32)>) -> Option<u32> {
+    let data_off = old_pos.checked_add(8)?;
+    if let Some((p_data, p_size)) = parent {
+        if !chunk_in_parent(old_pos, p_data, p_size) {
+            return None;
+        }
+        if data_off > p_data.saturating_add(p_size) {
+            return None;
+        }
+    }
+    Some(data_off)
+}
+
+/// Applies the mutable subset of fields allowed by `mmioSetInfo`, validating buffer bounds.
+/// Never overwrites `hmmio`, `pchBuffer`, `cchBuffer`, `MMIO_ALLOCBUF`, `pIOProc`, or `fccIOProc`.
+pub fn apply_mmio_set_info(cur: &mut MMIOINFO, incoming: &MMIOINFO) -> Result<(), u32> {
+    let buf = cur.pchBuffer as usize;
+    let cch = cur.cchBuffer;
+    let next = incoming.pchNext as usize;
+    let er = incoming.pchEndRead as usize;
+    let ew = incoming.pchEndWrite as usize;
+    if cch >= 0 {
+        let Some(end) = buf.checked_add(cch as usize) else {
+            return Err(MMSYSERR_INVALPARAM);
+        };
+        if next < buf || next > end || er < buf || er > end || ew < buf || ew > end {
+            return Err(MMSYSERR_INVALPARAM);
+        }
+    }
+    cur.pchNext = incoming.pchNext;
+    cur.pchEndRead = incoming.pchEndRead;
+    cur.pchEndWrite = incoming.pchEndWrite;
+    let cur_flags = cur.dwFlags;
+    let in_flags = incoming.dwFlags;
+    cur.dwFlags = (cur_flags & !MMIO_DIRTY) | (in_flags & MMIO_DIRTY);
+    let adw = incoming.adwInfo;
+    cur.adwInfo = adw;
+    let werr = incoming.wErrorRet;
+    cur.wErrorRet = werr;
+    Ok(())
 }
 
 #[cfg(not(test))]
@@ -583,6 +627,23 @@ fn string_to_fourcc_bytes_fixed(src: [u8; 4], len: usize, to_upper: bool) -> u32
 }
 
 #[cfg(not(test))]
+fn effective_dos_file_size(wm: *mut WineMmio) -> u32 {
+    let mut size = unsafe { (*wm).file_size };
+    let info = unsafe { &(*wm).info };
+    if info.cchBuffer > 0 && info.fccIOProc == FOURCC_DOS && (info.dwFlags & MMIO_DIRTY) != 0 {
+        let buf = info.pchBuffer as usize;
+        let next = info.pchNext as usize;
+        if next >= buf && info.lBufOffset >= 0 {
+            let buf_end = (info.lBufOffset as u32).saturating_add((next - buf) as u32);
+            if buf_end > size {
+                size = buf_end;
+            }
+        }
+    }
+    size
+}
+
+#[cfg(not(test))]
 fn flush_mmio(wm: *mut WineMmio, flags: u32) -> u32 {
     let info = unsafe { &mut (*wm).info };
     let cch = info.cchBuffer;
@@ -595,8 +656,14 @@ fn flush_mmio(wm: *mut WineMmio, flags: u32) -> u32 {
             let next = info.pchNext;
             let node = unsafe { (*wm).io_proc };
             send_io_msg(node, info, MMIOM_SEEK, buf_off as isize, SEEK_SET as isize);
-            let count = (next as usize).wrapping_sub(buf as usize);
-            send_io_msg(node, info, MMIOM_WRITE, buf as isize, count as isize);
+            let count = (next as usize).saturating_sub(buf as usize);
+            let wrote = send_io_msg(node, info, MMIOM_WRITE, buf as isize, count as isize);
+            if fcc == FOURCC_DOS && wrote > 0 && buf_off >= 0 {
+                let end = (buf_off as u32).saturating_add(wrote as u32);
+                if end > unsafe { (*wm).file_size } {
+                    unsafe { (*wm).file_size = end };
+                }
+            }
         }
         if (flags & MMIO_EMPTYBUF) != 0 {
             let buf = info.pchBuffer;
@@ -923,8 +990,8 @@ pub unsafe extern "system" fn mmioRead(hmmio: *mut c_void, pch: *mut u8, mut cch
     }
     let next = unsafe { (*wm).info.pchNext };
     let end_r = unsafe { (*wm).info.pchEndRead };
-    if next != end_r {
-        let avail = (end_r as usize).wrapping_sub(next as usize) as i32;
+    if (next as usize) < (end_r as usize) {
+        let avail = (end_r as usize - next as usize) as i32;
         let take = if avail > cch || avail < 0 { cch } else { avail };
         if take > 0 {
             unsafe {
@@ -976,7 +1043,11 @@ pub unsafe extern "system" fn mmioWrite(hmmio: *mut c_void, pch: *const u8, mut 
     if buf_len <= 0 {
         let node = unsafe { (*wm).io_proc };
         let wrote = send_io_msg(node, unsafe { &mut (*wm).info }, MMIOM_WRITE, pch as isize, cch as isize) as i32;
-        unsafe { (*wm).info.lBufOffset = (*wm).info.lDiskOffset };
+        let disk_off = unsafe { (*wm).info.lDiskOffset };
+        unsafe { (*wm).info.lBufOffset = disk_off };
+        if fcc == FOURCC_DOS && wrote > 0 && disk_off >= 0 && (disk_off as u32) > unsafe { (*wm).file_size } {
+            unsafe { (*wm).file_size = disk_off as u32 };
+        }
         return wrote;
     }
     let mut src = pch;
@@ -984,17 +1055,25 @@ pub unsafe extern "system" fn mmioWrite(hmmio: *mut c_void, pch: *const u8, mut 
     while cch > 0 {
         let next = unsafe { (*wm).info.pchNext };
         let end_w = unsafe { (*wm).info.pchEndWrite };
-        if next != end_w {
-            let avail = (end_w as usize).wrapping_sub(next as usize) as i32;
+        if (next as usize) < (end_w as usize) {
+            let avail = (end_w as usize - next as usize) as i32;
             let take = if avail > cch || avail < 0 { cch } else { avail };
             if take <= 0 {
                 break;
             }
             unsafe {
                 copy_bytes(next, src, take as usize);
-                (*wm).info.pchNext = next.wrapping_add(take as usize);
+                let new_next = next.wrapping_add(take as usize);
+                (*wm).info.pchNext = new_next;
                 let f = (*wm).info.dwFlags;
                 (*wm).info.dwFlags = f | MMIO_DIRTY;
+                if fcc == FOURCC_DOS && (*wm).info.lBufOffset >= 0 {
+                    let buf_end = ((*wm).info.lBufOffset as u32)
+                        .saturating_add((new_next as usize).saturating_sub((*wm).info.pchBuffer as usize) as u32);
+                    if buf_end > (*wm).file_size {
+                        (*wm).file_size = buf_end;
+                    }
+                }
             }
             src = src.wrapping_add(take as usize);
             cch -= take;
@@ -1045,7 +1124,7 @@ pub extern "system" fn mmioSeek(hmmio: *mut c_void, l_offset: i32, origin: i32) 
                 }
                 cch.wrapping_sub(l_offset)
             }
-            FOURCC_DOS => (unsafe { (*wm).file_size } as i32).wrapping_sub(l_offset),
+            FOURCC_DOS => (effective_dos_file_size(wm) as i32).wrapping_sub(l_offset),
             _ => {
                 let node = unsafe { (*wm).io_proc };
                 send_io_msg(node, unsafe { &mut (*wm).info }, MMIOM_SEEK, l_offset as isize, SEEK_END as isize) as i32
@@ -1054,7 +1133,7 @@ pub extern "system" fn mmioSeek(hmmio: *mut c_void, l_offset: i32, origin: i32) 
         _ => return -1,
     };
     let cch = unsafe { (*wm).info.cchBuffer };
-    let fsize = unsafe { (*wm).file_size } as i32;
+    let fsize = effective_dos_file_size(wm) as i32;
     let loaded = unsafe { (*wm).buffer_loaded };
     let out_of_buf = cch > 0
         && (target < buf_off
@@ -1108,19 +1187,11 @@ pub unsafe extern "system" fn mmioSetInfo(hmmio: *mut c_void, info: *const MMIOI
         return MMSYSERR_INVALPARAM;
     }
     let new_info = unsafe { ptr::read_unaligned(info) };
-    let buf = unsafe { (*wm).info.pchBuffer as usize };
-    let cch = unsafe { (*wm).info.cchBuffer };
-    if cch >= 0 {
-        let end = buf.wrapping_add(cch as usize);
-        let next = new_info.pchNext as usize;
-        let er = new_info.pchEndRead as usize;
-        let ew = new_info.pchEndWrite as usize;
-        if next < buf || next > end || er < buf || er > end || ew < buf || ew > end {
-            return MMSYSERR_INVALPARAM;
-        }
+    let cur = unsafe { &mut (*wm).info };
+    match apply_mmio_set_info(cur, &new_info) {
+        Ok(()) => MMSYSERR_NOERROR,
+        Err(e) => e,
     }
-    unsafe { (*wm).info = new_info };
-    MMSYSERR_NOERROR
 }
 
 #[cfg(not(test))]
@@ -1171,16 +1242,28 @@ pub unsafe extern "system" fn mmioAdvance(
     if !info.is_null() {
         let mut ext = unsafe { ptr::read_unaligned(info) };
         if flags == MMIO_WRITE && (ext.dwFlags & MMIO_DIRTY) != 0 {
+            let pbuf = ext.pchBuffer as usize;
+            let pnext = ext.pchNext as usize;
+            let pend = ext.pchEndWrite as usize;
+            if ext.pchBuffer.is_null() || pnext < pbuf || pnext > pend {
+                return MMSYSERR_INVALPARAM;
+            }
             let node = unsafe { (*wm).io_proc };
             send_io_msg(node, unsafe { &mut (*wm).info }, MMIOM_SEEK, ext.lBufOffset as isize, SEEK_SET as isize);
-            let cnt = (ext.pchNext as usize).wrapping_sub(ext.pchBuffer as usize);
-            send_io_msg(node, unsafe { &mut (*wm).info }, MMIOM_WRITE, ext.pchBuffer as isize, cnt as isize);
+            let cnt = pnext - pbuf;
+            let wrote = send_io_msg(node, unsafe { &mut (*wm).info }, MMIOM_WRITE, ext.pchBuffer as isize, cnt as isize);
+            if ext.fccIOProc == FOURCC_DOS && wrote > 0 && ext.lBufOffset >= 0 {
+                let end = (ext.lBufOffset as u32).saturating_add(wrote as u32);
+                if end > unsafe { (*wm).file_size } {
+                    unsafe { (*wm).file_size = end };
+                }
+            }
             ext.dwFlags &= !MMIO_DIRTY;
         }
-        if ext.fccIOProc == FOURCC_DOS {
+        if ext.fccIOProc == FOURCC_DOS && (ext.pchNext as usize) >= (ext.pchBuffer as usize) {
             let cur_end = ext
                 .lBufOffset
-                .wrapping_add((ext.pchNext as usize).wrapping_sub(ext.pchBuffer as usize) as i32);
+                .wrapping_add((ext.pchNext as usize - ext.pchBuffer as usize) as i32);
             if cur_end > 0 && (cur_end as u32) > unsafe { (*wm).file_size } {
                 unsafe { (*wm).file_size = cur_end as u32 };
             }
@@ -1297,12 +1380,15 @@ pub unsafe extern "system" fn mmioDescend(
     let mut old_pos = old_pos_i as u32;
     let saved_pos = old_pos_i;
 
-    if !parent.is_null() {
+    let parent_bounds = if !parent.is_null() {
         let p = unsafe { ptr::read_unaligned(parent) };
         if !chunk_in_parent(old_pos, p.dwDataOffset, p.cksize) {
             return MMIOERR_CHUNKNOTFOUND;
         }
-    }
+        Some((p.dwDataOffset, p.cksize))
+    } else {
+        None
+    };
 
     let req = unsafe { ptr::read_unaligned(lpck) };
     let mut srch_ckid = 0u32;
@@ -1321,6 +1407,10 @@ pub unsafe extern "system" fn mmioDescend(
 
     let mut hdr = [0u8; 12];
     loop {
+        let Some(data_off) = descend_step_allowed(old_pos, parent_bounds) else {
+            let _ = mmioSeek(hmmio, saved_pos, SEEK_SET);
+            return MMIOERR_CHUNKNOTFOUND;
+        };
         unsafe { zero_bytes(hdr.as_mut_ptr(), 12) };
         let got = unsafe { mmioRead(hmmio, hdr.as_mut_ptr(), 12) };
         if got < 8 {
@@ -1333,10 +1423,6 @@ pub unsafe extern "system" fn mmioDescend(
             u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]])
         } else {
             0
-        };
-        let Some(data_off) = old_pos.checked_add(8) else {
-            let _ = mmioSeek(hmmio, saved_pos, SEEK_SET);
-            return MMIOERR_CHUNKNOTFOUND;
         };
 
         let id_ok = srch_ckid == 0 || srch_ckid == ckid;
@@ -1398,9 +1484,12 @@ pub unsafe extern "system" fn mmioAscend(
                     let zero = [0u8; 1];
                     let _ = unsafe { mmioWrite(hmmio, zero.as_ptr(), 1) };
                 }
-                let _ = mmioSeek(hmmio, ck.dwDataOffset.wrapping_sub(4) as i32, SEEK_SET);
-                let sz_bytes = new_size.to_le_bytes();
-                let _ = unsafe { mmioWrite(hmmio, sz_bytes.as_ptr(), 4) };
+                if ck.dwDataOffset >= 4
+                    && mmioSeek(hmmio, (ck.dwDataOffset - 4) as i32, SEEK_SET) >= 0
+                {
+                    let sz_bytes = new_size.to_le_bytes();
+                    let _ = unsafe { mmioWrite(hmmio, sz_bytes.as_ptr(), 4) };
+                }
             } else if (ck.cksize & 1) != 0 && (cur as u32) == ck.dwDataOffset.wrapping_add(ck.cksize) {
                 let zero = [0u8; 1];
                 let _ = unsafe { mmioWrite(hmmio, zero.as_ptr(), 1) };

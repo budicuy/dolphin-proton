@@ -57,6 +57,8 @@ struct DriverList {
 unsafe impl Sync for DriverList {}
 
 #[cfg(not(test))]
+static DRIVER_MOD_LOCK: SrwLock = SrwLock::new();
+#[cfg(not(test))]
 static DRIVER_LOCK: SrwLock = SrwLock::new();
 #[cfg(not(test))]
 static DRIVER_LIST: SyncCell<DriverList> = SyncCell::new(DriverList {
@@ -113,10 +115,9 @@ fn lookup_driver(hdrv: *mut c_void) -> Option<(DriverProc, usize, *mut c_void, u
 }
 
 #[cfg(not(test))]
-fn count_module_refs(hmod: *mut c_void) -> (usize, *mut WineDriver) {
+fn count_module_refs_locked(hmod: *mut c_void) -> (usize, *mut WineDriver) {
     let mut count = 0usize;
     let mut first: *mut WineDriver = ptr::null_mut();
-    DRIVER_LOCK.lock();
     let mut cur = unsafe { (*DRIVER_LIST.get()).head };
     while !cur.is_null() {
         if unsafe { (*cur).module } == hmod {
@@ -127,8 +128,38 @@ fn count_module_refs(hmod: *mut c_void) -> (usize, *mut WineDriver) {
         }
         cur = unsafe { (*cur).next };
     }
-    DRIVER_LOCK.unlock();
     (count, first)
+}
+
+#[cfg(not(test))]
+fn count_module_refs(hmod: *mut c_void) -> (usize, *mut WineDriver) {
+    DRIVER_LOCK.lock();
+    let res = count_module_refs_locked(hmod);
+    DRIVER_LOCK.unlock();
+    res
+}
+
+#[cfg(not(test))]
+fn unlink_driver_locked(drv: *mut WineDriver) -> bool {
+    if find_driver_locked(drv as *mut c_void).is_none() {
+        return false;
+    }
+    let list = unsafe { &mut *DRIVER_LIST.get() };
+    let prev = unsafe { (*drv).prev };
+    let next = unsafe { (*drv).next };
+    if !prev.is_null() {
+        unsafe { (*prev).next = next };
+    } else {
+        list.head = next;
+    }
+    if !next.is_null() {
+        unsafe { (*next).prev = prev };
+    }
+    unsafe {
+        (*drv).prev = ptr::null_mut();
+        (*drv).next = ptr::null_mut();
+    }
+    true
 }
 
 #[cfg(not(test))]
@@ -222,26 +253,50 @@ unsafe fn add_driver_to_list(drv: *mut WineDriver, param1: isize, param2: isize)
 }
 
 #[cfg(not(test))]
-unsafe fn remove_driver_from_list(drv: *mut WineDriver) {
-    let (hmod, proc_fn, driver_id) = unsafe { ((*drv).module, (*drv).proc_fn, (*drv).driver_id) };
-    let (refs, _) = count_module_refs(hmod);
-    if refs == 1 {
-        let _ = unsafe { proc_fn(driver_id, drv as *mut c_void, DRV_DISABLE, 0, 0) };
-        let _ = unsafe { proc_fn(driver_id, drv as *mut c_void, DRV_FREE, 0, 0) };
-    }
+unsafe fn close_driver_locked(
+    hdrvr: *mut c_void,
+    lparam1: isize,
+    lparam2: isize,
+) -> isize {
+    let drv = hdrvr as *mut WineDriver;
     DRIVER_LOCK.lock();
-    let list = unsafe { &mut *DRIVER_LIST.get() };
-    let prev = unsafe { (*drv).prev };
-    let next = unsafe { (*drv).next };
-    if !prev.is_null() {
-        unsafe { (*prev).next = next };
+    if !unlink_driver_locked(drv) {
+        DRIVER_LOCK.unlock();
+        return 0;
+    }
+    let (proc_fn, driver_id, hmod) = unsafe { ((*drv).proc_fn, (*drv).driver_id, (*drv).module) };
+    let (rem_refs, first) = count_module_refs_locked(hmod);
+    let session_drv = if rem_refs == 1
+        && !first.is_null()
+        && unsafe { ((*first).flags & WINE_GDF_SESSION) != 0 }
+        && unlink_driver_locked(first)
+    {
+        first
     } else {
-        list.head = next;
-    }
-    if !next.is_null() {
-        unsafe { (*next).prev = prev };
-    }
+        ptr::null_mut()
+    };
+    let unload_mod = rem_refs == 0;
     DRIVER_LOCK.unlock();
+
+    let _ = unsafe { proc_fn(driver_id, hdrvr, DRV_CLOSE, lparam1, lparam2) };
+    if !session_drv.is_null() {
+        let (p0, id0, m0) = unsafe { ((*session_drv).proc_fn, (*session_drv).driver_id, (*session_drv).module) };
+        let _ = unsafe { p0(id0, session_drv as *mut c_void, DRV_CLOSE, 0, 0) };
+        let _ = unsafe { p0(id0, session_drv as *mut c_void, DRV_DISABLE, 0, 0) };
+        let _ = unsafe { p0(id0, session_drv as *mut c_void, DRV_FREE, 0, 0) };
+        unsafe {
+            FreeLibrary(m0);
+            heap_free(session_drv as *mut u8);
+        }
+    } else if unload_mod {
+        let _ = unsafe { proc_fn(driver_id, hdrvr, DRV_DISABLE, 0, 0) };
+        let _ = unsafe { proc_fn(driver_id, hdrvr, DRV_FREE, 0, 0) };
+    }
+    unsafe {
+        FreeLibrary(hmod);
+        heap_free(drv as *mut u8);
+    }
+    1
 }
 
 #[cfg(not(test))]
@@ -295,9 +350,11 @@ unsafe fn try_open_driver32(fn_buf: *mut u16, lparam2: isize) -> *mut WineDriver
         (*drv).driver_id = 0;
     }
 
+    DRIVER_MOD_LOCK.lock();
     let (refs, _) = count_module_refs(hmod);
     if refs == 0 && lparam2 != 0 {
         if !unsafe { add_driver_to_list(drv, arg as isize, 0) } {
+            DRIVER_MOD_LOCK.unlock();
             unsafe {
                 FreeLibrary(hmod);
                 heap_free(drv as *mut u8);
@@ -307,15 +364,15 @@ unsafe fn try_open_driver32(fn_buf: *mut u16, lparam2: isize) -> *mut WineDriver
         unsafe { (*drv).flags |= WINE_GDF_SESSION };
         let drv2 = unsafe { heap_alloc_zero(size_of::<WineDriver>()) as *mut WineDriver };
         if drv2.is_null() {
-            unsafe { CloseDriver(drv as *mut c_void, 0, 0) };
+            let _ = unsafe { close_driver_locked(drv as *mut c_void, 0, 0) };
+            DRIVER_MOD_LOCK.unlock();
             return ptr::null_mut();
         }
         let hmod2 = unsafe { LoadLibraryW(fn_buf) };
         if hmod2.is_null() {
-            unsafe {
-                heap_free(drv2 as *mut u8);
-                CloseDriver(drv as *mut c_void, 0, 0);
-            }
+            unsafe { heap_free(drv2 as *mut u8) };
+            let _ = unsafe { close_driver_locked(drv as *mut c_void, 0, 0) };
+            DRIVER_MOD_LOCK.unlock();
             return ptr::null_mut();
         }
         unsafe {
@@ -328,14 +385,18 @@ unsafe fn try_open_driver32(fn_buf: *mut u16, lparam2: isize) -> *mut WineDriver
             unsafe {
                 FreeLibrary(hmod2);
                 heap_free(drv2 as *mut u8);
-                CloseDriver(drv as *mut c_void, 0, 0);
             }
+            let _ = unsafe { close_driver_locked(drv as *mut c_void, 0, 0) };
+            DRIVER_MOD_LOCK.unlock();
             return ptr::null_mut();
         }
+        DRIVER_MOD_LOCK.unlock();
         return drv2;
     }
 
-    if !unsafe { add_driver_to_list(drv, arg as isize, lparam2) } {
+    let ok = unsafe { add_driver_to_list(drv, arg as isize, lparam2) };
+    DRIVER_MOD_LOCK.unlock();
+    if !ok {
         unsafe {
             FreeLibrary(hmod);
             heap_free(drv as *mut u8);
@@ -399,28 +460,10 @@ pub unsafe extern "system" fn CloseDriver(
     lparam1: isize,
     lparam2: isize,
 ) -> isize {
-    let Some((proc_fn, driver_id, hmod, _flags)) = lookup_driver(hdrvr) else {
-        return 0;
-    };
-    let drv = hdrvr as *mut WineDriver;
-    let _ = unsafe { proc_fn(driver_id, hdrvr, DRV_CLOSE, lparam1, lparam2) };
-    unsafe { remove_driver_from_list(drv) };
-
-    let (refs, first) = count_module_refs(hmod);
-    if refs == 1 && !first.is_null() && unsafe { (*first).flags & WINE_GDF_SESSION } != 0 {
-        let (p0, id0, m0) = unsafe { ((*first).proc_fn, (*first).driver_id, (*first).module) };
-        let _ = unsafe { p0(id0, first as *mut c_void, DRV_CLOSE, 0, 0) };
-        unsafe {
-            remove_driver_from_list(first);
-            FreeLibrary(m0);
-            heap_free(first as *mut u8);
-        }
-    }
-    unsafe {
-        FreeLibrary(hmod);
-        heap_free(drv as *mut u8);
-    }
-    1
+    DRIVER_MOD_LOCK.lock();
+    let ret = unsafe { close_driver_locked(hdrvr, lparam1, lparam2) };
+    DRIVER_MOD_LOCK.unlock();
+    ret
 }
 
 #[cfg(not(test))]

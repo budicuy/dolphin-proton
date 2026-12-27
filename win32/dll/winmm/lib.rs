@@ -1314,4 +1314,136 @@ mod tests {
         assert_eq!(waveform::decompose_hwave(hm), Some((0x3F, false, 2)));
         assert_eq!(waveform::decompose_hwave(0), None);
     }
+
+    #[test]
+    fn play_sound_flag_classification() {
+        use waveform::{
+            SND_ALIAS_ID, SND_FILENAME, SND_MEMORY, SND_RESOURCE, play_sound_is_memory,
+            play_sound_is_string,
+        };
+        // SND_RESOURCE includes the SND_MEMORY bit (0x0004).
+        assert!(!play_sound_is_memory(SND_RESOURCE));
+        assert!(play_sound_is_string(SND_RESOURCE, 0x0020_0000));
+        assert!(!play_sound_is_string(SND_RESOURCE, 101));
+
+        assert!(play_sound_is_memory(SND_MEMORY));
+        assert!(!play_sound_is_string(SND_MEMORY, 0x0020_0000));
+
+        assert!(!play_sound_is_memory(SND_ALIAS_ID));
+        assert!(!play_sound_is_string(SND_ALIAS_ID, 0x0020_0000));
+
+        assert!(!play_sound_is_memory(SND_FILENAME));
+        assert!(play_sound_is_string(SND_FILENAME, 0x0020_0000));
+        assert!(play_sound_is_string(0, 0x0020_0000));
+        assert!(!play_sound_is_string(0, 0x0000_0001));
+    }
+
+    #[test]
+    fn wave_format_size_validation_and_pcm() {
+        // WAVE_FORMAT_PCM reads only 16-byte PCMWAVEFORMAT regardless of cbSize bytes.
+        assert_eq!(waveform::copy_wave_format_len(waveform::WAVE_FORMAT_PCM, 0), Some(16));
+        assert_eq!(waveform::copy_wave_format_len(waveform::WAVE_FORMAT_PCM, 0xBEEF), Some(16));
+        // Non-PCM formats read 18 + cbSize up to MAX_WAVE_FORMAT_BYTES.
+        assert_eq!(waveform::copy_wave_format_len(3, 0), Some(18)); // IEEE_FLOAT
+        assert_eq!(waveform::copy_wave_format_len(0xFFFE, 22), Some(40)); // WAVEFORMATEXTENSIBLE
+        assert_eq!(waveform::copy_wave_format_len(3, (waveform::MAX_WAVE_FORMAT_BYTES - 18) as u16), Some(waveform::MAX_WAVE_FORMAT_BYTES));
+        assert_eq!(waveform::copy_wave_format_len(3, (waveform::MAX_WAVE_FORMAT_BYTES - 17) as u16), None);
+        assert_eq!(waveform::copy_wave_format_len(3, u16::MAX), None);
+    }
+
+    #[test]
+    fn mmio_descend_parent_boundary_check() {
+        // Parent payload covers [12, 32).
+        assert_eq!(mmio::descend_step_allowed(12, Some((12, 20))), Some(20));
+        assert_eq!(mmio::descend_step_allowed(24, Some((12, 20))), Some(32));
+        // 8-byte header starting at 25 would end at 33 > 32 -> rejected.
+        assert_eq!(mmio::descend_step_allowed(25, Some((12, 20))), None);
+        assert_eq!(mmio::descend_step_allowed(32, Some((12, 20))), None);
+        assert_eq!(mmio::descend_step_allowed(11, Some((12, 20))), None);
+        // No parent: only u32 overflow is rejected.
+        assert_eq!(mmio::descend_step_allowed(100, None), Some(108));
+        assert_eq!(mmio::descend_step_allowed(u32::MAX - 7, None), None);
+    }
+
+    #[test]
+    fn mmio_set_info_mutable_field_filter() {
+        let mut buf = [0u8; 64];
+        let base = buf.as_mut_ptr();
+        let mut cur = MMIOINFO {
+            dwFlags: mmio::MMIO_ALLOCBUF | mmio::MMIO_READWRITE,
+            fccIOProc: mmio::FOURCC_DOS,
+            pIOProc: 0x1111,
+            wErrorRet: 0,
+            hTask: 0x2222,
+            cchBuffer: 64,
+            pchBuffer: base,
+            pchNext: base,
+            pchEndRead: base,
+            pchEndWrite: base.wrapping_add(64),
+            lBufOffset: 10,
+            lDiskOffset: 20,
+            adwInfo: [1, 2, 3],
+            dwReserved1: 0xAA,
+            dwReserved2: 0xBB,
+            hmmio: 0x3333 as *mut c_void,
+        };
+        let mut incoming = cur;
+        incoming.dwFlags = mmio::MMIO_DIRTY; // drops MMIO_ALLOCBUF and MMIO_READWRITE
+        incoming.fccIOProc = mmio::FOURCC_MEM;
+        incoming.pIOProc = 0x9999;
+        incoming.hTask = 0x8888;
+        incoming.cchBuffer = 128;
+        incoming.pchBuffer = base.wrapping_add(8);
+        incoming.pchNext = base.wrapping_add(16);
+        incoming.pchEndRead = base.wrapping_add(32);
+        incoming.pchEndWrite = base.wrapping_add(48);
+        incoming.lBufOffset = 999;
+        incoming.lDiskOffset = 888;
+        incoming.adwInfo = [7, 8, 9];
+        incoming.wErrorRet = 42;
+        incoming.dwReserved1 = 0xCC;
+        incoming.dwReserved2 = 0xDD;
+        incoming.hmmio = 0x7777 as *mut c_void;
+
+        assert_eq!(mmio::apply_mmio_set_info(&mut cur, &incoming), Ok(()));
+        // Immutable fields preserved
+        let dw_flags = cur.dwFlags;
+        let fcc = cur.fccIOProc;
+        let proc_fn = cur.pIOProc;
+        let htask = cur.hTask;
+        let cch = cur.cchBuffer;
+        let pch_buf = cur.pchBuffer;
+        let bo = cur.lBufOffset;
+        let doff = cur.lDiskOffset;
+        let r1 = cur.dwReserved1;
+        let r2 = cur.dwReserved2;
+        let hmmio = cur.hmmio;
+        assert_eq!(dw_flags, mmio::MMIO_ALLOCBUF | mmio::MMIO_READWRITE | mmio::MMIO_DIRTY);
+        assert_eq!(fcc, mmio::FOURCC_DOS);
+        assert_eq!(proc_fn, 0x1111);
+        assert_eq!(htask, 0x2222);
+        assert_eq!(cch, 64);
+        assert_eq!(pch_buf, base);
+        assert_eq!(bo, 10);
+        assert_eq!(doff, 20);
+        assert_eq!(r1, 0xAA);
+        assert_eq!(r2, 0xBB);
+        assert_eq!(hmmio, 0x3333 as *mut c_void);
+        // Mutable fields updated
+        let next = cur.pchNext;
+        let er = cur.pchEndRead;
+        let ew = cur.pchEndWrite;
+        let adw = cur.adwInfo;
+        let werr = cur.wErrorRet;
+        assert_eq!(next, base.wrapping_add(16));
+        assert_eq!(er, base.wrapping_add(32));
+        assert_eq!(ew, base.wrapping_add(48));
+        assert_eq!(adw, [7, 8, 9]);
+        assert_eq!(werr, 42);
+
+        // Out-of-bounds pointer rejected without modifying cur
+        let mut bad = cur;
+        bad.pchNext = base.wrapping_add(65);
+        assert_eq!(mmio::apply_mmio_set_info(&mut cur, &bad), Err(MMSYSERR_INVALPARAM));
+    }
 }

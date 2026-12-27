@@ -1,6 +1,7 @@
 //! Waveform (`waveOut*`, `waveIn*`), mixer (`mixer*`), and `PlaySound*` / `sndPlaySound*`
-//! subsystem for `winmm.dll`, backed by MMDevice/WASAPI COM (`CoCreateInstance` on
-//! `CLSID_MMDeviceEnumerator`).
+//! subsystem for `winmm.dll`, backed by a dedicated MTA COM pump thread owning all live
+//! MMDevice/WASAPI interfaces (`IMMDeviceEnumerator`, `IAudioClient`, `IAudioRenderClient`,
+//! `IAudioCaptureClient`, `IAudioClock`, `ISimpleAudioVolume`).
 
 #[cfg(not(test))]
 use core::ffi::c_void;
@@ -9,28 +10,33 @@ use core::mem::size_of;
 #[cfg(not(test))]
 use core::ptr;
 #[cfg(not(test))]
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 #[cfg(not(test))]
 use crate::{
     CALLBACK_TYPEMASK, CP_ACP, CloseHandle, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    CoUninitialize, CreateEventW, CreateThread, FindResourceW, FreeLibrary,
-    FreeLibraryAndExitThread, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GetModuleHandleExW,
-    GetProfileStringW, GUID, INFINITE, LoadResource, LockResource, MAXPNAMELEN, MIXERCAPSA,
-    MIXERCAPSW, MIXERCONTROLA, MIXERCONTROLDETAILS, MIXERCONTROLW, MIXERLINEA, MIXERLINECONTROLSA,
-    MIXERLINECONTROLSW, MIXERLINEW, MIXERR_INVALCONTROL, MIXERR_INVALLINE, MMCKINFO, MMIOINFO,
-    MMTIME, MMSYSERR_ALLOCATED, MMSYSERR_BADDEVICEID, MMSYSERR_BADERRNUM, MMSYSERR_ERROR,
-    MMSYSERR_INVALFLAG, MMSYSERR_INVALHANDLE, MMSYSERR_INVALPARAM, MMSYSERR_NOERROR,
-    MMSYSERR_NODRIVER, MMSYSERR_NOMEM, MMSYSERR_NOTSUPPORTED, PROPERTYKEY, PROPVARIANT,
-    PropVariantClear, SearchPathW, SizeofResource, Sleep, SrwLock, SyncCell, TIME_BYTES, TIME_MS,
+    CoUninitialize, CondVar, CreateEventW, CreateThread, FindResourceW, FreeLibrary,
+    FreeLibraryAndExitThread, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GetCurrentThreadId,
+    GetModuleHandleExW, GetProfileStringW, GUID, INFINITE, LoadResource, LockResource,
+    MAXPNAMELEN, MIXERCAPSA, MIXERCAPSW, MIXERCONTROLA, MIXERCONTROLDETAILS, MIXERCONTROLW,
+    MIXERLINEA, MIXERLINECONTROLSA, MIXERLINECONTROLSW, MIXERLINEW, MIXERR_INVALCONTROL,
+    MIXERR_INVALLINE, MMCKINFO, MMIOINFO, MMTIME, MMSYSERR_ALLOCATED, MMSYSERR_BADDEVICEID,
+    MMSYSERR_BADERRNUM, MMSYSERR_ERROR, MMSYSERR_INVALFLAG, MMSYSERR_INVALHANDLE,
+    MMSYSERR_INVALPARAM, MMSYSERR_NOERROR, MMSYSERR_NODRIVER, MMSYSERR_NOMEM,
+    MMSYSERR_NOTSUPPORTED, PROPERTYKEY, PROPVARIANT, PropVariantClear, SearchPathW, SetEvent,
+    SizeofResource, SleepConditionVariableSRW, SrwLock, SyncCell, TIME_BYTES, TIME_MS,
     TIME_SAMPLES, WAVEFORMATEX, WAVEHDR, WAVEINCAPSA, WAVEINCAPSW, WAVEOUTCAPSA, WAVEOUTCAPSW,
     WAVERR_BADFORMAT, WAVERR_STILLPLAYING, WAVERR_UNPREPARED, WaitForSingleObject,
-    WideCharToMultiByte, acp_to_wide_alloc, copy_ascii_to_cstr, copy_ascii_to_wstr, copy_bytes,
-    copy_wstr_trunc, driver::DriverCallback, heap_alloc_zero, heap_free, mmio,
+    WakeConditionVariable, WideCharToMultiByte, acp_to_wide_alloc, copy_ascii_to_cstr,
+    copy_ascii_to_wstr, copy_bytes, copy_wstr_trunc, driver::DriverCallback, heap_alloc_zero,
+    heap_free, mmio, zero_bytes,
 };
 
 pub const WAVE_MAPPER: u32 = u32::MAX;
+pub const WAVE_FORMAT_PCM: u16 = 1;
 pub const WAVE_FORMAT_QUERY: u32 = 0x0001;
+pub const MAX_WAVE_FORMAT_BYTES: usize = 4096;
+
 pub const WHDR_DONE: u32 = 0x0001;
 pub const WHDR_PREPARED: u32 = 0x0002;
 pub const WHDR_INQUEUE: u32 = 0x0010;
@@ -41,6 +47,44 @@ pub const WOM_DONE: u32 = 0x3BD;
 pub const WIM_OPEN: u32 = 0x3BE;
 pub const WIM_CLOSE: u32 = 0x3BF;
 pub const WIM_DATA: u32 = 0x3C0;
+
+pub const SND_ASYNC: u32 = 0x0001;
+pub const SND_NODEFAULT: u32 = 0x0002;
+pub const SND_MEMORY: u32 = 0x0004;
+pub const SND_LOOP: u32 = 0x0008;
+pub const SND_NOSTOP: u32 = 0x0010;
+pub const SND_ALIAS: u32 = 0x0001_0000;
+pub const SND_ALIAS_ID: u32 = 0x0011_0000;
+pub const SND_FILENAME: u32 = 0x0002_0000;
+pub const SND_RESOURCE: u32 = 0x0004_0004;
+
+/// Returns how many bytes to read from a caller's `WAVEFORMATEX`/`PCMWAVEFORMAT` pointer.
+/// For `WAVE_FORMAT_PCM`, only the 16-byte `PCMWAVEFORMAT` prefix is read (never `cbSize`).
+/// For non-PCM formats, validates `18 + cbSize <= MAX_WAVE_FORMAT_BYTES`.
+#[inline]
+pub fn copy_wave_format_len(w_format_tag: u16, cb_size: u16) -> Option<usize> {
+    if w_format_tag == WAVE_FORMAT_PCM {
+        return Some(16);
+    }
+    let total = 18usize.checked_add(cb_size as usize)?;
+    if total > MAX_WAVE_FORMAT_BYTES {
+        return None;
+    }
+    Some(total)
+}
+
+/// Returns `true` only for `SND_MEMORY` without `SND_RESOURCE` (since `SND_RESOURCE`
+/// includes the `SND_MEMORY` bit `0x0004`).
+#[inline]
+pub fn play_sound_is_memory(flags: u32) -> bool {
+    (flags & SND_RESOURCE) != SND_RESOURCE && (flags & SND_MEMORY) != 0
+}
+
+/// Returns `true` when `psz_sound` should be treated as a C/UTF-16 string pointer.
+#[inline]
+pub fn play_sound_is_string(flags: u32, psz_sound: usize) -> bool {
+    !play_sound_is_memory(flags) && (flags & SND_ALIAS_ID) == 0 && psz_sound >= 0x10000
+}
 
 #[inline]
 pub fn volume_word_to_f32(word: u16) -> f32 {
@@ -112,7 +156,6 @@ const WAVECAPS_VOLUME: u32 = 0x0004;
 const WAVECAPS_LRVOLUME: u32 = 0x0008;
 #[cfg(not(test))]
 const WAVECAPS_SAMPLEACCURATE: u32 = 0x0020;
-
 #[cfg(not(test))]
 const STANDARD_FORMATS: u32 = 0x000F_FFFF;
 
@@ -207,9 +250,7 @@ impl ComGuard {
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.should_uninit {
-            unsafe {
-                CoUninitialize();
-            }
+            unsafe { CoUninitialize() };
         }
     }
 }
@@ -247,17 +288,6 @@ unsafe fn com_vtable_entry(obj: *mut c_void, slot: usize) -> *const c_void {
         let vtbl = *(obj as *const *const *const c_void);
         *vtbl.add(slot)
     }
-}
-
-#[cfg(not(test))]
-#[inline]
-unsafe fn com_addref_opt(obj: *mut c_void) -> ComPtr {
-    if !obj.is_null() {
-        let f: unsafe extern "system" fn(*mut c_void) -> u32 =
-            unsafe { core::mem::transmute(com_vtable_entry(obj, 1)) };
-        unsafe { f(obj) };
-    }
-    ComPtr(obj)
 }
 
 #[cfg(not(test))]
@@ -511,7 +541,7 @@ unsafe fn sav_set_mute(obj: *mut c_void, mute: i32, ctx: *const GUID) -> i32 {
 }
 
 // ---------------------------------------------------------------------------
-// Cached endpoint list & active stream table (heap-allocated on demand)
+// Shared endpoint cache, stream table, and dedicated MTA COM pump thread
 // ---------------------------------------------------------------------------
 
 #[cfg(not(test))]
@@ -546,6 +576,10 @@ struct WaveStream {
     frames_done: u64,
     bytes_done: u64,
     buf_frames: u32,
+    cur_hdr_off: u32,
+    queue_head: *mut WAVEHDR,
+    queue_tail: *mut WAVEHDR,
+    // Owned exclusively by the MTA pump thread while `in_use == true`:
     client: *mut c_void,
     sub: *mut c_void,
     vol_iface: *mut c_void,
@@ -561,6 +595,43 @@ struct MixerHandle {
 }
 
 #[cfg(not(test))]
+#[derive(Clone, Copy)]
+enum CmdKind {
+    Open,
+    Close,
+    Pause,
+    Restart,
+    Reset,
+    GetPos,
+    GetVol,
+    SetVol,
+    MixerApply,
+}
+
+#[cfg(not(test))]
+#[repr(C)]
+struct PumpCmd {
+    kind: CmdKind,
+    is_out: bool,
+    dev_id: u32,
+    handle: usize,
+    fmt_ptr: *const WAVEFORMATEX,
+    cb: usize,
+    cb_inst: usize,
+    flags: u32,
+    val: u32,
+    apply_vol: bool,
+    apply_mute: bool,
+    mute_val: i32,
+    out_handle: usize,
+    out_val: u32,
+    out_frames: u64,
+    result: u32,
+    done: *mut c_void,
+    next: *mut PumpCmd,
+}
+
+#[cfg(not(test))]
 struct WaveState {
     inited: bool,
     out_count: usize,
@@ -569,13 +640,18 @@ struct WaveState {
     in_devs: *mut EndpointInfo,
     streams: *mut WaveStream,
     mixers: *mut MixerHandle,
+    active_streams: usize,
+    pump_running: bool,
+    cmd_head: *mut PumpCmd,
+    cmd_tail: *mut PumpCmd,
 }
 
 #[cfg(not(test))]
-unsafe impl Sync for WaveState {}
-
-#[cfg(not(test))]
 static WAVE_LOCK: SrwLock = SrwLock::new();
+#[cfg(not(test))]
+static PUMP_CV: CondVar = CondVar::new();
+#[cfg(not(test))]
+static PUMP_TID: AtomicU32 = AtomicU32::new(0);
 #[cfg(not(test))]
 static WAVE_STATE: SyncCell<WaveState> = SyncCell::new(WaveState {
     inited: false,
@@ -585,6 +661,10 @@ static WAVE_STATE: SyncCell<WaveState> = SyncCell::new(WaveState {
     in_devs: ptr::null_mut(),
     streams: ptr::null_mut(),
     mixers: ptr::null_mut(),
+    active_streams: 0,
+    pump_running: false,
+    cmd_head: ptr::null_mut(),
+    cmd_tail: ptr::null_mut(),
 });
 
 #[cfg(not(test))]
@@ -649,9 +729,7 @@ fn enum_flow(devenum: *mut c_void, flow: u32, default_name: &[u8]) -> (*mut Endp
                             );
                         }
                     }
-                    unsafe {
-                        PropVariantClear(&mut pv);
-                    }
+                    unsafe { PropVariantClear(&mut pv) };
                 }
             }
             filled += 1;
@@ -668,7 +746,7 @@ fn enum_flow(devenum: *mut c_void, flow: u32, default_name: &[u8]) -> (*mut Endp
 #[cfg(not(test))]
 fn ensure_devices() -> bool {
     WAVE_LOCK.lock();
-    let st = unsafe { &mut *WAVE_STATE.get() };
+    let st = unsafe { &*WAVE_STATE.get() };
     if st.inited {
         WAVE_LOCK.unlock();
         return true;
@@ -715,7 +793,7 @@ fn ensure_devices() -> bool {
 }
 
 #[cfg(not(test))]
-fn open_mmdevice(is_out: bool, dev_idx: u32) -> Option<ComPtr> {
+fn open_mmdevice_on_pump(is_out: bool, dev_idx: u32) -> Option<ComPtr> {
     let mut enum_raw: *mut c_void = ptr::null_mut();
     if unsafe {
         CoCreateInstance(
@@ -780,17 +858,743 @@ fn ensure_streams_locked(st: &mut WaveState) -> bool {
 }
 
 #[cfg(not(test))]
-fn get_stream_slot(handle: usize, want_out: bool) -> Option<usize> {
+fn get_stream_slot_locked(st: &WaveState, handle: usize, want_out: bool) -> Option<usize> {
     let (_dev, is_out, slot) = decompose_hwave(handle)?;
-    if is_out != want_out || (slot as usize) >= MAX_STREAMS {
+    if is_out != want_out || (slot as usize) >= MAX_STREAMS || st.streams.is_null() {
         return None;
     }
+    let s = unsafe { &*st.streams.add(slot as usize) };
+    if s.in_use && s.handle == handle {
+        Some(slot as usize)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(test))]
+fn get_stream_slot(handle: usize, want_out: bool) -> Option<usize> {
     WAVE_LOCK.lock();
-    let st = unsafe { &*WAVE_STATE.get() };
-    let ok = !st.streams.is_null()
-        && unsafe { (*st.streams.add(slot as usize)).in_use && (*st.streams.add(slot as usize)).handle == handle };
+    let res = get_stream_slot_locked(unsafe { &*WAVE_STATE.get() }, handle, want_out);
     WAVE_LOCK.unlock();
-    if ok { Some(slot as usize) } else { None }
+    res
+}
+
+#[cfg(not(test))]
+fn pump_exec_open(cmd: &mut PumpCmd) {
+    let is_query = (cmd.flags & WAVE_FORMAT_QUERY) != 0;
+    let Some(dev) = open_mmdevice_on_pump(cmd.is_out, cmd.dev_id) else {
+        cmd.result = MMSYSERR_BADDEVICEID;
+        return;
+    };
+    let mut client_raw: *mut c_void = ptr::null_mut();
+    if unsafe {
+        dev_activate(
+            dev.as_raw(),
+            &IID_IAUDIO_CLIENT,
+            CLSCTX_INPROC_SERVER,
+            ptr::null_mut(),
+            &mut client_raw,
+        )
+    } < 0
+        || client_raw.is_null()
+    {
+        cmd.result = MMSYSERR_NODRIVER;
+        return;
+    }
+    let client = ComPtr(client_raw);
+    if is_query {
+        let mut closest: *mut WAVEFORMATEX = ptr::null_mut();
+        let hr = unsafe {
+            ac_is_format_supported(client.as_raw(), AUDCLNT_SHAREMODE_SHARED, cmd.fmt_ptr, &mut closest)
+        };
+        if !closest.is_null() {
+            unsafe { CoTaskMemFree(closest as *mut c_void) };
+        }
+        cmd.result = if hr == 0 {
+            MMSYSERR_NOERROR
+        } else {
+            WAVERR_BADFORMAT
+        };
+        return;
+    }
+
+    let sflags = AUDCLNT_STREAMFLAGS_NOPERSIST
+        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    let mut hr = unsafe {
+        ac_initialize(
+            client.as_raw(),
+            AUDCLNT_SHAREMODE_SHARED,
+            sflags,
+            AC_BUFLEN_100NS,
+            0,
+            cmd.fmt_ptr,
+            ptr::null(),
+        )
+    };
+    if hr < 0 {
+        hr = unsafe {
+            ac_initialize(
+                client.as_raw(),
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_NOPERSIST,
+                AC_BUFLEN_100NS,
+                0,
+                cmd.fmt_ptr,
+                ptr::null(),
+            )
+        };
+    }
+    if hr < 0 {
+        cmd.result = WAVERR_BADFORMAT;
+        return;
+    }
+
+    let mut buf_frames = 0u32;
+    let _ = unsafe { ac_get_buffer_size(client.as_raw(), &mut buf_frames) };
+
+    let sub_iid = if cmd.is_out {
+        &IID_IAUDIO_RENDER_CLIENT
+    } else {
+        &IID_IAUDIO_CAPTURE_CLIENT
+    };
+    let mut sub_raw: *mut c_void = ptr::null_mut();
+    if unsafe { ac_get_service(client.as_raw(), sub_iid, &mut sub_raw) } < 0 || sub_raw.is_null() {
+        cmd.result = MMSYSERR_ERROR;
+        return;
+    }
+    let sub = ComPtr(sub_raw);
+
+    let mut vol_raw: *mut c_void = ptr::null_mut();
+    let _ = unsafe { ac_get_service(client.as_raw(), &IID_ISIMPLE_AUDIO_VOLUME, &mut vol_raw) };
+    let mut clk_raw: *mut c_void = ptr::null_mut();
+    let _ = unsafe { ac_get_service(client.as_raw(), &IID_IAUDIO_CLOCK, &mut clk_raw) };
+
+    if cmd.is_out {
+        let _ = unsafe { ac_start(client.as_raw()) };
+    }
+
+    let base_fmt = unsafe { ptr::read_unaligned(cmd.fmt_ptr) };
+
+    WAVE_LOCK.lock();
+    let st = unsafe { &mut *WAVE_STATE.get() };
+    if !ensure_streams_locked(st) {
+        WAVE_LOCK.unlock();
+        unsafe {
+            com_release(clk_raw);
+            com_release(vol_raw);
+        }
+        cmd.result = MMSYSERR_NOMEM;
+        return;
+    }
+    let mut slot = MAX_STREAMS;
+    let mut i = 0usize;
+    while i < MAX_STREAMS {
+        if !unsafe { (*st.streams.add(i)).in_use } {
+            slot = i;
+            break;
+        }
+        i += 1;
+    }
+    if slot == MAX_STREAMS {
+        WAVE_LOCK.unlock();
+        unsafe {
+            com_release(clk_raw);
+            com_release(vol_raw);
+        }
+        cmd.result = MMSYSERR_ALLOCATED;
+        return;
+    }
+    let dev_byte = if cmd.dev_id == WAVE_MAPPER || cmd.dev_id == 0xFFFF {
+        0x3Fu8
+    } else {
+        (cmd.dev_id as u8) & 0x3F
+    };
+    let h = make_hwave(dev_byte, cmd.is_out, slot as u8);
+    unsafe {
+        *st.streams.add(slot) = WaveStream {
+            in_use: true,
+            is_out: cmd.is_out,
+            dev_idx: dev_byte,
+            paused: !cmd.is_out,
+            handle: h,
+            fmt: base_fmt,
+            callback: cmd.cb,
+            cb_inst: cmd.cb_inst,
+            cb_flags: cmd.flags,
+            volume: 0xFFFF_FFFF,
+            frames_done: 0,
+            bytes_done: 0,
+            buf_frames,
+            cur_hdr_off: 0,
+            queue_head: ptr::null_mut(),
+            queue_tail: ptr::null_mut(),
+            client: client.into_raw(),
+            sub: sub.into_raw(),
+            vol_iface: vol_raw,
+            clock_iface: clk_raw,
+        };
+    }
+    st.active_streams += 1;
+    WAVE_LOCK.unlock();
+
+    cmd.out_handle = h;
+    cmd.result = MMSYSERR_NOERROR;
+}
+
+#[cfg(not(test))]
+fn drain_reset_callbacks(mut head: *mut WAVEHDR, cb: usize, cb_flags: u32, handle: usize, inst: usize, msg: u32) {
+    while !head.is_null() {
+        let mut hdr = unsafe { ptr::read_unaligned(head) };
+        let next = hdr.lpNext;
+        hdr.lpNext = ptr::null_mut();
+        hdr.dwFlags &= !WHDR_INQUEUE;
+        hdr.dwFlags |= WHDR_DONE;
+        unsafe { ptr::write_unaligned(head, hdr) };
+        unsafe {
+            DriverCallback(
+                cb,
+                (cb_flags & CALLBACK_TYPEMASK) >> 16,
+                handle as *mut c_void,
+                msg,
+                inst,
+                head as usize,
+                0,
+            );
+        }
+        head = next;
+    }
+}
+
+#[cfg(not(test))]
+fn pump_exec_cmd(cmd: &mut PumpCmd) {
+    match cmd.kind {
+        CmdKind::Open => pump_exec_open(cmd),
+        CmdKind::Close => {
+            WAVE_LOCK.lock();
+            let st = unsafe { &mut *WAVE_STATE.get() };
+            let Some(slot) = get_stream_slot_locked(st, cmd.handle, cmd.is_out) else {
+                WAVE_LOCK.unlock();
+                cmd.result = MMSYSERR_INVALHANDLE;
+                return;
+            };
+            let s = unsafe { &mut *st.streams.add(slot) };
+            if !s.queue_head.is_null() {
+                WAVE_LOCK.unlock();
+                cmd.result = WAVERR_STILLPLAYING;
+                return;
+            }
+            let client = s.client;
+            let sub = s.sub;
+            let vol = s.vol_iface;
+            let clk = s.clock_iface;
+            s.in_use = false;
+            s.client = ptr::null_mut();
+            s.sub = ptr::null_mut();
+            s.vol_iface = ptr::null_mut();
+            s.clock_iface = ptr::null_mut();
+            st.active_streams = st.active_streams.saturating_sub(1);
+            WAVE_LOCK.unlock();
+
+            if !client.is_null() {
+                let _ = unsafe { ac_stop(client) };
+            }
+            unsafe {
+                com_release(clk);
+                com_release(vol);
+                com_release(sub);
+                com_release(client);
+            }
+            cmd.result = MMSYSERR_NOERROR;
+        }
+        CmdKind::Pause => {
+            WAVE_LOCK.lock();
+            let st = unsafe { &mut *WAVE_STATE.get() };
+            let Some(slot) = get_stream_slot_locked(st, cmd.handle, cmd.is_out) else {
+                WAVE_LOCK.unlock();
+                cmd.result = MMSYSERR_INVALHANDLE;
+                return;
+            };
+            let s = unsafe { &mut *st.streams.add(slot) };
+            s.paused = true;
+            let client = s.client;
+            WAVE_LOCK.unlock();
+            if !client.is_null() {
+                let _ = unsafe { ac_stop(client) };
+            }
+            cmd.result = MMSYSERR_NOERROR;
+        }
+        CmdKind::Restart => {
+            WAVE_LOCK.lock();
+            let st = unsafe { &mut *WAVE_STATE.get() };
+            let Some(slot) = get_stream_slot_locked(st, cmd.handle, cmd.is_out) else {
+                WAVE_LOCK.unlock();
+                cmd.result = MMSYSERR_INVALHANDLE;
+                return;
+            };
+            let s = unsafe { &mut *st.streams.add(slot) };
+            s.paused = false;
+            let client = s.client;
+            WAVE_LOCK.unlock();
+            if !client.is_null() {
+                let _ = unsafe { ac_start(client) };
+            }
+            cmd.result = MMSYSERR_NOERROR;
+        }
+        CmdKind::Reset => {
+            WAVE_LOCK.lock();
+            let st = unsafe { &mut *WAVE_STATE.get() };
+            let Some(slot) = get_stream_slot_locked(st, cmd.handle, cmd.is_out) else {
+                WAVE_LOCK.unlock();
+                cmd.result = MMSYSERR_INVALHANDLE;
+                return;
+            };
+            let s = unsafe { &mut *st.streams.add(slot) };
+            let client = s.client;
+            let head = s.queue_head;
+            s.queue_head = ptr::null_mut();
+            s.queue_tail = ptr::null_mut();
+            s.cur_hdr_off = 0;
+            s.frames_done = 0;
+            s.bytes_done = 0;
+            if !cmd.is_out {
+                s.paused = true;
+            }
+            let cb = s.callback;
+            let cb_flags = s.cb_flags;
+            let inst = s.cb_inst;
+            WAVE_LOCK.unlock();
+
+            if !client.is_null() {
+                let _ = unsafe { ac_stop(client) };
+                let _ = unsafe { ac_reset(client) };
+                if cmd.is_out {
+                    let _ = unsafe { ac_start(client) };
+                }
+            }
+            let msg = if cmd.is_out { WOM_DONE } else { WIM_DATA };
+            drain_reset_callbacks(head, cb, cb_flags, cmd.handle, inst, msg);
+            cmd.result = MMSYSERR_NOERROR;
+        }
+        CmdKind::GetPos => {
+            WAVE_LOCK.lock();
+            let st = unsafe { &*WAVE_STATE.get() };
+            let Some(slot) = get_stream_slot_locked(st, cmd.handle, cmd.is_out) else {
+                WAVE_LOCK.unlock();
+                cmd.result = MMSYSERR_INVALHANDLE;
+                return;
+            };
+            let s = unsafe { &*st.streams.add(slot) };
+            let srate = s.fmt.nSamplesPerSec as u64;
+            let mut frames = s.frames_done;
+            let clk = s.clock_iface;
+            WAVE_LOCK.unlock();
+
+            if !clk.is_null() && srate > 0 {
+                let mut freq = 0u64;
+                let mut pos = 0u64;
+                if unsafe { clk_get_frequency(clk, &mut freq) } >= 0
+                    && freq > 0
+                    && unsafe { clk_get_position(clk, &mut pos, ptr::null_mut()) } >= 0
+                {
+                    let q = pos.checked_div(freq).unwrap_or(0);
+                    let r = pos.checked_rem(freq).unwrap_or(0);
+                    frames = q
+                        .saturating_mul(srate)
+                        .saturating_add(r.saturating_mul(srate).checked_div(freq).unwrap_or(0));
+                }
+            }
+            cmd.out_frames = frames;
+            cmd.result = MMSYSERR_NOERROR;
+        }
+        CmdKind::GetVol => {
+            WAVE_LOCK.lock();
+            let st = unsafe { &*WAVE_STATE.get() };
+            let Some(slot) = get_stream_slot_locked(st, cmd.handle, true) else {
+                WAVE_LOCK.unlock();
+                cmd.result = MMSYSERR_INVALHANDLE;
+                return;
+            };
+            let s = unsafe { &*st.streams.add(slot) };
+            let vol_if = s.vol_iface;
+            let cached = s.volume;
+            WAVE_LOCK.unlock();
+
+            let mut out = cached;
+            if !vol_if.is_null() {
+                let mut lvl = 1.0f32;
+                if unsafe { sav_get_master_volume(vol_if, &mut lvl) } >= 0 {
+                    let w = f32_to_volume_word(lvl) as u32;
+                    out = w | (w << 16);
+                }
+            }
+            cmd.out_val = out;
+            cmd.result = MMSYSERR_NOERROR;
+        }
+        CmdKind::SetVol => {
+            WAVE_LOCK.lock();
+            let st = unsafe { &mut *WAVE_STATE.get() };
+            let Some(slot) = get_stream_slot_locked(st, cmd.handle, true) else {
+                WAVE_LOCK.unlock();
+                cmd.result = MMSYSERR_INVALHANDLE;
+                return;
+            };
+            let s = unsafe { &mut *st.streams.add(slot) };
+            s.volume = cmd.val;
+            let vol_if = s.vol_iface;
+            WAVE_LOCK.unlock();
+
+            if !vol_if.is_null() {
+                let avg = (((cmd.val & 0xFFFF) + ((cmd.val >> 16) & 0xFFFF)) / 2) as u16;
+                let _ = unsafe { sav_set_master_volume(vol_if, volume_word_to_f32(avg), ptr::null()) };
+            }
+            cmd.result = MMSYSERR_NOERROR;
+        }
+        CmdKind::MixerApply => {
+            let idx = cmd.dev_id as usize;
+            let mut i = 0usize;
+            while i < MAX_STREAMS {
+                WAVE_LOCK.lock();
+                let st = unsafe { &*WAVE_STATE.get() };
+                let vol_if = if !st.streams.is_null() {
+                    let s = unsafe { &*st.streams.add(i) };
+                    if s.in_use
+                        && s.is_out == cmd.is_out
+                        && (s.dev_idx as usize == idx || s.dev_idx == 0x3F)
+                    {
+                        s.vol_iface
+                    } else {
+                        ptr::null_mut()
+                    }
+                } else {
+                    ptr::null_mut()
+                };
+                WAVE_LOCK.unlock();
+                if !vol_if.is_null() {
+                    if cmd.apply_vol {
+                        let _ = unsafe {
+                            sav_set_master_volume(
+                                vol_if,
+                                volume_word_to_f32(cmd.val as u16),
+                                ptr::null(),
+                            )
+                        };
+                    }
+                    if cmd.apply_mute {
+                        let _ = unsafe { sav_set_mute(vol_if, cmd.mute_val, ptr::null()) };
+                    }
+                }
+                i += 1;
+            }
+            cmd.result = MMSYSERR_NOERROR;
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn pump_service_streams() -> bool {
+    let mut need_poll = false;
+    let mut slot = 0usize;
+    while slot < MAX_STREAMS {
+        let mut done_hdr: *mut WAVEHDR = ptr::null_mut();
+
+        WAVE_LOCK.lock();
+        let st = unsafe { &mut *WAVE_STATE.get() };
+        if st.streams.is_null() {
+            WAVE_LOCK.unlock();
+            break;
+        }
+        let s = unsafe { &mut *st.streams.add(slot) };
+        if !s.in_use || s.paused || s.queue_head.is_null() {
+            WAVE_LOCK.unlock();
+            slot += 1;
+            continue;
+        }
+        need_poll = true;
+        let is_out = s.is_out;
+        let handle = s.handle;
+        let cb = s.callback;
+        let cb_flags = s.cb_flags;
+        let inst = s.cb_inst;
+        let head = s.queue_head;
+        let cur_off = s.cur_hdr_off;
+        let client = s.client;
+        let sub = s.sub;
+        let buf_frames = s.buf_frames;
+        let align = s.fmt.nBlockAlign as u32;
+        WAVE_LOCK.unlock();
+
+        if align == 0 || client.is_null() || sub.is_null() {
+            slot += 1;
+            continue;
+        }
+        let mut hdr = unsafe { ptr::read_unaligned(head) };
+        if hdr.lpData.is_null() {
+            WAVE_LOCK.lock();
+            let s = unsafe { &mut *(*WAVE_STATE.get()).streams.add(slot) };
+            if s.in_use && s.handle == handle && s.queue_head == head {
+                s.queue_head = hdr.lpNext;
+                if s.queue_head.is_null() {
+                    s.queue_tail = ptr::null_mut();
+                }
+                s.cur_hdr_off = 0;
+                done_hdr = head;
+            }
+            WAVE_LOCK.unlock();
+        } else if is_out {
+            let total_frames = hdr.dwBufferLength.checked_div(align).unwrap_or(0);
+            let done_frames = cur_off.checked_div(align).unwrap_or(0);
+            let mut adv_bytes = 0u32;
+            let mut adv_frames = 0u32;
+            if done_frames < total_frames {
+                let mut padding = 0u32;
+                if unsafe { ac_get_current_padding(client, &mut padding) } >= 0 {
+                    let avail = buf_frames.saturating_sub(padding);
+                    if avail > 0 {
+                        let rem = total_frames - done_frames;
+                        let chunk = rem.min(avail);
+                        let mut dst: *mut u8 = ptr::null_mut();
+                        if unsafe { arc_get_buffer(sub, chunk, &mut dst) } >= 0 && !dst.is_null() {
+                            let byte_len = chunk.saturating_mul(align);
+                            unsafe {
+                                copy_bytes(dst, hdr.lpData.add(cur_off as usize), byte_len as usize);
+                                let _ = arc_release_buffer(sub, chunk, 0);
+                            }
+                            adv_frames = chunk;
+                            adv_bytes = byte_len;
+                        }
+                    }
+                }
+            }
+            WAVE_LOCK.lock();
+            let s = unsafe { &mut *(*WAVE_STATE.get()).streams.add(slot) };
+            if s.in_use && s.handle == handle && s.queue_head == head {
+                s.cur_hdr_off = s.cur_hdr_off.saturating_add(adv_bytes);
+                s.frames_done = s.frames_done.wrapping_add(adv_frames as u64);
+                s.bytes_done = s.bytes_done.wrapping_add(adv_bytes as u64);
+                if s.cur_hdr_off >= hdr.dwBufferLength || total_frames == 0 {
+                    s.queue_head = hdr.lpNext;
+                    if s.queue_head.is_null() {
+                        s.queue_tail = ptr::null_mut();
+                    }
+                    s.cur_hdr_off = 0;
+                    done_hdr = head;
+                }
+            }
+            WAVE_LOCK.unlock();
+        } else {
+            let mut data: *mut u8 = ptr::null_mut();
+            let mut frames = 0u32;
+            let mut cflags = 0u32;
+            let mut adv_bytes = 0u32;
+            let mut adv_frames = 0u32;
+            let mut got_pkt = false;
+            if unsafe { acc_get_buffer(sub, &mut data, &mut frames, &mut cflags, ptr::null_mut(), ptr::null_mut()) } >= 0 && frames > 0 {
+                got_pkt = true;
+                let max_bytes = hdr.dwBufferLength.saturating_sub(cur_off);
+                let max_frames = max_bytes.checked_div(align).unwrap_or(0);
+                let take = frames.min(max_frames);
+                let bytes = take.saturating_mul(align);
+                if bytes > 0 {
+                    if (cflags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || data.is_null() {
+                        unsafe { zero_bytes(hdr.lpData.add(cur_off as usize), bytes as usize) };
+                    } else {
+                        unsafe { copy_bytes(hdr.lpData.add(cur_off as usize), data, bytes as usize) };
+                    }
+                }
+                let _ = unsafe { acc_release_buffer(sub, frames) };
+                adv_frames = take;
+                adv_bytes = bytes;
+            }
+            WAVE_LOCK.lock();
+            let s = unsafe { &mut *(*WAVE_STATE.get()).streams.add(slot) };
+            if s.in_use && s.handle == handle && s.queue_head == head {
+                s.cur_hdr_off = s.cur_hdr_off.saturating_add(adv_bytes);
+                s.frames_done = s.frames_done.wrapping_add(adv_frames as u64);
+                s.bytes_done = s.bytes_done.wrapping_add(adv_bytes as u64);
+                if got_pkt && (s.cur_hdr_off >= hdr.dwBufferLength || adv_bytes == 0) {
+                    hdr.dwBytesRecorded = s.cur_hdr_off;
+                    unsafe { ptr::write_unaligned(head, hdr) };
+                    s.queue_head = hdr.lpNext;
+                    if s.queue_head.is_null() {
+                        s.queue_tail = ptr::null_mut();
+                    }
+                    s.cur_hdr_off = 0;
+                    done_hdr = head;
+                }
+            }
+            WAVE_LOCK.unlock();
+        }
+
+        if !done_hdr.is_null() {
+            let mut h = unsafe { ptr::read_unaligned(done_hdr) };
+            h.lpNext = ptr::null_mut();
+            h.dwFlags &= !WHDR_INQUEUE;
+            h.dwFlags |= WHDR_DONE;
+            unsafe { ptr::write_unaligned(done_hdr, h) };
+            let msg = if is_out { WOM_DONE } else { WIM_DATA };
+            unsafe {
+                DriverCallback(
+                    cb,
+                    (cb_flags & CALLBACK_TYPEMASK) >> 16,
+                    handle as *mut c_void,
+                    msg,
+                    inst,
+                    done_hdr as usize,
+                    0,
+                );
+            }
+        }
+        slot += 1;
+    }
+    need_poll
+}
+
+#[cfg(not(test))]
+unsafe extern "system" fn pump_thread_proc(hmod: *mut c_void) -> u32 {
+    let _com = ComGuard::init();
+    PUMP_TID.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+
+    loop {
+        WAVE_LOCK.lock();
+        let cmd = {
+            let st = unsafe { &mut *WAVE_STATE.get() };
+            if !st.cmd_head.is_null() {
+                let c = st.cmd_head;
+                st.cmd_head = unsafe { (*c).next };
+                if st.cmd_head.is_null() {
+                    st.cmd_tail = ptr::null_mut();
+                }
+                unsafe { (*c).next = ptr::null_mut() };
+                c
+            } else {
+                ptr::null_mut()
+            }
+        };
+        WAVE_LOCK.unlock();
+
+        if !cmd.is_null() {
+            let cmd_ref = unsafe { &mut *cmd };
+            pump_exec_cmd(cmd_ref);
+            let done_ev = cmd_ref.done;
+            unsafe { SetEvent(done_ev) };
+            continue;
+        }
+
+        let need_poll = pump_service_streams();
+
+        WAVE_LOCK.lock();
+        let st = unsafe { &mut *WAVE_STATE.get() };
+        if !st.cmd_head.is_null() {
+            WAVE_LOCK.unlock();
+            continue;
+        }
+        if st.active_streams == 0 {
+            st.pump_running = false;
+            PUMP_TID.store(0, Ordering::Release);
+            WAVE_LOCK.unlock();
+            break;
+        }
+        let wait_ms = if need_poll { 5 } else { INFINITE };
+        unsafe {
+            SleepConditionVariableSRW(PUMP_CV.ptr.get(), WAVE_LOCK.ptr.get(), wait_ms, 0);
+        }
+        WAVE_LOCK.unlock();
+    }
+
+    drop(_com);
+    unsafe { FreeLibraryAndExitThread(hmod, 0) };
+}
+
+#[cfg(not(test))]
+fn ensure_pump_thread_locked(st: &mut WaveState) -> bool {
+    if st.pump_running {
+        return true;
+    }
+    let mut hmod: *mut c_void = ptr::null_mut();
+    if unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            pump_thread_proc as *const () as *const u16,
+            &mut hmod,
+        )
+    } == 0
+        || hmod.is_null()
+    {
+        return false;
+    }
+    let h = unsafe { CreateThread(ptr::null_mut(), 0, pump_thread_proc, hmod, 0, ptr::null_mut()) };
+    if h.is_null() {
+        unsafe { FreeLibrary(hmod) };
+        return false;
+    }
+    unsafe { CloseHandle(h) };
+    st.pump_running = true;
+    true
+}
+
+#[cfg(not(test))]
+fn send_pump_cmd(cmd: &mut PumpCmd) -> bool {
+    let cur_tid = unsafe { GetCurrentThreadId() };
+    let pump_tid = PUMP_TID.load(Ordering::Acquire);
+    if pump_tid != 0 && cur_tid == pump_tid {
+        pump_exec_cmd(cmd);
+        return true;
+    }
+    let ev = unsafe { CreateEventW(ptr::null_mut(), 0, 0, ptr::null()) };
+    if ev.is_null() {
+        cmd.result = MMSYSERR_NOMEM;
+        return false;
+    }
+    cmd.done = ev;
+    cmd.next = ptr::null_mut();
+
+    WAVE_LOCK.lock();
+    let st = unsafe { &mut *WAVE_STATE.get() };
+    if !ensure_pump_thread_locked(st) {
+        WAVE_LOCK.unlock();
+        unsafe { CloseHandle(ev) };
+        cmd.result = MMSYSERR_NOMEM;
+        return false;
+    }
+    let cmd_ptr = cmd as *mut PumpCmd;
+    if st.cmd_tail.is_null() {
+        st.cmd_head = cmd_ptr;
+    } else {
+        unsafe { (*st.cmd_tail).next = cmd_ptr };
+    }
+    st.cmd_tail = cmd_ptr;
+    WAVE_LOCK.unlock();
+    unsafe {
+        WakeConditionVariable(PUMP_CV.ptr.get());
+        WaitForSingleObject(ev, INFINITE);
+        CloseHandle(ev);
+    }
+    true
+}
+
+#[cfg(not(test))]
+fn make_cmd(kind: CmdKind) -> PumpCmd {
+    PumpCmd {
+        kind,
+        is_out: false,
+        dev_id: 0,
+        handle: 0,
+        fmt_ptr: ptr::null(),
+        cb: 0,
+        cb_inst: 0,
+        flags: 0,
+        val: 0,
+        apply_vol: false,
+        apply_mute: false,
+        mute_val: 0,
+        out_handle: 0,
+        out_val: 0,
+        out_frames: 0,
+        result: MMSYSERR_ERROR,
+        done: ptr::null_mut(),
+        next: ptr::null_mut(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -966,7 +1770,7 @@ pub unsafe extern "system" fn waveOutGetDevCapsA(
 }
 
 #[cfg(not(test))]
-fn open_wave_common(
+unsafe fn open_wave_common(
     is_out: bool,
     out_handle: *mut usize,
     dev_id: u32,
@@ -985,209 +1789,91 @@ fn open_wave_common(
     if !is_query && out_handle.is_null() {
         return MMSYSERR_INVALPARAM;
     }
-    let fmt = unsafe { ptr::read_unaligned(fmt_ptr) };
-    if fmt.nChannels == 0 || fmt.nSamplesPerSec == 0 || fmt.nBlockAlign == 0 {
-        return WAVERR_BADFORMAT;
-    }
 
-    let Some(_com) = ComGuard::init() else {
-        return MMSYSERR_NODRIVER;
-    };
-    let Some(dev) = open_mmdevice(is_out, dev_id) else {
-        return MMSYSERR_BADDEVICEID;
-    };
-
-    let mut client_raw: *mut c_void = ptr::null_mut();
-    if unsafe {
-        dev_activate(
-            dev.as_raw(),
-            &IID_IAUDIO_CLIENT,
-            CLSCTX_INPROC_SERVER,
-            ptr::null_mut(),
-            &mut client_raw,
-        )
-    } < 0
-        || client_raw.is_null()
-    {
-        return MMSYSERR_NODRIVER;
-    }
-    let client = ComPtr(client_raw);
-
-    if is_query {
-        let mut closest: *mut WAVEFORMATEX = ptr::null_mut();
-        let hr = unsafe { ac_is_format_supported(client.as_raw(), AUDCLNT_SHAREMODE_SHARED, &fmt, &mut closest) };
-        if !closest.is_null() {
-            unsafe { CoTaskMemFree(closest as *mut c_void) };
-        }
-        return if hr == 0 {
-            MMSYSERR_NOERROR
-        } else {
-            WAVERR_BADFORMAT
-        };
-    }
-
-    let sflags = AUDCLNT_STREAMFLAGS_NOPERSIST
-        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-    let mut hr = unsafe {
-        ac_initialize(
-            client.as_raw(),
-            AUDCLNT_SHAREMODE_SHARED,
-            sflags,
-            AC_BUFLEN_100NS,
-            0,
-            &fmt,
-            ptr::null(),
-        )
-    };
-    if hr < 0 {
-        hr = unsafe {
-            ac_initialize(
-                client.as_raw(),
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_NOPERSIST,
-                AC_BUFLEN_100NS,
-                0,
-                &fmt,
-                ptr::null(),
-            )
-        };
-    }
-    if hr < 0 {
-        return WAVERR_BADFORMAT;
-    }
-
-    let mut buf_frames = 0u32;
-    let _ = unsafe { ac_get_buffer_size(client.as_raw(), &mut buf_frames) };
-
-    let sub_iid = if is_out {
-        &IID_IAUDIO_RENDER_CLIENT
+    // Read only wFormatTag first so PCMWAVEFORMAT (16 bytes) is never over-read.
+    let tag = unsafe { ptr::read_unaligned(fmt_ptr as *const u16) };
+    let cb_size = if tag == WAVE_FORMAT_PCM {
+        0
     } else {
-        &IID_IAUDIO_CAPTURE_CLIENT
+        unsafe { ptr::read_unaligned((fmt_ptr as *const u8).add(16) as *const u16) }
     };
-    let mut sub_raw: *mut c_void = ptr::null_mut();
-    if unsafe { ac_get_service(client.as_raw(), sub_iid, &mut sub_raw) } < 0 || sub_raw.is_null() {
-        return MMSYSERR_ERROR;
-    }
-    let sub = ComPtr(sub_raw);
-
-    let mut vol_raw: *mut c_void = ptr::null_mut();
-    let _ = unsafe { ac_get_service(client.as_raw(), &IID_ISIMPLE_AUDIO_VOLUME, &mut vol_raw) };
-    let mut clk_raw: *mut c_void = ptr::null_mut();
-    let _ = unsafe { ac_get_service(client.as_raw(), &IID_IAUDIO_CLOCK, &mut clk_raw) };
-
-    if is_out {
-        let _ = unsafe { ac_start(client.as_raw()) };
-    }
-
-    WAVE_LOCK.lock();
-    let st = unsafe { &mut *WAVE_STATE.get() };
-    if !ensure_streams_locked(st) {
-        WAVE_LOCK.unlock();
-        unsafe {
-            com_release(vol_raw);
-            com_release(clk_raw);
-        }
+    let Some(copy_len) = copy_wave_format_len(tag, cb_size) else {
+        return WAVERR_BADFORMAT;
+    };
+    let alloc_len = copy_len.max(size_of::<WAVEFORMATEX>());
+    let fmt_copy = unsafe { heap_alloc_zero(alloc_len) };
+    if fmt_copy.is_null() {
         return MMSYSERR_NOMEM;
     }
-    let mut slot = MAX_STREAMS;
-    let mut i = 0usize;
-    while i < MAX_STREAMS {
-        if !unsafe { (*st.streams.add(i)).in_use } {
-            slot = i;
-            break;
-        }
-        i += 1;
+    unsafe { copy_bytes(fmt_copy, fmt_ptr as *const u8, copy_len) };
+    let base_fmt = unsafe { ptr::read_unaligned(fmt_copy as *const WAVEFORMATEX) };
+    if base_fmt.nChannels == 0 || base_fmt.nSamplesPerSec == 0 || base_fmt.nBlockAlign == 0 {
+        unsafe { heap_free(fmt_copy) };
+        return WAVERR_BADFORMAT;
     }
-    if slot == MAX_STREAMS {
-        WAVE_LOCK.unlock();
-        unsafe {
-            com_release(vol_raw);
-            com_release(clk_raw);
-        }
-        return MMSYSERR_ALLOCATED;
-    }
-    let dev_byte = if dev_id == WAVE_MAPPER || dev_id == 0xFFFF {
-        0x3Fu8
-    } else {
-        (dev_id as u8) & 0x3F
-    };
-    let h = make_hwave(dev_byte, is_out, slot as u8);
-    unsafe {
-        *st.streams.add(slot) = WaveStream {
-            in_use: true,
-            is_out,
-            dev_idx: dev_byte,
-            paused: !is_out,
-            handle: h,
-            fmt,
-            callback: cb,
-            cb_inst,
-            cb_flags: flags,
-            volume: 0xFFFF_FFFF,
-            frames_done: 0,
-            bytes_done: 0,
-            buf_frames,
-            client: client.into_raw(),
-            sub: sub.into_raw(),
-            vol_iface: vol_raw,
-            clock_iface: clk_raw,
-        };
-    }
-    WAVE_LOCK.unlock();
 
-    unsafe { *out_handle = h };
-    let msg = if is_out { WOM_OPEN } else { WIM_OPEN };
-    unsafe {
-        DriverCallback(cb, (flags & CALLBACK_TYPEMASK) >> 16, h as *mut c_void, msg, cb_inst, 0, 0);
+    let mut cmd = make_cmd(CmdKind::Open);
+    cmd.is_out = is_out;
+    cmd.dev_id = dev_id;
+    cmd.fmt_ptr = fmt_copy as *const WAVEFORMATEX;
+    cmd.cb = cb;
+    cmd.cb_inst = cb_inst;
+    cmd.flags = flags;
+    send_pump_cmd(&mut cmd);
+    unsafe { heap_free(fmt_copy) };
+
+    if cmd.result != MMSYSERR_NOERROR {
+        return cmd.result;
+    }
+    if !is_query {
+        unsafe { *out_handle = cmd.out_handle };
+        let msg = if is_out { WOM_OPEN } else { WIM_OPEN };
+        unsafe {
+            DriverCallback(
+                cb,
+                (flags & CALLBACK_TYPEMASK) >> 16,
+                cmd.out_handle as *mut c_void,
+                msg,
+                cb_inst,
+                0,
+                0,
+            );
+        }
     }
     MMSYSERR_NOERROR
 }
 
 #[cfg(not(test))]
 fn close_wave_common(handle: usize, is_out: bool) -> u32 {
-    let Some(slot) = get_stream_slot(handle, is_out) else {
+    WAVE_LOCK.lock();
+    let st = unsafe { &*WAVE_STATE.get() };
+    let Some(slot) = get_stream_slot_locked(st, handle, is_out) else {
+        WAVE_LOCK.unlock();
         return MMSYSERR_INVALHANDLE;
     };
-    WAVE_LOCK.lock();
-    let st = unsafe { &mut *WAVE_STATE.get() };
-    let s = unsafe { &mut *st.streams.add(slot) };
-    let client = s.client;
-    let sub = s.sub;
-    let vol = s.vol_iface;
-    let clk = s.clock_iface;
-    let cb = s.callback;
-    let inst = s.cb_inst;
-    let flags = s.cb_flags;
-    s.in_use = false;
-    s.client = ptr::null_mut();
-    s.sub = ptr::null_mut();
-    s.vol_iface = ptr::null_mut();
-    s.clock_iface = ptr::null_mut();
+    let s = unsafe { &*st.streams.add(slot) };
+    let (cb, inst, flags) = (s.callback, s.cb_inst, s.cb_flags);
     WAVE_LOCK.unlock();
 
-    if !client.is_null() {
-        let _ = unsafe { ac_stop(client) };
+    let mut cmd = make_cmd(CmdKind::Close);
+    cmd.is_out = is_out;
+    cmd.handle = handle;
+    send_pump_cmd(&mut cmd);
+    if cmd.result == MMSYSERR_NOERROR {
+        let msg = if is_out { WOM_CLOSE } else { WIM_CLOSE };
+        unsafe {
+            DriverCallback(
+                cb,
+                (flags & CALLBACK_TYPEMASK) >> 16,
+                handle as *mut c_void,
+                msg,
+                inst,
+                0,
+                0,
+            );
+        }
     }
-    unsafe {
-        com_release(clk);
-        com_release(vol);
-        com_release(sub);
-        com_release(client);
-    }
-    let msg = if is_out { WOM_CLOSE } else { WIM_CLOSE };
-    unsafe {
-        DriverCallback(
-            cb,
-            (flags & CALLBACK_TYPEMASK) >> 16,
-            handle as *mut c_void,
-            msg,
-            inst,
-            0,
-            0,
-        );
-    }
-    MMSYSERR_NOERROR
+    cmd.result
 }
 
 #[cfg(not(test))]
@@ -1229,37 +1915,72 @@ fn unprepare_hdr_common(handle: usize, is_out: bool, hdr_ptr: *mut WAVEHDR, size
 }
 
 #[cfg(not(test))]
-fn get_position_common(handle: usize, is_out: bool, mmt: *mut MMTIME, size: u32) -> u32 {
-    let Some(slot) = get_stream_slot(handle, is_out) else {
+fn enqueue_hdr_common(handle: usize, is_out: bool, hdr_ptr: *mut WAVEHDR, size: u32) -> u32 {
+    if hdr_ptr.is_null() || (size as usize) < size_of::<WAVEHDR>() {
+        return MMSYSERR_INVALPARAM;
+    }
+    let mut hdr = unsafe { ptr::read_unaligned(hdr_ptr) };
+    if (hdr.dwFlags & WHDR_PREPARED) == 0 {
+        return WAVERR_UNPREPARED;
+    }
+    if (hdr.dwFlags & WHDR_INQUEUE) != 0 {
+        return WAVERR_STILLPLAYING;
+    }
+    if hdr.lpData.is_null() {
+        return MMSYSERR_INVALPARAM;
+    }
+    hdr.lpNext = ptr::null_mut();
+    hdr.dwBytesRecorded = 0;
+    hdr.dwFlags &= !WHDR_DONE;
+    hdr.dwFlags |= WHDR_INQUEUE;
+    unsafe { ptr::write_unaligned(hdr_ptr, hdr) };
+
+    WAVE_LOCK.lock();
+    let st = unsafe { &mut *WAVE_STATE.get() };
+    let Some(slot) = get_stream_slot_locked(st, handle, is_out) else {
+        WAVE_LOCK.unlock();
+        hdr.dwFlags &= !WHDR_INQUEUE;
+        unsafe { ptr::write_unaligned(hdr_ptr, hdr) };
         return MMSYSERR_INVALHANDLE;
     };
+    let s = unsafe { &mut *st.streams.add(slot) };
+    if s.queue_tail.is_null() {
+        s.queue_head = hdr_ptr;
+    } else {
+        let mut tail_hdr = unsafe { ptr::read_unaligned(s.queue_tail) };
+        tail_hdr.lpNext = hdr_ptr;
+        unsafe { ptr::write_unaligned(s.queue_tail, tail_hdr) };
+    }
+    s.queue_tail = hdr_ptr;
+    WAVE_LOCK.unlock();
+    unsafe { WakeConditionVariable(PUMP_CV.ptr.get()) };
+    MMSYSERR_NOERROR
+}
+
+#[cfg(not(test))]
+fn get_position_common(handle: usize, is_out: bool, mmt: *mut MMTIME, size: u32) -> u32 {
     if mmt.is_null() || (size as usize) < size_of::<MMTIME>() {
         return MMSYSERR_INVALPARAM;
     }
     WAVE_LOCK.lock();
     let st = unsafe { &*WAVE_STATE.get() };
+    let Some(slot) = get_stream_slot_locked(st, handle, is_out) else {
+        WAVE_LOCK.unlock();
+        return MMSYSERR_INVALHANDLE;
+    };
     let s = unsafe { &*st.streams.add(slot) };
     let srate = s.fmt.nSamplesPerSec as u64;
     let align = s.fmt.nBlockAlign as u64;
-    let mut frames = s.frames_done;
-    let clk = unsafe { com_addref_opt(s.clock_iface) };
     WAVE_LOCK.unlock();
 
-    if !clk.as_raw().is_null() && srate > 0 {
-        let mut freq = 0u64;
-        let mut pos = 0u64;
-        if unsafe { clk_get_frequency(clk.as_raw(), &mut freq) } >= 0
-            && freq > 0
-            && unsafe { clk_get_position(clk.as_raw(), &mut pos, ptr::null_mut()) } >= 0
-        {
-            let q = pos.checked_div(freq).unwrap_or(0);
-            let r = pos.checked_rem(freq).unwrap_or(0);
-            frames = q
-                .saturating_mul(srate)
-                .saturating_add(r.saturating_mul(srate).checked_div(freq).unwrap_or(0));
-        }
+    let mut cmd = make_cmd(CmdKind::GetPos);
+    cmd.is_out = is_out;
+    cmd.handle = handle;
+    send_pump_cmd(&mut cmd);
+    if cmd.result != MMSYSERR_NOERROR {
+        return cmd.result;
     }
-
+    let frames = cmd.out_frames;
     let mut out = unsafe { ptr::read_unaligned(mmt) };
     let val = match out.wType {
         TIME_SAMPLES => frames as u32,
@@ -1298,7 +2019,7 @@ pub unsafe extern "system" fn waveOutOpen(
     inst: usize,
     flags: u32,
 ) -> u32 {
-    open_wave_common(true, out_h, dev_id, fmt, cb, inst, flags)
+    unsafe { open_wave_common(true, out_h, dev_id, fmt, cb, inst, flags) }
 }
 
 #[cfg(not(test))]
@@ -1326,88 +2047,7 @@ pub unsafe extern "system" fn waveOutUnprepareHeader(
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn waveOutWrite(hwo: usize, hdr_ptr: *mut WAVEHDR, size: u32) -> u32 {
-    let Some(slot) = get_stream_slot(hwo, true) else {
-        return MMSYSERR_INVALHANDLE;
-    };
-    if hdr_ptr.is_null() || (size as usize) < size_of::<WAVEHDR>() {
-        return MMSYSERR_INVALPARAM;
-    }
-    let mut hdr = unsafe { ptr::read_unaligned(hdr_ptr) };
-    if (hdr.dwFlags & WHDR_PREPARED) == 0 {
-        return WAVERR_UNPREPARED;
-    }
-    if hdr.lpData.is_null() {
-        return MMSYSERR_INVALPARAM;
-    }
-
-    WAVE_LOCK.lock();
-    let st = unsafe { &*WAVE_STATE.get() };
-    let s = unsafe { &*st.streams.add(slot) };
-    let client = unsafe { com_addref_opt(s.client) };
-    let render = unsafe { com_addref_opt(s.sub) };
-    let buf_frames = s.buf_frames;
-    let block_align = s.fmt.nBlockAlign as u32;
-    let cb = s.callback;
-    let inst = s.cb_inst;
-    let flags = s.cb_flags;
-    WAVE_LOCK.unlock();
-
-    if block_align == 0 || client.as_raw().is_null() || render.as_raw().is_null() {
-        return MMSYSERR_ERROR;
-    }
-    let total_frames = hdr.dwBufferLength / block_align;
-    let mut written = 0u32;
-    let mut retries = 0u32;
-    while written < total_frames && retries < 200 {
-        let mut padding = 0u32;
-        if unsafe { ac_get_current_padding(client.as_raw(), &mut padding) } < 0 {
-            break;
-        }
-        let avail = buf_frames.saturating_sub(padding);
-        if avail == 0 {
-            unsafe { Sleep(5) };
-            retries += 1;
-            continue;
-        }
-        let chunk = (total_frames - written).min(avail);
-        let mut dst: *mut u8 = ptr::null_mut();
-        if unsafe { arc_get_buffer(render.as_raw(), chunk, &mut dst) } < 0 || dst.is_null() {
-            break;
-        }
-        let byte_off = (written as usize) * (block_align as usize);
-        let byte_len = (chunk as usize) * (block_align as usize);
-        unsafe {
-            copy_bytes(dst, hdr.lpData.add(byte_off), byte_len);
-            let _ = arc_release_buffer(render.as_raw(), chunk, 0);
-        }
-        written += chunk;
-        retries = 0;
-    }
-
-    WAVE_LOCK.lock();
-    let st = unsafe { &mut *WAVE_STATE.get() };
-    if !st.streams.is_null() && unsafe { (*st.streams.add(slot)).in_use && (*st.streams.add(slot)).handle == hwo } {
-        let s = unsafe { &mut *st.streams.add(slot) };
-        s.frames_done = s.frames_done.wrapping_add(written as u64);
-        s.bytes_done = s.bytes_done.wrapping_add((written as u64) * (block_align as u64));
-    }
-    WAVE_LOCK.unlock();
-
-    hdr.dwFlags &= !WHDR_INQUEUE;
-    hdr.dwFlags |= WHDR_DONE;
-    unsafe { ptr::write_unaligned(hdr_ptr, hdr) };
-    unsafe {
-        DriverCallback(
-            cb,
-            (flags & CALLBACK_TYPEMASK) >> 16,
-            hwo as *mut c_void,
-            WOM_DONE,
-            inst,
-            hdr_ptr as usize,
-            0,
-        );
-    }
-    MMSYSERR_NOERROR
+    enqueue_hdr_common(hwo, true, hdr_ptr, size)
 }
 
 #[cfg(not(test))]
@@ -1423,55 +2063,31 @@ pub extern "system" fn waveOutBreakLoop(hwo: usize) -> u32 {
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "system" fn waveOutPause(hwo: usize) -> u32 {
-    let Some(slot) = get_stream_slot(hwo, true) else {
-        return MMSYSERR_INVALHANDLE;
-    };
-    WAVE_LOCK.lock();
-    let s = unsafe { &mut *(*WAVE_STATE.get()).streams.add(slot) };
-    s.paused = true;
-    let client = unsafe { com_addref_opt(s.client) };
-    WAVE_LOCK.unlock();
-    if !client.as_raw().is_null() {
-        let _ = unsafe { ac_stop(client.as_raw()) };
-    }
-    MMSYSERR_NOERROR
+    let mut cmd = make_cmd(CmdKind::Pause);
+    cmd.is_out = true;
+    cmd.handle = hwo;
+    send_pump_cmd(&mut cmd);
+    cmd.result
 }
 
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "system" fn waveOutRestart(hwo: usize) -> u32 {
-    let Some(slot) = get_stream_slot(hwo, true) else {
-        return MMSYSERR_INVALHANDLE;
-    };
-    WAVE_LOCK.lock();
-    let s = unsafe { &mut *(*WAVE_STATE.get()).streams.add(slot) };
-    s.paused = false;
-    let client = unsafe { com_addref_opt(s.client) };
-    WAVE_LOCK.unlock();
-    if !client.as_raw().is_null() {
-        let _ = unsafe { ac_start(client.as_raw()) };
-    }
-    MMSYSERR_NOERROR
+    let mut cmd = make_cmd(CmdKind::Restart);
+    cmd.is_out = true;
+    cmd.handle = hwo;
+    send_pump_cmd(&mut cmd);
+    cmd.result
 }
 
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "system" fn waveOutReset(hwo: usize) -> u32 {
-    let Some(slot) = get_stream_slot(hwo, true) else {
-        return MMSYSERR_INVALHANDLE;
-    };
-    WAVE_LOCK.lock();
-    let s = unsafe { &mut *(*WAVE_STATE.get()).streams.add(slot) };
-    s.frames_done = 0;
-    s.bytes_done = 0;
-    let client = unsafe { com_addref_opt(s.client) };
-    WAVE_LOCK.unlock();
-    if !client.as_raw().is_null() {
-        let _ = unsafe { ac_stop(client.as_raw()) };
-        let _ = unsafe { ac_reset(client.as_raw()) };
-        let _ = unsafe { ac_start(client.as_raw()) };
-    }
-    MMSYSERR_NOERROR
+    let mut cmd = make_cmd(CmdKind::Reset);
+    cmd.is_out = true;
+    cmd.handle = hwo;
+    send_pump_cmd(&mut cmd);
+    cmd.result
 }
 
 #[cfg(not(test))]
@@ -1526,22 +2142,15 @@ pub unsafe extern "system" fn waveOutGetVolume(hwo: usize, out: *mut u32) -> u32
     if out.is_null() {
         return MMSYSERR_INVALPARAM;
     }
-    if let Some(slot) = get_stream_slot(hwo, true) {
-        WAVE_LOCK.lock();
-        let s = unsafe { &*(*WAVE_STATE.get()).streams.add(slot) };
-        let vol_if = unsafe { com_addref_opt(s.vol_iface) };
-        let cached = s.volume;
-        WAVE_LOCK.unlock();
-        if !vol_if.as_raw().is_null() {
-            let mut lvl = 1.0f32;
-            if unsafe { sav_get_master_volume(vol_if.as_raw(), &mut lvl) } >= 0 {
-                let w = f32_to_volume_word(lvl) as u32;
-                unsafe { *out = w | (w << 16) };
-                return MMSYSERR_NOERROR;
-            }
+    if get_stream_slot(hwo, true).is_some() {
+        let mut cmd = make_cmd(CmdKind::GetVol);
+        cmd.is_out = true;
+        cmd.handle = hwo;
+        send_pump_cmd(&mut cmd);
+        if cmd.result == MMSYSERR_NOERROR {
+            unsafe { *out = cmd.out_val };
         }
-        unsafe { *out = cached };
-        return MMSYSERR_NOERROR;
+        return cmd.result;
     }
     if !ensure_devices() {
         return MMSYSERR_NODRIVER;
@@ -1567,17 +2176,13 @@ pub unsafe extern "system" fn waveOutGetVolume(hwo: usize, out: *mut u32) -> u32
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "system" fn waveOutSetVolume(hwo: usize, vol: u32) -> u32 {
-    let avg = (((vol & 0xFFFF) + ((vol >> 16) & 0xFFFF)) / 2) as u16;
-    if let Some(slot) = get_stream_slot(hwo, true) {
-        WAVE_LOCK.lock();
-        let s = unsafe { &mut *(*WAVE_STATE.get()).streams.add(slot) };
-        s.volume = vol;
-        let vol_if = unsafe { com_addref_opt(s.vol_iface) };
-        WAVE_LOCK.unlock();
-        if !vol_if.as_raw().is_null() {
-            let _ = unsafe { sav_set_master_volume(vol_if.as_raw(), volume_word_to_f32(avg), ptr::null()) };
-        }
-        return MMSYSERR_NOERROR;
+    if get_stream_slot(hwo, true).is_some() {
+        let mut cmd = make_cmd(CmdKind::SetVol);
+        cmd.is_out = true;
+        cmd.handle = hwo;
+        cmd.val = vol;
+        send_pump_cmd(&mut cmd);
+        return cmd.result;
     }
     if !ensure_devices() {
         return MMSYSERR_NODRIVER;
@@ -1618,12 +2223,7 @@ pub unsafe extern "system" fn waveOutGetID(hwo: usize, out_id: *mut u32) -> u32 
 
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
-pub extern "system" fn waveOutMessage(
-    _hwo: usize,
-    _msg: u32,
-    _p1: usize,
-    _p2: usize,
-) -> u32 {
+pub extern "system" fn waveOutMessage(_hwo: usize, _msg: u32, _p1: usize, _p2: usize) -> u32 {
     MMSYSERR_NOTSUPPORTED
 }
 
@@ -1746,7 +2346,7 @@ pub unsafe extern "system" fn waveInOpen(
     inst: usize,
     flags: u32,
 ) -> u32 {
-    open_wave_common(false, out_h, dev_id, fmt, cb, inst, flags)
+    unsafe { open_wave_common(false, out_h, dev_id, fmt, cb, inst, flags) }
 }
 
 #[cfg(not(test))]
@@ -1774,130 +2374,37 @@ pub unsafe extern "system" fn waveInUnprepareHeader(
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn waveInAddBuffer(hwi: usize, hdr_ptr: *mut WAVEHDR, size: u32) -> u32 {
-    let Some(slot) = get_stream_slot(hwi, false) else {
-        return MMSYSERR_INVALHANDLE;
-    };
-    if hdr_ptr.is_null() || (size as usize) < size_of::<WAVEHDR>() {
-        return MMSYSERR_INVALPARAM;
-    }
-    let mut hdr = unsafe { ptr::read_unaligned(hdr_ptr) };
-    if (hdr.dwFlags & WHDR_PREPARED) == 0 {
-        return WAVERR_UNPREPARED;
-    }
-    if hdr.lpData.is_null() {
-        return MMSYSERR_INVALPARAM;
-    }
-
-    WAVE_LOCK.lock();
-    let s = unsafe { &*(*WAVE_STATE.get()).streams.add(slot) };
-    let cap = unsafe { com_addref_opt(s.sub) };
-    let align = s.fmt.nBlockAlign as u32;
-    let cb = s.callback;
-    let inst = s.cb_inst;
-    let flags = s.cb_flags;
-    WAVE_LOCK.unlock();
-
-    let mut recorded = 0u32;
-    if align > 0 && !cap.as_raw().is_null() {
-        let mut data: *mut u8 = ptr::null_mut();
-        let mut frames = 0u32;
-        let mut cflags = 0u32;
-        if unsafe { acc_get_buffer(cap.as_raw(), &mut data, &mut frames, &mut cflags, ptr::null_mut(), ptr::null_mut()) }
-            >= 0
-            && frames > 0
-        {
-            let max_frames = hdr.dwBufferLength / align;
-            let take = frames.min(max_frames);
-            let bytes = (take as usize) * (align as usize);
-            if (cflags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || data.is_null() {
-                unsafe { crate::zero_bytes(hdr.lpData, bytes) };
-            } else {
-                unsafe { copy_bytes(hdr.lpData, data, bytes) };
-            }
-            let _ = unsafe { acc_release_buffer(cap.as_raw(), frames) };
-            recorded = bytes as u32;
-        }
-    }
-    hdr.dwBytesRecorded = recorded;
-    hdr.dwFlags &= !WHDR_INQUEUE;
-    hdr.dwFlags |= WHDR_DONE;
-    unsafe { ptr::write_unaligned(hdr_ptr, hdr) };
-
-    WAVE_LOCK.lock();
-    let st = unsafe { &mut *WAVE_STATE.get() };
-    if !st.streams.is_null() && unsafe { (*st.streams.add(slot)).in_use && (*st.streams.add(slot)).handle == hwi } {
-        let s = unsafe { &mut *st.streams.add(slot) };
-        if align > 0 {
-            s.frames_done = s.frames_done.wrapping_add((recorded / align) as u64);
-        }
-        s.bytes_done = s.bytes_done.wrapping_add(recorded as u64);
-    }
-    WAVE_LOCK.unlock();
-
-    unsafe {
-        DriverCallback(
-            cb,
-            (flags & CALLBACK_TYPEMASK) >> 16,
-            hwi as *mut c_void,
-            WIM_DATA,
-            inst,
-            hdr_ptr as usize,
-            0,
-        );
-    }
-    MMSYSERR_NOERROR
+    enqueue_hdr_common(hwi, false, hdr_ptr, size)
 }
 
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "system" fn waveInStart(hwi: usize) -> u32 {
-    let Some(slot) = get_stream_slot(hwi, false) else {
-        return MMSYSERR_INVALHANDLE;
-    };
-    WAVE_LOCK.lock();
-    let s = unsafe { &mut *(*WAVE_STATE.get()).streams.add(slot) };
-    s.paused = false;
-    let client = unsafe { com_addref_opt(s.client) };
-    WAVE_LOCK.unlock();
-    if !client.as_raw().is_null() {
-        let _ = unsafe { ac_start(client.as_raw()) };
-    }
-    MMSYSERR_NOERROR
+    let mut cmd = make_cmd(CmdKind::Restart);
+    cmd.is_out = false;
+    cmd.handle = hwi;
+    send_pump_cmd(&mut cmd);
+    cmd.result
 }
 
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "system" fn waveInStop(hwi: usize) -> u32 {
-    let Some(slot) = get_stream_slot(hwi, false) else {
-        return MMSYSERR_INVALHANDLE;
-    };
-    WAVE_LOCK.lock();
-    let s = unsafe { &mut *(*WAVE_STATE.get()).streams.add(slot) };
-    s.paused = true;
-    let client = unsafe { com_addref_opt(s.client) };
-    WAVE_LOCK.unlock();
-    if !client.as_raw().is_null() {
-        let _ = unsafe { ac_stop(client.as_raw()) };
-    }
-    MMSYSERR_NOERROR
+    let mut cmd = make_cmd(CmdKind::Pause);
+    cmd.is_out = false;
+    cmd.handle = hwi;
+    send_pump_cmd(&mut cmd);
+    cmd.result
 }
 
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "system" fn waveInReset(hwi: usize) -> u32 {
-    let Some(slot) = get_stream_slot(hwi, false) else {
-        return MMSYSERR_INVALHANDLE;
-    };
-    WAVE_LOCK.lock();
-    let s = unsafe { &mut *(*WAVE_STATE.get()).streams.add(slot) };
-    s.paused = true;
-    let client = unsafe { com_addref_opt(s.client) };
-    WAVE_LOCK.unlock();
-    if !client.as_raw().is_null() {
-        let _ = unsafe { ac_stop(client.as_raw()) };
-        let _ = unsafe { ac_reset(client.as_raw()) };
-    }
-    MMSYSERR_NOERROR
+    let mut cmd = make_cmd(CmdKind::Reset);
+    cmd.is_out = false;
+    cmd.handle = hwi;
+    send_pump_cmd(&mut cmd);
+    cmd.result
 }
 
 #[cfg(not(test))]
@@ -1924,12 +2431,7 @@ pub unsafe extern "system" fn waveInGetID(hwi: usize, out_id: *mut u32) -> u32 {
 
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
-pub extern "system" fn waveInMessage(
-    _hwi: usize,
-    _msg: u32,
-    _p1: usize,
-    _p2: usize,
-) -> u32 {
+pub extern "system" fn waveInMessage(_hwi: usize, _msg: u32, _p1: usize, _p2: usize) -> u32 {
     MMSYSERR_NOTSUPPORTED
 }
 
@@ -2497,42 +2999,27 @@ pub unsafe extern "system" fn mixerSetControlDetails(
     } else {
         unsafe { &mut *st.in_devs.add(idx) }
     };
-    let mut vol_opt = None;
-    let mut mute_opt = None;
+    let mut cmd = make_cmd(CmdKind::MixerApply);
+    cmd.is_out = is_out;
+    cmd.dev_id = idx as u32;
     if d.dwControlID == CTRL_ID_VOLUME {
         let clamped = val.min(0xFFFF);
         ep.volume = clamped | (clamped << 16);
-        vol_opt = Some(clamped as u16);
+        cmd.apply_vol = true;
+        cmd.val = clamped;
     } else if d.dwControlID == CTRL_ID_MUTE {
         ep.mute = if val != 0 { 1 } else { 0 };
-        mute_opt = Some(ep.mute);
+        cmd.apply_mute = true;
+        cmd.mute_val = ep.mute;
     } else {
         WAVE_LOCK.unlock();
         return MIXERR_INVALCONTROL;
     }
-    // Apply to any open stream on the same device.
-    let mut live_vol = ComPtr(ptr::null_mut());
-    if !st.streams.is_null() {
-        let mut i = 0usize;
-        while i < MAX_STREAMS {
-            let s = unsafe { &mut *st.streams.add(i) };
-            if s.in_use && s.is_out == is_out && (s.dev_idx as usize == idx || s.dev_idx == 0x3F) {
-                if !s.vol_iface.is_null() {
-                    live_vol = unsafe { com_addref_opt(s.vol_iface) };
-                    break;
-                }
-            }
-            i += 1;
-        }
-    }
+    let has_streams = st.active_streams > 0;
     WAVE_LOCK.unlock();
-    if !live_vol.as_raw().is_null() {
-        if let Some(v) = vol_opt {
-            let _ = unsafe { sav_set_master_volume(live_vol.as_raw(), volume_word_to_f32(v), ptr::null()) };
-        }
-        if let Some(m) = mute_opt {
-            let _ = unsafe { sav_set_mute(live_vol.as_raw(), m, ptr::null()) };
-        }
+
+    if has_streams {
+        send_pump_cmd(&mut cmd);
     }
     MMSYSERR_NOERROR
 }
@@ -2544,32 +3031,13 @@ pub extern "system" fn mixerMessage(_hmix: usize, _msg: u32, _p1: usize, _p2: us
 }
 
 // ---------------------------------------------------------------------------
-// PlaySound{A,W} and sndPlaySound{A,W}
+// PlaySound{A,W} and sndPlaySound{A,W} (generation-coordinated)
 // ---------------------------------------------------------------------------
 
 #[cfg(not(test))]
-const SND_ASYNC: u32 = 0x0001;
+static PS_GEN: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(test))]
-const SND_NODEFAULT: u32 = 0x0002;
-#[cfg(not(test))]
-const SND_MEMORY: u32 = 0x0004;
-#[cfg(not(test))]
-const SND_LOOP: u32 = 0x0008;
-#[cfg(not(test))]
-const SND_NOSTOP: u32 = 0x0010;
-#[cfg(not(test))]
-const SND_ALIAS: u32 = 0x0001_0000;
-#[cfg(not(test))]
-const SND_ALIAS_ID: u32 = 0x0011_0000;
-#[cfg(not(test))]
-const SND_FILENAME: u32 = 0x0002_0000;
-#[cfg(not(test))]
-const SND_RESOURCE: u32 = 0x0004_0004;
-
-#[cfg(not(test))]
-static PS_STOP: AtomicBool = AtomicBool::new(false);
-#[cfg(not(test))]
-static PS_PLAYING: AtomicBool = AtomicBool::new(false);
+static PS_ACTIVE_GEN: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(not(test))]
 struct PlaySoundReq {
@@ -2578,6 +3046,7 @@ struct PlaySoundReq {
     owned_len: usize,
     hmod: *mut c_void,
     flags: u32,
+    generation: u64,
 }
 
 #[cfg(not(test))]
@@ -2608,12 +3077,8 @@ unsafe fn open_sound_mmio(req: &PlaySoundReq) -> (*mut c_void, *mut u8, usize) {
                 mem_len = unsafe { SizeofResource(req.hmod, hres) as usize };
             }
         }
-    } else if (req.flags & SND_MEMORY) != 0 {
-        mem_ptr = if !req.owned_buf.is_null() {
-            req.owned_buf
-        } else {
-            req.sound as *mut u8
-        };
+    } else if play_sound_is_memory(req.flags) {
+        mem_ptr = req.sound as *mut u8;
     }
 
     if !mem_ptr.is_null() {
@@ -2631,7 +3096,7 @@ unsafe fn open_sound_mmio(req: &PlaySoundReq) -> (*mut c_void, *mut u8, usize) {
         }
     }
 
-    if req.sound.is_null() || (req.sound as usize) < 0x10000 {
+    if !play_sound_is_string(req.flags, req.sound as usize) {
         return (ptr::null_mut(), ptr::null_mut(), 0);
     }
 
@@ -2738,32 +3203,42 @@ unsafe fn play_sound_sync(req: &PlaySoundReq) -> bool {
         if unsafe { mmio::mmioDescend(hmmio, &mut ck, &riff, mmio::MMIO_FINDCHUNK) }
             == MMSYSERR_NOERROR
             && ck.cksize >= 16
-            && ck.cksize <= 4096
+            && ck.cksize <= MAX_WAVE_FORMAT_BYTES as u32
         {
             fmt_buf = unsafe { heap_alloc_zero(ck.cksize.max(size_of::<WAVEFORMATEX>() as u32) as usize) };
             if !fmt_buf.is_null()
                 && unsafe { mmio::mmioRead(hmmio, fmt_buf, ck.cksize as i32) } >= 16
             {
                 let _ = unsafe { mmio::mmioAscend(hmmio, &mut ck, 0) };
+                let tag = unsafe { ptr::read_unaligned(fmt_buf as *const u16) };
+                let cb_sz = if tag == WAVE_FORMAT_PCM || ck.cksize < 18 {
+                    0
+                } else {
+                    unsafe { ptr::read_unaligned(fmt_buf.add(16) as *const u16) }
+                };
+                let fmt_ok = copy_wave_format_len(tag, cb_sz)
+                    .is_some_and(|need| (ck.cksize as usize) >= need);
                 let mut data_ck = unsafe { core::mem::zeroed::<MMCKINFO>() };
                 data_ck.ckid = u32::from_le_bytes(*b"data");
-                if unsafe { mmio::mmioDescend(hmmio, &mut data_ck, &riff, mmio::MMIO_FINDCHUNK) }
-                    == MMSYSERR_NOERROR
+                if fmt_ok
+                    && unsafe { mmio::mmioDescend(hmmio, &mut data_ck, &riff, mmio::MMIO_FINDCHUNK) }
+                        == MMSYSERR_NOERROR
                     && data_ck.cksize > 0
                     && data_ck.cksize <= 16 * 1024 * 1024
                 {
                     let mut hwave = 0usize;
                     let ev = unsafe { CreateEventW(ptr::null_mut(), 0, 0, ptr::null()) };
-                    if unsafe {
-                        waveOutOpen(
-                            &mut hwave,
-                            WAVE_MAPPER,
-                            fmt_buf as *const WAVEFORMATEX,
-                            ev as usize,
-                            0,
-                            0x0005_0000, // CALLBACK_EVENT
-                        )
-                    } == MMSYSERR_NOERROR
+                    if !ev.is_null()
+                        && unsafe {
+                            waveOutOpen(
+                                &mut hwave,
+                                WAVE_MAPPER,
+                                fmt_buf as *const WAVEFORMATEX,
+                                ev as usize,
+                                0,
+                                0x0005_0000, // CALLBACK_EVENT
+                            )
+                        } == MMSYSERR_NOERROR
                     {
                         pcm_buf = unsafe { heap_alloc_zero(data_ck.cksize as usize) };
                         if !pcm_buf.is_null() {
@@ -2771,7 +3246,7 @@ unsafe fn play_sound_sync(req: &PlaySoundReq) -> bool {
                             if read_n > 0 {
                                 ok = true;
                                 loop {
-                                    if PS_STOP.load(Ordering::Acquire) {
+                                    if PS_GEN.load(Ordering::Acquire) != req.generation {
                                         break;
                                     }
                                     let mut hdr = WAVEHDR {
@@ -2788,11 +3263,21 @@ unsafe fn play_sound_sync(req: &PlaySoundReq) -> bool {
                                         waveOutPrepareHeader(hwave, &mut hdr, size_of::<WAVEHDR>() as u32)
                                     } == MMSYSERR_NOERROR
                                     {
-                                        let _ = unsafe {
+                                        if unsafe {
                                             waveOutWrite(hwave, &mut hdr, size_of::<WAVEHDR>() as u32)
-                                        };
-                                        if !ev.is_null() {
-                                            unsafe { WaitForSingleObject(ev, INFINITE) };
+                                        } == MMSYSERR_NOERROR
+                                        {
+                                            loop {
+                                                let cur = unsafe { ptr::read_unaligned(&hdr) };
+                                                if (cur.dwFlags & WHDR_DONE) != 0 {
+                                                    break;
+                                                }
+                                                if PS_GEN.load(Ordering::Acquire) != req.generation {
+                                                    waveOutReset(hwave);
+                                                    break;
+                                                }
+                                                unsafe { WaitForSingleObject(ev, 25) };
+                                            }
                                         }
                                         let _ = unsafe {
                                             waveOutUnprepareHeader(
@@ -2808,7 +3293,7 @@ unsafe fn play_sound_sync(req: &PlaySoundReq) -> bool {
                                 }
                             }
                         }
-                        waveOutClose(hwave);
+                        let _ = waveOutClose(hwave);
                     }
                     if !ev.is_null() {
                         unsafe { CloseHandle(ev) };
@@ -2840,21 +3325,22 @@ unsafe extern "system" fn play_sound_thread(param: *mut c_void) -> u32 {
         return 0;
     }
     let self_mod = unsafe { (*ctx).hmod_self };
-    let owned_sound = unsafe { (*ctx).req.sound };
     let owned_buf = unsafe { (*ctx).req.owned_buf };
+    let my_gen = unsafe { (*ctx).req.generation };
     let req = PlaySoundReq {
-        sound: owned_sound,
+        sound: unsafe { (*ctx).req.sound },
         owned_buf,
         owned_len: unsafe { (*ctx).req.owned_len },
         hmod: unsafe { (*ctx).req.hmod },
         flags: unsafe { (*ctx).req.flags },
+        generation: my_gen,
     };
     unsafe { heap_free(ctx as *mut u8) };
     let _ = unsafe { play_sound_sync(&req) };
     if !owned_buf.is_null() {
         unsafe { heap_free(owned_buf) };
     }
-    PS_PLAYING.store(false, Ordering::Release);
+    let _ = PS_ACTIVE_GEN.compare_exchange(my_gen, 0, Ordering::SeqCst, Ordering::Acquire);
     if !self_mod.is_null() {
         unsafe { FreeLibraryAndExitThread(self_mod, 0) };
     }
@@ -2869,13 +3355,20 @@ pub unsafe extern "system" fn PlaySoundW(
     flags: u32,
 ) -> i32 {
     if psz_sound.is_null() {
-        PS_STOP.store(true, Ordering::Release);
+        PS_GEN.fetch_add(1, Ordering::SeqCst);
+        PS_ACTIVE_GEN.store(0, Ordering::Release);
         return 1;
     }
-    if (flags & SND_NOSTOP) != 0 && PS_PLAYING.load(Ordering::Acquire) {
+    if (flags & SND_NOSTOP) != 0 && PS_ACTIVE_GEN.load(Ordering::Acquire) != 0 {
         return 0;
     }
-    PS_STOP.store(false, Ordering::Release);
+    let my_gen = PS_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let my_gen = if my_gen == 0 {
+        PS_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    } else {
+        my_gen
+    };
+
     if (flags & SND_ASYNC) != 0 {
         let mut self_mod: *mut c_void = ptr::null_mut();
         if unsafe {
@@ -2888,8 +3381,7 @@ pub unsafe extern "system" fn PlaySoundW(
         {
             return 0;
         }
-        let is_str = (flags & (SND_MEMORY | SND_RESOURCE | SND_ALIAS_ID)) == 0
-            && (psz_sound as usize) >= 0x10000;
+        let is_str = play_sound_is_string(flags, psz_sound as usize);
         let mut owned_buf: *mut u8 = ptr::null_mut();
         let mut sound_ptr = psz_sound;
         if is_str {
@@ -2918,9 +3410,19 @@ pub unsafe extern "system" fn PlaySoundW(
                 owned_len: 0,
                 hmod,
                 flags,
+                generation: my_gen,
             };
         }
-        PS_PLAYING.store(true, Ordering::Release);
+        if PS_GEN.load(Ordering::SeqCst) == my_gen {
+            PS_ACTIVE_GEN.store(my_gen, Ordering::Release);
+        } else {
+            unsafe {
+                heap_free(owned_buf);
+                heap_free(ctx as *mut u8);
+                FreeLibrary(self_mod);
+            }
+            return 1;
+        }
         let h = unsafe {
             CreateThread(
                 ptr::null_mut(),
@@ -2932,7 +3434,7 @@ pub unsafe extern "system" fn PlaySoundW(
             )
         };
         if h.is_null() {
-            PS_PLAYING.store(false, Ordering::Release);
+            let _ = PS_ACTIVE_GEN.compare_exchange(my_gen, 0, Ordering::SeqCst, Ordering::Acquire);
             unsafe {
                 heap_free(owned_buf);
                 heap_free(ctx as *mut u8);
@@ -2943,16 +3445,22 @@ pub unsafe extern "system" fn PlaySoundW(
         unsafe { CloseHandle(h) };
         return 1;
     }
+
+    if PS_GEN.load(Ordering::SeqCst) == my_gen {
+        PS_ACTIVE_GEN.store(my_gen, Ordering::Release);
+    } else {
+        return 1;
+    }
     let req = PlaySoundReq {
         sound: psz_sound,
         owned_buf: ptr::null_mut(),
         owned_len: 0,
         hmod,
         flags,
+        generation: my_gen,
     };
-    PS_PLAYING.store(true, Ordering::Release);
     let ok = unsafe { play_sound_sync(&req) };
-    PS_PLAYING.store(false, Ordering::Release);
+    let _ = PS_ACTIVE_GEN.compare_exchange(my_gen, 0, Ordering::SeqCst, Ordering::Acquire);
     if ok { 1 } else { 0 }
 }
 
@@ -2966,8 +3474,7 @@ pub unsafe extern "system" fn PlaySoundA(
     if psz_sound.is_null() {
         return unsafe { PlaySoundW(ptr::null(), hmod, flags) };
     }
-    let is_str = (flags & (SND_MEMORY | SND_ALIAS_ID)) == 0 && (psz_sound as usize) >= 0x10000;
-    if is_str {
+    if play_sound_is_string(flags, psz_sound as usize) {
         let w = unsafe { acp_to_wide_alloc(psz_sound) };
         if w.is_null() {
             return 0;

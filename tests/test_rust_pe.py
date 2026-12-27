@@ -629,6 +629,19 @@ class RustPeTests(unittest.TestCase):
                 181,
                 96 * 1024,
             ),
+            "winmm.dll": (
+                {
+                    "advapi32.dll",
+                    "dinput8.dll",
+                    "kernel32.dll",
+                    "msacm32.dll",
+                    "ntdll.dll",
+                    "ole32.dll",
+                    "user32.dll",
+                },
+                189,
+                96 * 1024,
+            ),
         }
         for dll_name, (allowed_dlls, expected_count, max_size) in specs.items():
             with self.subTest(dll=dll_name):

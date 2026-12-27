@@ -803,6 +803,26 @@ TARGETS: dict[str, PeTarget] = {
         wine_builtin=True,
         default_stage_subdir="rust-pe/x86_64-windows",
     ),
+    "winmm": PeTarget(
+        name="winmm",
+        kind="dll",
+        source="win32/dll/winmm/lib.rs",
+        output_name="winmm.dll",
+        entry="_DllMainCRTStartup",
+        import_defs=(
+            "win32/dll/winmm/advapi32.def",
+            "win32/dll/winmm/dinput8.def",
+            "win32/dll/winmm/kernel32.def",
+            "win32/dll/winmm/msacm32.def",
+            "win32/dll/winmm/ntdll.def",
+            "win32/dll/winmm/ole32.def",
+            "win32/dll/winmm/user32.def",
+        ),
+        export_def="win32/dll/winmm/exports.def",
+        include_syms=("winmm_stub_zero",),
+        wine_builtin=True,
+        default_stage_subdir="rust-pe/x86_64-windows",
+    ),
 }
 
 

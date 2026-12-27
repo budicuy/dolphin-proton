@@ -1,0 +1,8 @@
+LIBRARY user32.dll
+EXPORTS
+    DispatchMessageA
+    GetMessageA
+    IsWindow
+    PostMessageA
+    PostThreadMessageA
+    PostThreadMessageW

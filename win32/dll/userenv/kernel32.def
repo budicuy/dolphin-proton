@@ -1,0 +1,15 @@
+LIBRARY kernel32.dll
+EXPORTS
+    GetProcessHeap
+    HeapAlloc
+    HeapFree
+    LocalFree
+    GetLastError
+    SetLastError
+    GetEnvironmentVariableW
+    ExpandEnvironmentStringsA
+    ExpandEnvironmentStringsW
+    GetComputerNameW
+    GetCurrentProcess
+    IsWow64Process
+    WideCharToMultiByte

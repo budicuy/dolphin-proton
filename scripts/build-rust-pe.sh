@@ -58,6 +58,10 @@ if stamp_matches rust-pe "$STAMP_KEY" \
     && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/dwmapi.dll" ]] \
     && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/powrprof.dll" ]] \
     && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/cryptbase.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/userenv.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/wtsapi32.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/hid.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/pdh.dll" ]] \
     && [[ -f "$STAGE_DIR/bridges/x86_64-windows/dolphin-endfield-bridge.exe" ]] \
     && [[ -f "$STAGE_DIR/bridges/x86_64-windows/dolphin-silver-palace-bridge.exe" ]] \
     && [[ -f "$STAGE_DIR/bridges/x86_64-windows/dolphin-xxmi-bridge.exe" ]]; then

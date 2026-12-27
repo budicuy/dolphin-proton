@@ -1,0 +1,15 @@
+LIBRARY kernel32.dll
+EXPORTS
+    GetProcessHeap
+    HeapAlloc
+    HeapFree
+    GetLastError
+    SetLastError
+    OpenProcess
+    CloseHandle
+    DuplicateHandle
+    GetCurrentProcessId
+    ProcessIdToSessionId
+    GetComputerNameW
+    GetSystemTimeAsFileTime
+    WideCharToMultiByte

@@ -1,0 +1,24 @@
+EXPORTS
+    userenv_ord_138=USERENV_138 @138 NONAME
+    CreateAppContainerProfile=userenv_stub_enotimpl @139
+    CreateEnvironmentBlock @140
+    DestroyEnvironmentBlock @141
+    EnterCriticalPolicySection @142
+    ExpandEnvironmentStringsForUserA @143
+    ExpandEnvironmentStringsForUserW @144
+    GetAllUsersProfileDirectoryA=userenv_stub_false @145
+    GetAllUsersProfileDirectoryW=userenv_stub_false @146
+    GetAppliedGPOListW=userenv_stub_access_denied @147
+    GetDefaultUserProfileDirectoryA=userenv_stub_false @148
+    GetDefaultUserProfileDirectoryW=userenv_stub_false @149
+    GetProfilesDirectoryA @150
+    GetProfilesDirectoryW @151
+    GetProfileType @152
+    GetUserProfileDirectoryA @153
+    GetUserProfileDirectoryW @154
+    LeaveCriticalPolicySection=userenv_stub_true @155
+    LoadUserProfileA @156
+    LoadUserProfileW @157
+    RegisterGPNotification=userenv_stub_true @158
+    UnloadUserProfile=userenv_stub_false @159
+    UnregisterGPNotification=userenv_stub_true @160

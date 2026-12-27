@@ -1,0 +1,8 @@
+LIBRARY ntdll.dll
+EXPORTS
+    RtlInitUnicodeString
+    RtlCreateEnvironment
+    RtlDestroyEnvironment
+    RtlSetEnvironmentVariable
+    RtlQueryEnvironmentVariable_U
+    RtlExpandEnvironmentStrings_U

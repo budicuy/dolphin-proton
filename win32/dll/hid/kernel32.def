@@ -1,0 +1,11 @@
+LIBRARY kernel32.dll
+EXPORTS
+    DisableThreadLibraryCalls
+    CreateEventW
+    DeviceIoControl
+    GetOverlappedResult
+    CloseHandle
+    GetLastError
+    GetProcessHeap
+    HeapAlloc
+    HeapFree

@@ -1,0 +1,19 @@
+LIBRARY kernel32.dll
+EXPORTS
+    GetProcessHeap
+    HeapAlloc
+    HeapFree
+    MultiByteToWideChar
+    WideCharToMultiByte
+    GetTickCount64
+    GetComputerNameW
+    GetLocalTime
+    SystemTimeToFileTime
+    IsBadReadPtr
+    CreateEventW
+    SetEvent
+    CreateThread
+    ExitThread
+    WaitForSingleObject
+    CloseHandle
+    GetLastError

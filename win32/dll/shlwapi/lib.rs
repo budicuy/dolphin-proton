@@ -350,14 +350,17 @@ pub(crate) unsafe fn w_strlen_bounded(p: *const u16, max_len: usize) -> usize {
     n
 }
 
+#[cfg(all(target_os = "windows", not(test)))]
 pub(crate) fn is_int_resource_a(p: *const u8) -> bool {
     (p as usize) >> 16 == 0
 }
 
+#[cfg(all(target_os = "windows", not(test)))]
 pub(crate) fn is_int_resource_w(p: *const u16) -> bool {
     (p as usize) >> 16 == 0
 }
 
+#[cfg(all(target_os = "windows", not(test)))]
 pub(crate) unsafe fn copy_ascii_to_u16(dst: *mut u16, cap: usize, src: &[u8]) -> usize {
     if dst.is_null() || cap == 0 {
         return 0;
@@ -372,6 +375,7 @@ pub(crate) unsafe fn copy_ascii_to_u16(dst: *mut u16, cap: usize, src: &[u8]) ->
     n
 }
 
+#[cfg(all(target_os = "windows", not(test)))]
 pub(crate) unsafe fn copy_u16_bounded(dst: *mut u16, cap: usize, src: *const u16) -> usize {
     if dst.is_null() || cap == 0 {
         return 0;

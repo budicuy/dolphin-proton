@@ -15,10 +15,23 @@ INPUT_HASH="$(
 )"
 STAMP_KEY="rust-unix:${INPUT_HASH}:x86_64-unknown-linux-gnu:${DOLPHIN_MARCH}"
 
-if stamp_matches rust-unix "$STAMP_KEY" \
-    && [[ -f "$STAGE_DIR/rust-unix/x86_64-unix/crypt32.so" ]] \
-    && [[ -f "$STAGE_DIR/rust-unix/x86_64-unix/dnsapi.so" ]] \
-    && [[ -f "$STAGE_DIR/rust-unix/x86_64-unix/ws2_32.so" ]]; then
+EXPECTED_UNIX_LIBS=(
+    crypt32.so dnsapi.so ws2_32.so
+    winspool.so amd_ags_x64.so msv1_0.so mmdevapi.so wineusb.so
+    dwrite.so mountmgr.so secur32.so
+    bcrypt.so nsiproxy.so winebus.so
+    winepipewire.so
+)
+
+all_staged=1
+for so in "${EXPECTED_UNIX_LIBS[@]}"; do
+    if [[ ! -f "$STAGE_DIR/rust-unix/x86_64-unix/$so" ]]; then
+        all_staged=0
+        break
+    fi
+done
+
+if stamp_matches rust-unix "$STAMP_KEY" && [[ "$all_staged" -eq 1 ]]; then
     echo "[rust-unix] up to date"
     exit 0
 fi

@@ -10,13 +10,13 @@
 
 ---
 
-## Posisi Baseline Saat Ini (`feat/deep-trim-size-optimization` @ `572cac5`, pasca Fase 1 Selesai)
+## Posisi Baseline Saat Ini (`exp/phase2-rust-unixlib` @ `4b9cc32`, pasca Fase 2 Selesai — menunggu merge)
 
 ### Sudah 100% Native Rust / Non-Wine (Selesai)
-- [x] `proton` CLI runner (`target/release/dolphin-proton`), cold prefix bootstrapper (`seed.bin.zlib`, `317.8 KiB` / `325,477 B`, default `DOLPHIN_PROTON_GENERATE_SEED=1`, 0 panggilan `wineboot.exe`)
+- [x] `proton` CLI runner (`target/release/dolphin-proton`), cold prefix bootstrapper (`seed.bin.zlib`, `316,7 KiB` / `324,302 B`, default `DOLPHIN_PROTON_GENERATE_SEED=1`, 0 panggilan `wineboot.exe`)
 - [x] 3 Win32 PE64 game bridges di `files/bin/win32/` (`dolphin-endfield-bridge.exe`, `dolphin-silver-palace-bridge.exe`, `dolphin-xxmi-bridge.exe`) + `steam.exe` shim
 - [x] **59 PE64 Rust `#![no_std]` (`0,49 MiB` / `516,096 B` stripped; `58` `.dll`/`.ax` + `steam.exe`):** `wined3d`, `opengl32`, `version`, `xinput1_3`, `xinput1_4`, `xinput9_1_0`, `xinputuap`, `msxml3`, `msxml6`, `oledb32`, `msdaps`, `msisip`, `mfh264enc`, `l3codecx`, `mfwmaaec`, `wmvdecod`, `wmadmod`, `mfasfsrcsnk`, `avicap32`, `difxapi`, `sensapi`, `wevtsvc`, `icmp`, `normaliz`, `security`, `sfc`, `wmi`, `usp10`, `lz32`, `shfolder`, `iprop`, `psapi`, `audioses`, `mferror`, `bcryptprimitives`, `msimg32`, `avrt`, `atlthunk`, `nsi`, `dwmapi`, `powrprof`, `cryptbase`, `userenv`, `wtsapi32`, `hid`, `pdh`, `d2d1`, `evr`, `cryptui`, `wldap32`, `mscms`, `dsound`, `cfgmgr32`, `propsys`, `bcrypt`, `iphlpapi`, `winmm`, `shlwapi` *(+ `steam.exe`)*
-- [x] **3 ELF Unixlib Rust `#![no_std]` (`0,03 MiB`, `DT_NEEDED: [libc.so.6]`):** `crypt32.so`, `dnsapi.so`, `ws2_32.so`
+- [x] **15 ELF Unixlib Rust `#![no_std]` (`359,528 B` / `351,1 KiB`, `DT_NEEDED <= {libc.so.6}`, max `GLIBC <= 2.34`):** `crypt32.so`, `dnsapi.so`, `ws2_32.so`, `winspool.so`, `amd_ags_x64.so`, `msv1_0.so`, `mmdevapi.so`, `wineusb.so`, `dwrite.so`, `mountmgr.so`, `secur32.so`, `bcrypt.so`, `nsiproxy.so`, `winebus.so`, `winepipewire.so` *(`winepulse.so` & `winealsa.so` dihapus permanen)*
 - [x] **32 PE32 WoW64 stubs export-exact (`0,53 MiB`)** dari generator Python murni (`scripts/shrink-wow64-stubs.py`; 0 binary C Wine 32-bit tersisa)
 - [x] **`dolphin-wineserver` Fondasi + Wave 2 (`561 KiB`, opt-in `DOLPHIN_PROTON_RUST_WINESERVER=1`):** codegen 312 opcode / proto v932, wrapper `/dev/ntsync`, proxy `poll()`, engine Registry penuh (13 Registry + 8 handle opcodes), fix Yama `-f` foreground child — **14/14 E2E PASS**
 
@@ -24,11 +24,11 @@
 | Direktori | File Wine Tersisa | Ukuran | Catatan |
 |---|---:|---:|---|
 | `files/bin/` | 2 | `0,93 MiB` | `wineserver` (`939,2 KiB`), `wine` (`9,9 KiB`) |
-| `files/lib/wine/x86_64-unix/` | 24 | `5,06 MiB` | 20 `.so` + 4 loader (`wine`, `wine64`, `wine-preloader`, `wine64-preloader`) |
+| `files/lib/wine/x86_64-unix/` | 10 *(25 total incl. 15 Rust)* | `4,47 MiB` *(C Wine only; `5,042,264 B` total)* | 6 `.so` (`ntdll.so`, `win32u.so`, `winevulkan.so`, `winewayland.so`, `winex11.so`, `winegstreamer.so`) + 4 loader (`wine`, `wine64`, `wine-preloader`, `wine64-preloader`) |
 | `files/lib/wine/x86_64-windows/` | 224 *(283 total incl. 59 Rust)* | `38,30 MiB` | 179 `.dll` (+58 Rust incl. `l3codecx.ax`), 17 `.exe` (+`steam.exe`), 20 `.sys`, 4 `.drv`, 2 `.tlb`, 1 `.cpl`, 0 `.ocx`, 0 `.com` |
 | `files/share/wine/` | 81 | `6,66 MiB` | 24 NLS (`5,81 MiB`), 56 fonts (`791,9 KiB`), 0 winmd, `wine.inf` (tersinkronisasi) |
 
-*(Total runner unpacked terukur: **`102,434,727 B` / `97,69 MiB`**, termasuk `seed.bin.zlib` `325,477 B` — turun `-21,59 MiB` dari baseline `f92ad4c`; arsip `.tar.zst`: **`26,000,702 B` / `24,80 MiB`**; `shell32.dll`: `1,265,664 B`; `i386-windows`: `32` stubs / `557,568 B`; laporan lengkap: `docs/phase1-full-report.md`.)*
+*(Total runner unpacked terukur: **`102,141,972 B` / `97,41 MiB`**, termasuk `seed.bin.zlib` `324,302 B` — turun `-21,87 MiB` dari baseline `f92ad4c`; arsip `.tar.zst`: **`25,939,376 B` / `24,74 MiB`**; `shell32.dll`: `1,265,664 B`; `i386-windows`: `32` stubs / `557,568 B`; laporan lengkap: `docs/phase1-full-report.md` & `docs/phase2-full-report.md`.)*
 
 *(Komponen non-Wine terpisah yang tidak termasuk target penghapusan Wine: DXVK `7,82 MiB`, VKD3D-Proton `5,47 MiB`, NVAPI `1,66 MiB`, ICU 68.2 `14,50 MiB`, GStreamer fallback `15,60 MiB` — opsi pengurangan GStreamer tercatat di Fase 4B.)*
 
@@ -91,23 +91,24 @@
 > Melanjutkan pola sukses `crypt32.so`, `dnsapi.so`, `ws2_32.so` (`DT_NEEDED: [libc.so.6]`, zero `ntdll.so`).
 
 ### 2A — Tiny Unixlib (`6–34 KiB`)
-- [ ] `winspool.so` (`6,4K`) — stub minimal / prune jika tak dipakai printing
-- [ ] `amd_ags_x64.so` (`9,0K`) — AMD AGS thunk minimal (GPU NVIDIA tidak membutuhkannya; jaga kompatibilitas AMD)
-- [ ] `msv1_0.so` (`9,8K`) — NTLM auth minimal
-- [ ] `mmdevapi.so` (`10,5K`) — jembatan enumerasi audio ke backend PipeWire Rust
-- [ ] `wineusb.so` (`15,4K`) — audit zero-hit atau port minimal
-- [ ] `dwrite.so` (`17,0K`) — fontconfig/freetype Rust wrapper
-- [ ] `mountmgr.so` (`27,8K`) — pemetaan drive & disk metadata langsung via `/proc/mounts` + `statvfs`
-- [ ] `secur32.so` (`33,8K`) — TLS/Schannel Rust (evaluasi `rustls` vs `libgnutls` sistem)
+- [x] `winspool.so` (`6,544 B → 4,136 B`, `DT_NEEDED: []`) — stub minimal zero libc imports
+- [x] `amd_ags_x64.so` (`9,216 B → 6,280 B`, `GLIBC 2.34`) — AMD AGS DRM thunk minimal (jaga kompatibilitas AMD)
+- [x] `msv1_0.so` (`10,032 B → 4,520 B`, `GLIBC 2.2.5`) — NTLM auth minimal
+- [x] `mmdevapi.so` (`10,752 B → 6,336 B`, `GLIBC 2.2.5`) — jembatan spatial audio Rust
+- [x] `wineusb.so` (`15,808 B → 10,864 B`, `GLIBC 2.34`) — lazy `libusb` USB unixlib minimal
+- [x] `dwrite.so` (`17,448 B → 14,416 B`, `GLIBC 2.34`) — lazy `libfreetype.so.6` Rust bridge
+- [x] `mountmgr.so` (`28,488 B → 22,880 B`, `GLIBC 2.34`) — `/proc/mounts` + `statvfs` + `/sys/block`, zero D-Bus
+- [x] `secur32.so` (`34,640 B → 24,896 B`, `GLIBC 2.34`) — `22/22` funcs TLS/Schannel lazy `libgnutls.so.30` (`calloc` + export check)
 
 ### 2B — Crypto, Netlink & Low-Latency Input (`57–86 KiB`)
-- [ ] `bcrypt.so` (`57,2K`) — implementasi RustCrypto (`AES-NI`/`SHA-NI` hardware accel) untuk enkripsi login/anti-cheat cepat
-- [ ] `nsiproxy.so` (`61,6K`) — Linux netlink (`NETLINK_ROUTE`) langsung di Rust, zero shell/C overhead
-- [ ] **`winebus.so` (`86,1K`) — prioritas input latency:** port enumerasi gamepad ke `evdev`/`hidraw` Rust zero-copy (latency input controller minimum, integrasi penuh dengan `xinput1_3/1_4` Rust)
+- [x] `bcrypt.so` (`58,576 B → 55,496 B`, `GLIBC 2.34`) — `18/18` funcs, runtime `CPUID` AES-NI/PCLMULQDQ + constant-time SW + 3DES-CBC + lazy GnuTLS/GMP/gcrypt (`win32/dll/bcrypt/` hardened)
+- [x] `nsiproxy.so` (`63,048 B → 57,520 B`, `GLIBC 2.34`) — `7/0` funcs, Linux `NETLINK_ROUTE` + `/proc/net/*` + ICMP
+- [x] **`winebus.so` (`88,152 B → 39,120 B`, `-55,6%`, `GLIBC 2.14`) — zero `libudev`/SDL2:** `hidraw`→`evdev` Rust + Xbox/DS4/DS5/Switch Pro + `FF_RUMBLE`
 
 ### 2C — Audio Low-Latency (`65–122 KiB`, buang 3 `.so` sekaligus)
-- [ ] Bangun **1 backend PipeWire native Rust** menggantikan `winepipewire.so` (`121,7K`), dengan ring-buffer lock-free & buffer quantum rendah
-- [ ] **Buang permanen** `winepulse.so` (`84,6K`) & `winealsa.so` (`65,0K`) setelah PipeWire Rust terverifikasi di 14 game
+- [x] Backend **`winepipewire.so` (`124,624 B → 81,728 B`, `GLIBC 2.34`)** — `39/39` funcs, PipeWire `>= 1.2.0` probe + SPSC ring-buffer lock-free + Pulse/ALSA render-only fallback + empty MIDI stub + `FutexMutex`/`SigQuitGuard`
+- [x] **Dibuang permanen** `winepulse.so` (`86,640 B`) & `winealsa.so` (`66,576 B`) via Wine `v15` (`--without-pulse --without-alsa`)
+- [x] **Laporan lengkap Fase 2:** `docs/phase2-full-report.md` (`14` C `.so` dieliminasi, `620,544 B → 328,192 B`, `-47,1%`, E2E `14/14` + WuWa 5 menit `304.7s PASS` + `wuwa,hsr` sanity `4b9cc32 PASS`)
 
 ---
 

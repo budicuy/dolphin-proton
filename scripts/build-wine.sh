@@ -5,7 +5,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 FULL_ICONS="${DOLPHIN_PROTON_FULL_ICONS:-0}"
 PATCH_HASH="$(hash_patches "$REPO_ROOT/patches/wine")"
-STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-ultra-slim-icons${FULL_ICONS}-v13:${PATCH_HASH}"
+STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-ultra-slim-icons${FULL_ICONS}-v14:${PATCH_HASH}"
 
 if stamp_matches "wine" "$STAMP_KEY" && [[ -x "$STAGE_DIR/wine/usr/bin/wine" ]]; then
     echo "[wine] stamp matches ($STAMP_KEY), skipping build"
@@ -188,6 +188,9 @@ WINE_DISABLED_MODULES=(
     # Phase 1 Wave 1A-Core-1 Rust #![no_std] PE64 replacements
     # (keep nsi/cryptbase enabled for i386 WoW64 source; all 5 x64 DLLs overridden by Rust)
     enable_atlthunk=no enable_dwmapi=no enable_powrprof=no
+    # Phase 1 Wave 1A-Core-2 Rust #![no_std] PE64 replacements
+    # (keep userenv/hid enabled for i386 WoW64 & Wine link; all 4 x64 DLLs overridden by Rust)
+    enable_wtsapi32=no enable_pdh=no
     # Phase 0 full audit dead-weight (168 verified 0-hit modules, docs/phase0-full-audit.md)
     enable_acledit=no enable_aclui=no enable_activeds_tlb=no enable_adsldpc=no
     enable_amsi=no enable_atmlib=no enable_authz=no enable_bcp47langs=no

@@ -4275,6 +4275,192 @@ assert funcs[1](None) == 0
 """
             subprocess.run([sys.executable, "-c", nt_child], check=True)
 
+        # Isolated subprocess tests for SIGQUIT masking across dlopen/pw_init and FutexMutex sleep
+        with tempfile.TemporaryDirectory() as tmp:
+            pw_c = Path(tmp) / "fake_pipewire.c"
+            pw_so = Path(tmp) / "libpipewire-0.3.so.0"
+            pw_c.write_text(
+                r"""#define _POSIX_C_SOURCE 200809L
+#include <signal.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+
+static int ctor_sigquit, init_sigquit, tl_new_sigquit, ctx_new_sigquit, tl_start_sigquit;
+static int notified;
+
+static int is_sigquit_blocked(void) {
+    sigset_t cur;
+    sigemptyset(&cur);
+    if (sigprocmask(SIG_SETMASK, NULL, &cur) != 0) return -1;
+    return sigismember(&cur, SIGQUIT) == 1 ? 1 : 0;
+}
+
+__attribute__((constructor)) static void on_dlopen(void) {
+    ctor_sigquit = is_sigquit_blocked();
+}
+
+void pw_init(int *argc, char ***argv) {
+    (void)argc; (void)argv;
+    init_sigquit = is_sigquit_blocked();
+}
+void pw_deinit(void) {}
+void *pw_thread_loop_new(const char *name, const void *props) {
+    (void)name; (void)props;
+    tl_new_sigquit = is_sigquit_blocked();
+    if (!__atomic_exchange_n(&notified, 1, __ATOMIC_ACQ_REL)) {
+        const char *fd_s = getenv("FAKE_PW_NOTIFY_FD");
+        if (fd_s && *fd_s) {
+            int fd = atoi(fd_s);
+            char b = '1';
+            ssize_t _w = write(fd, &b, 1);
+            (void)_w;
+        }
+        const char *hold_s = getenv("FAKE_PW_HOLD_MS");
+        int hold_ms = hold_s ? atoi(hold_s) : 0;
+        if (hold_ms > 0) {
+            struct timespec ts = { hold_ms / 1000, (long)(hold_ms % 1000) * 1000000L };
+            nanosleep(&ts, NULL);
+        }
+    }
+    return (void *)0x1001;
+}
+void pw_thread_loop_destroy(void *tl) { (void)tl; }
+void *pw_thread_loop_get_loop(void *tl) { (void)tl; return (void *)0x1002; }
+int pw_thread_loop_start(void *tl) { (void)tl; tl_start_sigquit = is_sigquit_blocked(); return 0; }
+void pw_thread_loop_stop(void *tl) { (void)tl; }
+void pw_thread_loop_lock(void *tl) { (void)tl; }
+void pw_thread_loop_unlock(void *tl) { (void)tl; }
+void pw_thread_loop_signal(void *tl, int wait) { (void)tl; (void)wait; }
+int pw_thread_loop_timed_wait(void *tl, int sec) { (void)tl; (void)sec; return 0; }
+void *pw_context_new(void *loop, void *props, size_t sz) {
+    (void)loop; (void)props; (void)sz;
+    ctx_new_sigquit = is_sigquit_blocked();
+    return (void *)0x1003;
+}
+void pw_context_destroy(void *ctx) { (void)ctx; }
+void *pw_context_connect(void *ctx, void *props, size_t sz) { (void)ctx; (void)props; (void)sz; return NULL; }
+int pw_core_disconnect(void *core) { (void)core; return 0; }
+void pw_proxy_destroy(void *p) { (void)p; }
+void *pw_properties_new(const char *k, ...) { (void)k; return (void *)0x1004; }
+int pw_properties_set(void *p, const char *k, const char *v) { (void)p; (void)k; (void)v; return 0; }
+void *pw_stream_new(void *c, const char *n, void *p) { (void)c; (void)n; (void)p; return NULL; }
+void pw_stream_destroy(void *s) { (void)s; }
+void pw_stream_add_listener(void *s, void *h, const void *e, void *d) { (void)s; (void)h; (void)e; (void)d; }
+int pw_stream_connect(void *s, int dir, uint32_t id, uint32_t fl, const void **p, uint32_t n) {
+    (void)s; (void)dir; (void)id; (void)fl; (void)p; (void)n; return 0;
+}
+int pw_stream_get_state(void *s, const char **err) { (void)s; (void)err; return 0; }
+int pw_stream_set_active(void *s, int a) { (void)s; (void)a; return 0; }
+int pw_stream_flush(void *s, int d) { (void)s; (void)d; return 0; }
+int pw_stream_set_control(void *s, uint32_t id, uint32_t n, float *v, uint32_t o) {
+    (void)s; (void)id; (void)n; (void)v; (void)o; return 0;
+}
+void *pw_stream_dequeue_buffer(void *s) { (void)s; return NULL; }
+int pw_stream_queue_buffer(void *s, void *b) { (void)s; (void)b; return 0; }
+void *pw_stream_get_data_loop(void *s) { (void)s; return (void *)0x1005; }
+int pw_loop_invoke(void *l, void *cb, uint32_t seq, const void *d, size_t sz, int bl, void *u) {
+    (void)l; (void)cb; (void)seq; (void)d; (void)sz; (void)bl; (void)u; return 0;
+}
+int test_get_pw_state(int idx) {
+    switch (idx) {
+        case 0: return ctor_sigquit;
+        case 1: return init_sigquit;
+        case 2: return tl_new_sigquit;
+        case 3: return ctx_new_sigquit;
+        case 4: return tl_start_sigquit;
+        default: return -1;
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["clang", "-shared", "-fPIC", "-Wl,-soname,libpipewire-0.3.so.0", str(pw_c), "-o", str(pw_so)],
+                check=True,
+            )
+            pw_env = os.environ.copy()
+            pw_env["LD_LIBRARY_PATH"] = f"{tmp}:{pw_env['LD_LIBRARY_PATH']}" if pw_env.get("LD_LIBRARY_PATH") else tmp
+            pw_env["FAKE_PW_HOLD_MS"] = "150"
+            pw_child = f"""
+import ctypes, os, signal, threading, time
+r_fd, w_fd = os.pipe()
+os.environ["FAKE_PW_NOTIFY_FD"] = str(w_fd)
+lib = ctypes.CDLL({str(so_path)!r})
+ENTRY = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
+arr = (ctypes.c_void_p * 39).in_dll(lib, "__wine_unix_call_funcs")
+funcs = [ENTRY(arr[i]) for i in range(39)]
+assert funcs[0](None) == 0
+t1_err = []
+def run_t1():
+    try:
+        assert funcs[2](None) == 0
+        assert signal.SIGQUIT not in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+    except BaseException as e:
+        t1_err.append(e)
+t1 = threading.Thread(target=run_t1)
+t1.start()
+assert os.read(r_fd, 1) == b"1"
+os.close(r_fd)
+os.close(w_fd)
+wall0 = time.monotonic()
+cpu0 = time.clock_gettime(time.CLOCK_THREAD_CPUTIME_ID)
+assert funcs[2](None) == 0
+cpu1 = time.clock_gettime(time.CLOCK_THREAD_CPUTIME_ID)
+wall1 = time.monotonic()
+t1.join()
+assert not t1_err, t1_err[0]
+assert signal.SIGQUIT not in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+pw = ctypes.CDLL("libpipewire-0.3.so.0")
+for i in range(5):
+    assert pw.test_get_pw_state(i) == 1, f"idx={{i}} got {{pw.test_get_pw_state(i)}}"
+wall_s = wall1 - wall0
+cpu_s = cpu1 - cpu0
+assert wall_s >= 0.08, f"expected contention wait, got wall={{wall_s:.4f}}s"
+assert cpu_s < 0.025, f"expected sleeping FutexMutex, got thread cpu={{cpu_s:.4f}}s"
+assert funcs[3](None) == 0
+assert funcs[1](None) == 0
+"""
+            subprocess.run([sys.executable, "-c", pw_child], env=pw_env, check=True)
+
+            # Verify SIGQUIT mask is restored even when get_api() fails after dlopen()
+            bad_c = Path(tmp) / "bad_pipewire.c"
+            bad_so = Path(tmp) / "libpipewire-0.3.so.0"
+            bad_c.write_text(
+                r"""#define _POSIX_C_SOURCE 200809L
+#include <signal.h>
+#include <stddef.h>
+static int ctor_sigquit;
+__attribute__((constructor)) static void on_dlopen(void) {
+    sigset_t cur;
+    sigemptyset(&cur);
+    if (sigprocmask(SIG_SETMASK, NULL, &cur) == 0)
+        ctor_sigquit = sigismember(&cur, SIGQUIT) == 1 ? 1 : 0;
+}
+int test_get_ctor_sigquit(void) { return ctor_sigquit; }
+""",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["clang", "-shared", "-fPIC", "-Wl,-soname,libpipewire-0.3.so.0", str(bad_c), "-o", str(bad_so)],
+                check=True,
+            )
+            bad_child = f"""
+import ctypes, signal
+lib = ctypes.CDLL({str(so_path)!r})
+ENTRY = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
+arr = (ctypes.c_void_p * 39).in_dll(lib, "__wine_unix_call_funcs")
+funcs = [ENTRY(arr[i]) for i in range(39)]
+assert funcs[0](None) == 0
+assert funcs[2](None) == 0
+assert signal.SIGQUIT not in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+pw = ctypes.CDLL("libpipewire-0.3.so.0")
+assert pw.test_get_ctor_sigquit() == 1
+assert funcs[1](None) == 0
+"""
+            subprocess.run([sys.executable, "-c", bad_child], env=pw_env, check=True)
+
 
 if __name__ == "__main__":
     unittest.main()

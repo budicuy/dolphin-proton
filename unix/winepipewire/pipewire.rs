@@ -104,8 +104,11 @@ const WATCH_MAX_NODES: usize = 64;
 const SPA_ID_INVALID: u32 = u32::MAX;
 const DISCONNECT_REASON_SERVER_SHUTDOWN: u32 = 1;
 
-// Linux x86_64 glibc/kernel signal constants verified via clang _Static_assert.
+// Linux x86_64 glibc/kernel signal & futex constants verified via clang _Static_assert.
 const SYS_RT_SIGPROCMASK: isize = 14;
+const SYS_FUTEX: isize = 202;
+const FUTEX_WAIT_PRIVATE: c_int = 128;
+const FUTEX_WAKE_PRIVATE: c_int = 129;
 const SIGQUIT: u32 = 3;
 const SIG_BLOCK: c_int = 0;
 const SIG_SETMASK: c_int = 2;
@@ -130,7 +133,97 @@ unsafe fn rt_sigprocmask(how: c_int, set: *const u64, oset: *mut u64) -> isize {
     ret
 }
 
-static PW_GLOBAL_LOCK: SpinLock = SpinLock::new();
+#[inline]
+unsafe fn futex_syscall(uaddr: *const AtomicU32, op: c_int, val: u32) -> isize {
+    let ret: isize;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") SYS_FUTEX => ret,
+            in("rdi") uaddr,
+            in("rsi") op as isize,
+            in("rdx") val as usize,
+            in("r10") 0usize,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+struct SigQuitGuard {
+    old_mask: u64,
+    masked: bool,
+}
+
+impl SigQuitGuard {
+    #[inline]
+    fn block() -> Self {
+        let block_mask: u64 = 1u64 << (SIGQUIT - 1);
+        let mut old_mask: u64 = 0;
+        let masked =
+            unsafe { rt_sigprocmask(SIG_BLOCK, &raw const block_mask, &raw mut old_mask) } == 0;
+        Self { old_mask, masked }
+    }
+}
+
+impl Drop for SigQuitGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.masked {
+            unsafe {
+                let _ = rt_sigprocmask(SIG_SETMASK, &raw const self.old_mask, ptr::null_mut());
+            }
+        }
+    }
+}
+
+/// 3-state `#![no_std]` sleeping mutex backed by Linux `SYS_futex`
+/// (`0` = unlocked, `1` = locked uncontended, `2` = locked contended).
+struct FutexMutex {
+    state: AtomicU32,
+}
+
+impl FutexMutex {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    fn lock(&self) {
+        if self
+            .state
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            self.lock_contended();
+        }
+    }
+
+    #[cold]
+    fn lock_contended(&self) {
+        while self.state.swap(2, Ordering::Acquire) != 0 {
+            unsafe {
+                let _ = futex_syscall(&raw const self.state, FUTEX_WAIT_PRIVATE, 2);
+            }
+        }
+    }
+
+    #[inline]
+    fn unlock(&self) {
+        if self.state.fetch_sub(1, Ordering::Release) == 2 {
+            self.state.store(0, Ordering::Release);
+            unsafe {
+                let _ = futex_syscall(&raw const self.state, FUTEX_WAKE_PRIVATE, 1);
+            }
+        }
+    }
+}
+
+static PW_GLOBAL_LOCK: FutexMutex = FutexMutex::new();
 static PW_LOOP_GLOBAL: AtomicUsize = AtomicUsize::new(0);
 static mut PW_CTX_GLOBAL: *mut c_void = ptr::null_mut();
 static mut PW_CORE_GLOBAL: *mut c_void = ptr::null_mut();
@@ -1139,16 +1232,15 @@ pub fn watch_start() -> bool {
 }
 
 pub fn main_loop_start() {
+    // Block SIGQUIT across dlopen("libpipewire-0.3.so.0"), pw_init(), and loop startup
+    // (matches pipewire.c:1118-1155). A thread killed inside dlopen() keeps glibc's
+    // loader lock and exit() hangs forever.
+    let _sigquit_guard = SigQuitGuard::block();
+
     let Some(api) = get_api() else {
         return;
     };
     ensure_init(api);
-
-    // Block SIGQUIT while creating/starting the PipeWire loop (matches pipewire.c:1118-1155).
-    // A thread killed inside dlopen() keeps glibc's loader lock and exit() hangs forever.
-    let block_mask: u64 = 1u64 << (SIGQUIT - 1);
-    let mut old_mask: u64 = 0;
-    let masked = unsafe { rt_sigprocmask(SIG_BLOCK, &raw const block_mask, &raw mut old_mask) } == 0;
 
     PW_GLOBAL_LOCK.lock();
     unsafe {
@@ -1170,12 +1262,6 @@ pub fn main_loop_start() {
         }
     }
     PW_GLOBAL_LOCK.unlock();
-
-    if masked {
-        unsafe {
-            let _ = rt_sigprocmask(SIG_SETMASK, &raw const old_mask, ptr::null_mut());
-        }
-    }
 }
 
 pub fn main_loop_stop() {

@@ -1,14 +1,17 @@
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio, exit};
+use std::process::{Child, Command, Stdio, exit};
 use std::sync::atomic::Ordering;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use wineserver_rs::proxy::{ProxyConfig, ProxyServer, SHUTDOWN_FLAG, bind_proxy_socket};
 use wineserver_rs::server_dir::{
-    PROXY_LOCK_NAME, SERVER_LOCK_NAME, SERVER_SOCKET_NAME, UPSTREAM_SOCKET_NAME,
+    PROXY_LOCK_NAME, SERVER_LOCK_NAME, SERVER_SOCKET_NAME, UPSTREAM_SOCKET_NAME, is_lock_held,
     kill_lock_owner, prepare_server_dir, resolve_wineprefix, try_acquire_lock, wait_for_lock,
 };
 use wineserver_rs::wire::{create_pipe_cloexec, read_exact_fd, write_all_fd};
@@ -214,12 +217,15 @@ fn resolve_upstream_bin(cli_upstream: Option<PathBuf>) -> io::Result<PathBuf> {
     ))
 }
 
-fn spawn_upstream_daemon(
+fn spawn_upstream_foreground(
     upstream_bin: &Path,
     persistent: Option<Option<u64>>,
     debug_level: i32,
-) -> io::Result<i32> {
+) -> io::Result<Child> {
     let mut cmd = Command::new(upstream_bin);
+    // Keep upstream C wineserver as a direct child of dolphin-wineserver so Linux
+    // Yama (ptrace_scope = 1) honors Wine's prctl(PR_SET_PTRACER, dolphin_wineserver_pid).
+    cmd.arg("-f");
     if let Some(secs_opt) = persistent {
         match secs_opt {
             Some(secs) => {
@@ -236,8 +242,43 @@ fn spawn_upstream_daemon(
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::inherit());
-    let status = cmd.status()?;
-    Ok(status.code().unwrap_or(1))
+    cmd.spawn()
+}
+
+fn terminate_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn wait_for_upstream_ready(
+    child: &mut Child,
+    lock_path: &Path,
+    sock_path: &Path,
+) -> io::Result<Option<File>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            if status.code() == Some(2) {
+                return Ok(None);
+            }
+            return Err(io::Error::other(format!(
+                "upstream wineserver exited prematurely with {status}"
+            )));
+        }
+        if let Ok(meta) = fs::symlink_metadata(sock_path)
+            && (meta.mode() & 0o777) == 0o600
+            && let Ok(lock_file) = OpenOptions::new().read(true).write(true).open(lock_path)
+            && is_lock_held(&lock_file).unwrap_or(false)
+        {
+            return Ok(Some(lock_file));
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    terminate_child(child);
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "timed out waiting for upstream wineserver socket",
+    ))
 }
 
 fn run_daemon(args: CliArgs) -> io::Result<i32> {
@@ -335,25 +376,36 @@ fn run_proxy_body(
         return Ok(2);
     };
 
-    let up_code = spawn_upstream_daemon(&upstream_bin, persistent, debug_level)?;
-    if up_code == 2 {
+    let lock_path = server_dir.join(SERVER_LOCK_NAME);
+    if let Ok(existing_lock) = OpenOptions::new().read(true).write(true).open(&lock_path)
+        && is_lock_held(&existing_lock).unwrap_or(false)
+    {
         return Ok(2);
-    }
-    if up_code != 0 {
-        return Err(io::Error::other(format!(
-            "upstream wineserver exited with code {up_code}"
-        )));
     }
 
     let sock_path = server_dir.join(SERVER_SOCKET_NAME);
     let up_sock_path = server_dir.join(UPSTREAM_SOCKET_NAME);
-    fs::rename(&sock_path, &up_sock_path)?;
+    let _ = fs::remove_file(&sock_path);
+    let _ = fs::remove_file(&up_sock_path);
 
-    let (listener, listener_ino) = bind_proxy_socket(&sock_path)?;
-    let upstream_lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(server_dir.join(SERVER_LOCK_NAME))?;
+    let mut upstream_child = spawn_upstream_foreground(&upstream_bin, persistent, debug_level)?;
+    let Some(upstream_lock) = wait_for_upstream_ready(&mut upstream_child, &lock_path, &sock_path)?
+    else {
+        return Ok(2);
+    };
+
+    if let Err(err) = fs::rename(&sock_path, &up_sock_path) {
+        terminate_child(&mut upstream_child);
+        return Err(err);
+    }
+
+    let (listener, listener_ino) = match bind_proxy_socket(&sock_path) {
+        Ok(bound) => bound,
+        Err(err) => {
+            terminate_child(&mut upstream_child);
+            return Err(err);
+        }
+    };
 
     if let Some(sync_fd) = sync_write {
         let _ = write_all_fd(sync_fd.as_raw_fd(), &[0u8]);
@@ -366,7 +418,19 @@ fn run_proxy_body(
         debug_level,
         stats_file,
     };
-    let mut server = ProxyServer::new(config, listener, listener_ino, upstream_lock)?;
+    let mut server = match ProxyServer::new(
+        config,
+        listener,
+        listener_ino,
+        upstream_lock,
+        upstream_child,
+    ) {
+        Ok(srv) => srv,
+        Err((err, mut child)) => {
+            terminate_child(&mut child);
+            return Err(err);
+        }
+    };
     server.run()?;
     Ok(0)
 }

@@ -5,7 +5,10 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use crate::protocol::{
     ALLOC_LUID_REPLY_HIGH_OFF, ALLOC_LUID_REPLY_LOW_OFF, CLOSE_HANDLE_REQ_HANDLE_OFF,
@@ -67,6 +70,7 @@ pub struct ProxyServer {
     listener_ino: u64,
     upstream_sock_path: PathBuf,
     upstream_lock: File,
+    upstream_child: Child,
     next_process_id: u64,
     next_luid_low: u32,
     processes: Vec<ProcessSession>,
@@ -200,15 +204,20 @@ impl ProxyServer {
         listener: OwnedFd,
         listener_ino: u64,
         upstream_lock: File,
-    ) -> io::Result<Self> {
+        upstream_child: Child,
+    ) -> Result<Self, (io::Error, Child)> {
         let upstream_sock_path = config.server_dir.join(UPSTREAM_SOCKET_NAME);
-        let registry = Registry::load_from_prefix(&config.prefix)?;
+        let registry = match Registry::load_from_prefix(&config.prefix) {
+            Ok(reg) => reg,
+            Err(err) => return Err((err, upstream_child)),
+        };
         Ok(Self {
             config,
             listener,
             listener_ino,
             upstream_sock_path,
             upstream_lock,
+            upstream_child,
             next_process_id: 1,
             next_luid_low: 0,
             processes: Vec::new(),
@@ -300,8 +309,9 @@ impl ProxyServer {
 
             self.reap_dead();
 
+            let upstream_exited = self.upstream_child.try_wait().ok().flatten().is_some();
             if self.processes.is_empty()
-                && !is_lock_held(&self.upstream_lock).unwrap_or(false)
+                && (upstream_exited || !is_lock_held(&self.upstream_lock).unwrap_or(false))
             {
                 break;
             }
@@ -332,10 +342,35 @@ impl ProxyServer {
             let _ = fs::remove_file(&sock_path);
         }
         let _ = fs::remove_file(&self.upstream_sock_path);
+
+        if self.upstream_child.try_wait().ok().flatten().is_none() {
+            let pid = self.upstream_child.id() as libc::pid_t;
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+            let mut exited = false;
+            for _ in 0..100 {
+                if self.upstream_child.try_wait().ok().flatten().is_some() {
+                    exited = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            if !exited {
+                let _ = self.upstream_child.kill();
+                let _ = self.upstream_child.wait();
+            }
+        }
+    }
+
+    fn connect_upstream_with_retry(&self) -> io::Result<OwnedFd> {
+        connect_unix_with_retry(&self.upstream_sock_path, || {
+            is_lock_held(&self.upstream_lock).unwrap_or(false)
+        })
     }
 
     fn register_accepted_client(&mut self, client_msg_fd: OwnedFd) -> io::Result<()> {
-        let upstream_msg_fd = connect_unix(&self.upstream_sock_path)?;
+        let upstream_msg_fd = self.connect_upstream_with_retry()?;
         set_nonblocking(client_msg_fd.as_raw_fd(), true)?;
         set_nonblocking(upstream_msg_fd.as_raw_fd(), true)?;
         let id = self.next_process_id;
@@ -901,5 +936,99 @@ impl ProxyServer {
             self.processes.retain(|p| !p.dead);
         }
         self.threads.retain(|t| !t.dead);
+    }
+}
+
+fn connect_unix_with_retry<F>(path: &Path, mut should_retry: F) -> io::Result<OwnedFd>
+where
+    F: FnMut() -> bool,
+{
+    let mut last_err = None;
+    for _ in 0..50 {
+        match connect_unix(path) {
+            Ok(fd) => return Ok(fd),
+            Err(err) if err.raw_os_error() == Some(libc::ECONNREFUSED) => {
+                if !should_retry() {
+                    return Err(err);
+                }
+                last_err = Some(err);
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "upstream wineserver socket refused connection",
+        )
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_unix_retries_until_listen() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("upstream.sock");
+
+        let raw = unsafe {
+            libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+        };
+        assert!(raw >= 0);
+        let listener = unsafe { OwnedFd::from_raw_fd(raw) };
+
+        let cpath = CString::new(sock_path.as_os_str().as_bytes()).unwrap();
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let bytes = cpath.as_bytes_with_nul();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                addr.sun_path.as_mut_ptr() as *mut u8,
+                bytes.len(),
+            );
+        }
+        let slen = (std::mem::size_of::<libc::sa_family_t>() + bytes.len()) as libc::socklen_t;
+        let ret = unsafe {
+            libc::bind(
+                listener.as_raw_fd(),
+                &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                slen,
+            )
+        };
+        assert_eq!(ret, 0);
+
+        let listen_fd = listener.as_raw_fd();
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            let lret = unsafe { libc::listen(listen_fd, 4) };
+            assert_eq!(lret, 0);
+            let mut pfd = libc::pollfd {
+                fd: listen_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            unsafe {
+                libc::poll(&mut pfd, 1, 1000);
+            }
+            let accepted = unsafe {
+                libc::accept4(
+                    listen_fd,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    libc::SOCK_CLOEXEC,
+                )
+            };
+            assert!(accepted >= 0);
+            let _ = unsafe { OwnedFd::from_raw_fd(accepted) };
+            drop(listener);
+        });
+
+        let client = connect_unix_with_retry(&sock_path, || true).unwrap();
+        drop(client);
+        handle.join().unwrap();
     }
 }

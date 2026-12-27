@@ -784,6 +784,25 @@ TARGETS: dict[str, PeTarget] = {
         wine_builtin=True,
         default_stage_subdir="rust-pe/x86_64-windows",
     ),
+    "iphlpapi": PeTarget(
+        name="iphlpapi",
+        kind="dll",
+        source="win32/dll/iphlpapi/lib.rs",
+        output_name="iphlpapi.dll",
+        entry="_DllMainCRTStartup",
+        import_defs=(
+            "win32/dll/iphlpapi/advapi32.def",
+            "win32/dll/iphlpapi/dnsapi.def",
+            "win32/dll/iphlpapi/kernel32.def",
+            "win32/dll/iphlpapi/nsi.def",
+            "win32/dll/iphlpapi/ntdll.def",
+            "win32/dll/iphlpapi/ws2_32.def",
+        ),
+        export_def="win32/dll/iphlpapi/exports.def",
+        include_syms=("iphlpapi_stub_not_impl",),
+        wine_builtin=True,
+        default_stage_subdir="rust-pe/x86_64-windows",
+    ),
 }
 
 

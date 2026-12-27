@@ -1,0 +1,10 @@
+LIBRARY ntdll.dll
+EXPORTS
+    NtDeviceIoControlFile
+    RtlGUIDFromString
+    RtlInitUnicodeString
+    RtlIpv4AddressToStringA
+    RtlIpv4StringToAddressA
+    RtlIpv4StringToAddressExW
+    RtlIpv6StringToAddressExW
+    RtlNtStatusToDosError

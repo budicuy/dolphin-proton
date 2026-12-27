@@ -1,0 +1,8 @@
+LIBRARY ws2_32.dll
+EXPORTS
+    WSACleanup
+    WSAStartup
+    closesocket
+    connect
+    getsockname
+    socket

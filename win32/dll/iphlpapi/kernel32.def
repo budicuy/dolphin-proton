@@ -1,0 +1,23 @@
+LIBRARY kernel32.dll
+EXPORTS
+    BindIoCompletionCallback
+    CloseHandle
+    CreateEventW
+    CreateFileW
+    DisableThreadLibraryCalls
+    DuplicateHandle
+    GetComputerNameExA
+    GetCurrentProcess
+    GetCurrentThread
+    GetLastError
+    GetProcessHeap
+    HeapAlloc
+    HeapFree
+    K32GetModuleFileNameExW
+    MultiByteToWideChar
+    OpenProcess
+    QueueUserAPC
+    SetEvent
+    SetLastError
+    WaitForSingleObject
+    WideCharToMultiByte

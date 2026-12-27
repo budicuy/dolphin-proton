@@ -612,21 +612,29 @@ class RustPeTests(unittest.TestCase):
             "bcrypt.dll": (
                 {"advapi32.dll", "kernel32.dll", "ntdll.dll"},
                 62,
+                64 * 1024,
             ),
             "cfgmgr32.dll": (
                 {"advapi32.dll", "kernel32.dll", "ntdll.dll", "sechost.dll"},
                 276,
+                64 * 1024,
             ),
             "propsys.dll": (
                 {"kernel32.dll", "ntdll.dll", "ole32.dll", "oleaut32.dll"},
                 208,
+                64 * 1024,
+            ),
+            "iphlpapi.dll": (
+                {"advapi32.dll", "dnsapi.dll", "kernel32.dll", "nsi.dll", "ntdll.dll", "ws2_32.dll"},
+                181,
+                96 * 1024,
             ),
         }
-        for dll_name, (allowed_dlls, expected_count) in specs.items():
+        for dll_name, (allowed_dlls, expected_count, max_size) in specs.items():
             with self.subTest(dll=dll_name):
                 path = self.out_dir / dll_name
                 self.assertTrue(path.is_file(), f"missing {dll_name}")
-                self.assertLess(path.stat().st_size, 64 * 1024)
+                self.assertLess(path.stat().st_size, max_size)
                 machine, opt_magic, pe_off, sig = _parse_pe_header(path)
                 self.assertEqual((machine, opt_magic, sig), (0x8664, 0x020B, WINE_BUILTIN_SIG))
                 self.assertGreaterEqual(pe_off, 0x60)

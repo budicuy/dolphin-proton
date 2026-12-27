@@ -1,0 +1,9 @@
+LIBRARY nsi.dll
+EXPORTS
+    NsiAllocateAndGetTable
+    NsiCancelChangeNotification
+    NsiEnumerateObjectsAllParameters
+    NsiFreeTable
+    NsiGetAllParameters
+    NsiGetParameter
+    NsiRequestChangeNotification

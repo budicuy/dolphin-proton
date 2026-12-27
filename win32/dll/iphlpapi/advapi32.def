@@ -1,0 +1,6 @@
+LIBRARY advapi32.dll
+EXPORTS
+    RegCloseKey
+    RegOpenKeyA
+    RegOpenKeyExA
+    RegQueryValueExA

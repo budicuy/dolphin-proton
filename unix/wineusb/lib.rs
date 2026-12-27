@@ -304,6 +304,7 @@ struct LibusbFns {
     cancel_transfer: unsafe extern "C" fn(*mut LibusbTransfer) -> c_int,
 }
 
+static EXIT_LOCK: SpinLock = SpinLock::new();
 static API_LOCK: SpinLock = SpinLock::new();
 static DEVICE_LOCK: SpinLock = SpinLock::new();
 static EVENT_LOCK: SpinLock = SpinLock::new();
@@ -723,6 +724,21 @@ fn unpack_pipe_handle(handle: usize) -> (u8, i32) {
     ((handle & 0xFF) as u8, ((handle >> 8) & 0xFF) as i32)
 }
 
+unsafe fn close_all_root_handles(fns: &LibusbFns) {
+    DEVICE_LOCK.lock();
+    let mut cur = unsafe { DEVICE_HEAD };
+    while !cur.is_null() {
+        let next = unsafe { (*cur).next };
+        let is_root = unsafe { (*cur).parent.is_null() };
+        let handle = unsafe { ptr::replace(&raw mut (*cur).handle, ptr::null_mut()) };
+        if is_root && !handle.is_null() {
+            unsafe { (fns.close)(handle) };
+        }
+        cur = next;
+    }
+    DEVICE_LOCK.unlock();
+}
+
 unsafe extern "C" fn usb_main_loop(args: *mut c_void) -> NtStatus {
     if args.is_null() {
         return STATUS_INVALID_PARAMETER;
@@ -742,6 +758,11 @@ unsafe extern "C" fn usb_main_loop(args: *mut c_void) -> NtStatus {
         let _ = unsafe { (fns.handle_events)(ptr::null_mut()) };
     }
 
+    EXIT_LOCK.lock();
+    // Close and null remaining root handles before libusb_exit while leaving the
+    // UnixDevice structs alive so Wine's post-exit usb_destroy_device can unlink
+    // and free them without double-closing or leaking.
+    unsafe { close_all_root_handles(&fns) };
     unsafe { (fns.exit)(ptr::null_mut()) };
 
     EVENT_LOCK.lock();
@@ -760,28 +781,33 @@ unsafe extern "C" fn usb_main_loop(args: *mut c_void) -> NtStatus {
     unsafe {
         LIBUSB_FNS = None;
         HOTPLUG_REGISTERED = false;
+        THREAD_SHUTDOWN.store(false, Ordering::Release);
     }
     API_LOCK.unlock();
     if let Some(h) = lib {
         dlopen::close(h);
     }
-    THREAD_SHUTDOWN.store(false, Ordering::Release);
+    EXIT_LOCK.unlock();
     STATUS_SUCCESS
 }
 
 unsafe extern "C" fn usb_init(_args: *mut c_void) -> NtStatus {
+    EXIT_LOCK.lock();
     API_LOCK.lock();
     if unsafe { ptr::read(&raw const LIBUSB_FNS).is_some() } {
         API_LOCK.unlock();
+        EXIT_LOCK.unlock();
         return STATUS_SUCCESS;
     }
     let Some((lib, fns)) = (unsafe { load_libusb() }) else {
         API_LOCK.unlock();
+        EXIT_LOCK.unlock();
         return STATUS_UNSUCCESSFUL;
     };
     if unsafe { (fns.init)(ptr::null_mut()) } != 0 {
         dlopen::close(lib);
         API_LOCK.unlock();
+        EXIT_LOCK.unlock();
         return STATUS_UNSUCCESSFUL;
     }
     unsafe {
@@ -806,14 +832,18 @@ unsafe extern "C" fn usb_init(_args: *mut c_void) -> NtStatus {
         )
     };
     if ret != 0 {
+        unsafe { close_all_root_handles(&fns) };
         unsafe { (fns.exit)(ptr::null_mut()) };
         API_LOCK.lock();
         unsafe {
             LIBUSB_FNS = None;
             LIBUSB_HANDLE = None;
+            HOTPLUG_REGISTERED = false;
+            THREAD_SHUTDOWN.store(false, Ordering::Release);
         }
         API_LOCK.unlock();
         dlopen::close(lib);
+        EXIT_LOCK.unlock();
         return STATUS_UNSUCCESSFUL;
     }
 
@@ -823,25 +853,31 @@ unsafe extern "C" fn usb_init(_args: *mut c_void) -> NtStatus {
         HOTPLUG_REGISTERED = true;
     }
     API_LOCK.unlock();
+    EXIT_LOCK.unlock();
     STATUS_SUCCESS
 }
 
 unsafe extern "C" fn usb_exit(_args: *mut c_void) -> NtStatus {
+    EXIT_LOCK.lock();
     API_LOCK.lock();
     let Some(fns) = (unsafe { LIBUSB_FNS }) else {
         API_LOCK.unlock();
+        EXIT_LOCK.unlock();
         return STATUS_SUCCESS;
     };
     let registered = unsafe { HOTPLUG_REGISTERED };
     let cb_handle = unsafe { HOTPLUG_CB_HANDLE };
     unsafe { HOTPLUG_REGISTERED = false };
-    THREAD_SHUTDOWN.store(true, Ordering::Release);
     API_LOCK.unlock();
 
     if registered {
         unsafe { (fns.hotplug_deregister)(ptr::null_mut(), cb_handle) };
     }
+    API_LOCK.lock();
+    THREAD_SHUTDOWN.store(true, Ordering::Release);
+    API_LOCK.unlock();
     unsafe { (fns.interrupt_event_handler)(ptr::null_mut()) };
+    EXIT_LOCK.unlock();
     STATUS_SUCCESS
 }
 
@@ -1052,7 +1088,7 @@ unsafe extern "C" fn usb_cancel_transfer(args: *mut c_void) -> NtStatus {
     STATUS_SUCCESS
 }
 
-unsafe fn decref_device(fns: &LibusbFns, mut dev: *mut UnixDevice) {
+unsafe fn decref_device(fns: Option<LibusbFns>, mut dev: *mut UnixDevice) {
     while !dev.is_null() {
         DEVICE_LOCK.lock();
         let refcount = unsafe {
@@ -1063,16 +1099,18 @@ unsafe fn decref_device(fns: &LibusbFns, mut dev: *mut UnixDevice) {
             DEVICE_LOCK.unlock();
             return;
         }
+        let parent = unsafe { (*dev).parent };
+        let handle = unsafe { ptr::replace(&raw mut (*dev).handle, ptr::null_mut()) };
         unsafe { list_remove(dev) };
+        if parent.is_null() && !handle.is_null() {
+            if let Some(f) = fns {
+                unsafe { (f.close)(handle) };
+            }
+        }
         DEVICE_LOCK.unlock();
 
-        let parent = unsafe { (*dev).parent };
-        let handle = unsafe { (*dev).handle };
         unsafe { free(dev as *mut c_void) };
         if parent.is_null() {
-            if !handle.is_null() {
-                unsafe { (fns.close)(handle) };
-            }
             return;
         }
         dev = parent;
@@ -1087,10 +1125,8 @@ unsafe extern "C" fn usb_destroy_device(args: *mut c_void) -> NtStatus {
     if params.device.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(fns) = (unsafe { get_fns() }) else {
-        return STATUS_UNSUCCESSFUL;
-    };
-    unsafe { decref_device(&fns, params.device) };
+    let fns = unsafe { get_fns() };
+    unsafe { decref_device(fns, params.device) };
     STATUS_SUCCESS
 }
 

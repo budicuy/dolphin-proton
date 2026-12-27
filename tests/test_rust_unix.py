@@ -716,10 +716,20 @@ pub extern "C" fn probe_nt_fns_present() -> usize {{
             self.assertAlmostEqual(out_l_r[0], 0.0, places=5)
             self.assertAlmostEqual(out_r_r[0], 0.5, places=5)
 
+            # count == 0 && !bass_on with null output buffers must return STATUS_SUCCESS without UB.
+            empty_mix = _SpatialMixParams(init_p.handle, 16, 0, 0, 0, 0)
+            self.assertEqual(mm_funcs[4](ctypes.byref(empty_mix)), 0)
+
             bad_rem = _SpatialObjParams(init_p.handle, 999)
             self.assertEqual(mm_funcs[3](ctypes.byref(bad_rem)), 0xC000_000D)
             self.assertEqual(mm_funcs[3](ctypes.byref(obj_p)), 0)
             self.assertEqual(mm_funcs[1](ctypes.byref(_SpatialReleaseParams(init_p.handle))), 0)
+
+            # Empty WINE_SPATIAL_BASS="" must not read past NUL terminator.
+            os.environ["WINE_SPATIAL_BASS"] = ""
+            init_empty_bass = _SpatialInitParams(48000, 16, 0)
+            self.assertEqual(mm_funcs[0](ctypes.byref(init_empty_bass)), 0)
+            self.assertEqual(mm_funcs[1](ctypes.byref(_SpatialReleaseParams(init_empty_bass.handle))), 0)
 
             # Verify bass shelf env parsing runs cleanly without strtod.
             os.environ["WINE_SPATIAL_BASS"] = "1"

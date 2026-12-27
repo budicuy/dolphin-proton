@@ -95,13 +95,16 @@ fn sqrt_f32(x: f32) -> f32 {
 #[inline]
 unsafe fn bass_env_on(v: *const u8) -> bool {
     let c0 = unsafe { *v };
-    let c1 = unsafe { *v.add(1) };
-    !(c0 == b'0'
-        || c0 == b'n'
-        || c0 == b'N'
-        || c0 == b'f'
-        || c0 == b'F'
-        || ((c0 == b'o' || c0 == b'O') && (c1 == b'f' || c1 == b'F')))
+    if c0 == b'0' || c0 == b'n' || c0 == b'N' || c0 == b'f' || c0 == b'F' {
+        return false;
+    }
+    if c0 == b'o' || c0 == b'O' {
+        let c1 = unsafe { *v.add(1) };
+        if c1 == b'f' || c1 == b'F' {
+            return false;
+        }
+    }
+    true
 }
 
 /// Minimal decimal float parser avoiding glibc `strtod`/`__isoc23_strtod` symbols.
@@ -264,10 +267,10 @@ unsafe extern "C" fn spatial_mix(args: *mut c_void) -> NtStatus {
         return STATUS_INVALID_PARAMETER;
     }
     let frames = params.frames as usize;
-    if frames == 0 {
+    if frames == 0 || (params.count == 0 && !engine.bass_on) {
         return STATUS_SUCCESS;
     }
-    if (params.count > 0 || engine.bass_on) && (params.out_l == 0 || params.out_r == 0) {
+    if params.out_l == 0 || params.out_r == 0 {
         return STATUS_INVALID_PARAMETER;
     }
     if params.count > 0 && params.objects == 0 {

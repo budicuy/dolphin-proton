@@ -172,7 +172,8 @@ if [[ "${DOLPHIN_PROTON_NO_RUST_PE:-0}" != "1" ]]; then
         wined3d.dll msxml3.dll msxml6.dll oledb32.dll msdaps.dll msisip.dll \
         opengl32.dll mfh264enc.dll l3codecx.ax \
         version.dll xinput9_1_0.dll xinput1_3.dll xinput1_4.dll xinputuap.dll \
-        mfwmaaec.dll wmvdecod.dll wmadmod.dll mfasfsrcsnk.dll; do
+        mfwmaaec.dll wmvdecod.dll wmadmod.dll mfasfsrcsnk.dll \
+        avicap32.dll difxapi.dll sensapi.dll wevtsvc.dll; do
         src="$RUST_PE_DIR/$dll"
         [[ -f "$src" ]] || { echo "Missing staged Rust PE DLL: $src" >&2; exit 1; }
         cp -f "$src" "$RUNNER_DIR/files/lib/wine/x86_64-windows/$dll"
@@ -201,21 +202,11 @@ if [[ "${DOLPHIN_PROTON_NO_RUST_PE:-0}" != "1" ]]; then
         winebth.sys; do
         rm -f "$RUNNER_DIR/files/lib/wine/x86_64-windows/$pruned"
     done
-    # Drop winebth.inf registration from wine.inf when winebth.sys is pruned
-    if [[ -f "$RUNNER_DIR/files/share/wine/wine.inf" ]]; then
-        python3 - "$RUNNER_DIR/files/share/wine/wine.inf" <<'PY'
-import sys
-from pathlib import Path
-
-p = Path(sys.argv[1])
-data = p.read_bytes()
-nl = b"\r\n" if b"\r\n" in data else b"\n"
-lines = [
-    ln for ln in data.splitlines(keepends=False)
-    if b"winebth.inf" not in ln.lower()
-]
-p.write_bytes(nl.join(lines) + nl)
-PY
+    # Prune verified dead share/wine/winmd files and sync dead wine.inf references
+    if [[ "${DOLPHIN_PROTON_FULL_SHARE:-0}" != "1" && -f "$RUNNER_DIR/files/share/wine/wine.inf" ]]; then
+        python3 "$SCRIPTS_DIR/trim-wine-share.py" "$RUNNER_DIR/files/share/wine"
+    elif [[ "${DOLPHIN_PROTON_FULL_SHARE:-0}" == "1" ]]; then
+        echo "[package] DOLPHIN_PROTON_FULL_SHARE=1 set; skipping share/wine trim"
     fi
 else
     echo "[package] DOLPHIN_PROTON_NO_RUST_PE=1 set; keeping Wine PE64 DLLs intact"

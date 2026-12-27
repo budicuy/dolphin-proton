@@ -9,9 +9,9 @@
 
 | Bucket | Files | Size (MiB) |
 |---|---:|---:|
-| `ember1_dead` | 229 | 11.11 |
-| `ember2_rust_rewrite` | 4 | 0.13 |
-| `ember3_core_or_conservative` | 355 | 60.23 |
+| `ember1_dead` | 197 | 10.04 |
+| `ember2_rust_rewrite` | 0 | 0.00 |
+| `ember3_core_or_conservative` | 391 | 61.42 |
 
 ## Ember 1 — Dead (0 Static / Closure / Runtime / Code Hits)
 
@@ -64,13 +64,11 @@
 | `x86_64-windows` | `windows.networking.hostname.dll` | 68.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `windows.security.authentication.onlineid.dll` | 68.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `windows.storage.applicationdata.dll` | 68.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `apphelp.dll` | 64.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `fwpuclnt.dll` | 64.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `odbccp32.dll` | 64.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `prntvpt.dll` | 64.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `rometadata.dll` | 64.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `windows.system.profile.systemid.dll` | 64.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `sxs.dll` | 60.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `windows.devices.usb.dll` | 60.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `windows.media.devices.dll` | 60.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `ia2comproxy.dll` | 56.0K | - | Y | `zero_hit` |
@@ -81,19 +79,15 @@
 | `x86_64-windows` | `windows.web.dll` | 56.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `wmiutils.dll` | 56.0K | FakeDlls, FakeDllsWow64 | Y | `zero_hit` |
 | `x86_64-windows` | `activeds.tlb` | 52.0K | - | Y | `zero_hit_phase0_candidate` |
-| `x86_64-windows` | `dssenh.dll` | 52.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `geolocation.dll` | 52.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `mapistub.dll` | 52.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `mscorwks.dll` | 52.0K | FakeDlls, FakeDllsWow64 | - | `zero_hit` |
 | `x86_64-windows` | `msttsengine.dll` | 52.0K | FakeDlls, FakeDllsWow64 | Y | `zero_hit` |
 | `x86_64-windows` | `msvcm90.dll` | 52.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `opencl.dll` | 52.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `pstorec.dll` | 52.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `windowscodecsext.dll` | 52.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `winsta.dll` | 52.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `aclui.dll` | 48.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `hvsimanagementapi.dll` | 48.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `iertutil.dll` | 48.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `msdrm.dll` | 48.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `msident.dll` | 48.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `mspatcha.dll` | 48.0K | - | Y | `zero_hit` |
@@ -101,11 +95,9 @@
 | `x86_64-windows` | `olepro32.dll` | 48.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `vssapi.dll` | 48.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `wdscore.dll` | 48.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `wer.dll` | 48.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `windows.gaming.ui.gamebar.dll` | 48.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `windows.system.profile.systemmanufacturers.dll` | 48.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `bcp47langs.dll` | 44.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `msls31.dll` | 44.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `qmgrprxy.dll` | 44.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `resutils.dll` | 44.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `twaindsm.dll` | 44.0K | - | Y | `zero_hit` |
@@ -113,7 +105,6 @@
 | `x86_64-windows` | `wsnmp32.dll` | 44.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `atmlib.dll` | 40.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `feclient.dll` | 40.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `fltlib.dll` | 40.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `ksproxy.ax` | 40.0K | - | Y | `zero_hit_phase0_candidate` |
 | `x86_64-windows` | `ksuser.dll` | 40.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `ktmw32.dll` | 40.0K | - | Y | `zero_hit` |
@@ -143,50 +134,38 @@
 | `x86_64-windows` | `belauncher.exe` | 36.0K | - | Y | `zero_hit_phase0_candidate` |
 | `x86_64-windows` | `comcat.dll` | 36.0K | - | Y | `zero_hit_phase0_candidate` |
 | `x86_64-windows` | `connect.dll` | 36.0K | - | Y | `zero_hit_phase0_candidate` |
-| `x86_64-windows` | `cryptdll.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `cryptext.dll` | 36.0K | Classes | Y | `zero_hit` |
 | `x86_64-windows` | `cryptxml.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `ctl3d32.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `davclnt.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `dciman32.dll` | 36.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `dhcpcsvc6.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `dmusic32.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `dpnhupnp.dll` | 36.0K | DirectX | Y | `zero_hit` |
 | `x86_64-windows` | `drmclien.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `dxtrans.dll` | 36.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `faultrep.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `gamingtcui.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `gpkcsp.dll` | 36.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `hrtfapo.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `icmui.dll` | 36.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `initpki.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `loadperf.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `localui.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `magnification.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `mf3216.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `mgmtapi.dll` | 36.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `mscat32.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `msctfmonitor.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `msdelta.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `msports.dll` | 36.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `mssign32.dll` | 36.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `mssip32.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `nddeapi.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `ninput.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `odbcbcp.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `olecli32.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `olesvr32.dll` | 36.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `profapi.dll` | 36.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `rstrtmgr.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `sas.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `scarddlg.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `scardsvr.dll` | 36.0K | ScardSvrServiceKeys | Y | `zero_hit` |
 | `x86_64-windows` | `sccbase.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `serialui.dll` | 36.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `sfc_os.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `slbcsp.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `slc.dll` | 36.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `softpub.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `srclient.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `svrapi.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `t2embed.dll` | 36.0K | - | Y | `zero_hit` |
@@ -196,7 +175,6 @@
 | `x86_64-windows` | `utildll.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `vdmdbg.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `virtdisk.dll` | 36.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `websocket.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `wimgapi.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `winbrand.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `windows.networking.dll` | 36.0K | - | Y | `zero_hit` |
@@ -205,7 +183,6 @@
 | `x86_64-windows` | `wlanui.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `wmasf.dll` | 36.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `wofutil.dll` | 36.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `atlthunk.dll` | 32.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `cdosys.dll` | 32.0K | - | Y | `zero_hit_phase0_candidate` |
 | `x86_64-windows` | `fntcache.dll` | 32.0K | FontCacheServiceKeys | Y | `zero_hit_phase0_candidate` |
 | `x86_64-windows` | `inkobj.dll` | 32.0K | - | Y | `zero_hit_phase0_candidate` |
@@ -225,38 +202,26 @@
 | `x86_64-windows` | `ngen.exe` | 28.0K | FakeDlls, FakeDllsWow64 | - | `zero_hit_phase0_candidate` |
 | `x86_64-windows` | `rsabase.dll` | 28.0K | - | Y | `zero_hit_phase0_candidate` |
 | `x86_64-windows` | `setx.exe` | 28.0K | - | Y | `zero_hit_phase0_candidate` |
-| `x86_64-windows` | `shfolder.dll` | 28.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `vga.dll` | 28.0K | - | Y | `zero_hit_phase0_candidate` |
 | `x86_64-windows` | `winver.exe` | 28.0K | - | Y | `zero_hit_phase0_candidate` |
 | `x86_64-windows` | `arp.exe` | 24.0K | - | Y | `zero_hit_phase0_candidate` |
 | `x86_64-windows` | `aspnet_regiis.exe` | 24.0K | FakeDlls, FakeDllsWow64 | - | `zero_hit_phase0_candidate` |
-| `x86_64-windows` | `audioses.dll` | 24.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `certutil.exe` | 24.0K | - | Y | `zero_hit_phase0_candidate` |
 | `x86_64-windows` | `dotnetfx35.exe` | 24.0K | - | Y | `zero_hit_phase0_candidate` |
 | `x86_64-windows` | `getminidump.exe` | 24.0K | - | Y | `zero_hit_phase0_candidate` |
 | `x86_64-windows` | `icinfo.exe` | 24.0K | - | Y | `zero_hit_phase0_candidate` |
 | `x86_64-windows` | `igd10iumd64.dll` | 24.0K | FakeDlls, FakeDllsWow64 | Y | `zero_hit_phase0_candidate` |
-| `x86_64-windows` | `iprop.dll` | 24.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `nvcuda.dll` | 24.0K | - | Y | `zero_hit_phase0_candidate` |
 | `x86_64-windows` | `regini.exe` | 24.0K | - | Y | `zero_hit_phase0_candidate` |
 | `x86_64-windows` | `servicemodelreg.exe` | 24.0K | FakeDlls, FakeDllsWow64 | - | `zero_hit_phase0_candidate` |
 | `x86_64-windows` | `unlodctr.exe` | 24.0K | - | Y | `zero_hit_phase0_candidate` |
-| `x86_64-windows` | `lz32.dll` | 12.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `mferror.dll` | 12.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `icmp.dll` | 8.0K | - | Y | `zero_hit` |
 | `x86_64-windows` | `msimsg.dll` | 8.0K | - | Y | `zero_hit_phase0_candidate` |
-| `x86_64-windows` | `security.dll` | 8.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `sfc.dll` | 8.0K | - | Y | `zero_hit` |
-| `x86_64-windows` | `wmi.dll` | 8.0K | - | Y | `zero_hit` |
 
 ## Ember 2 — Active Fase 0 Candidates (`#![no_std]` Rust Rewrite)
 
 | Category | File | Size | Game Hits | Runtime Hits | Internal Dep | `wine.inf` | Code Refs |
 |---|---|---:|---|---|---|---|---|
-| `x86_64-windows` | `avicap32.dll` | 36.0K | wuwa | wuwa | - | - | - |
-| `x86_64-windows` | `difxapi.dll` | 32.0K | - | aniimo,arknights,endfield,genshin,gfl2,hi3,hsr,nte,petit_planet,pgr,silver_palace,stella_sora,wuwa,zzz | - | SessionMgr | - |
-| `x86_64-windows` | `sensapi.dll` | 32.0K | - | nte | - | - | - |
-| `x86_64-windows` | `wevtsvc.dll` | 32.0K | - | aniimo,arknights,endfield,genshin,gfl2,hi3,hsr,nte,petit_planet,pgr,silver_palace,stella_sora,wuwa,zzz | - | EventLogServiceKeys | - |
+| - | *(none)* | - | - | - | - | - | - |
 
 ## Ember 3 — Core / Heavy / Conservative Keep (Fase 1–6)
 
@@ -499,12 +464,14 @@
 | `x86_64-windows` | `pdh.dll` | 68.0K | `active_used` | arknights,endfield,nte,pgr,silver_palace | endfield,nte,pgr,silver_palace,stella_sora | - |
 | `x86_64-windows` | `reg.exe` | 68.0K | `core_runtime` | - | - | - |
 | `x86_64-windows` | `advpack.dll` | 64.0K | `active_used` | - | aniimo,arknights,endfield,gfl2,hi3 | - |
+| `x86_64-windows` | `apphelp.dll` | 64.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `imagehlp.dll` | 64.0K | `active_used` | - | aniimo,arknights,endfield,genshin,gfl2 | SessionMgr |
 | `x86_64-windows` | `vcomp140.dll` | 64.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `d3d10_1.dll` | 60.0K | `active_used` | - | - | - |
 | `x86_64-windows` | `dbgeng.dll` | 60.0K | `active_used` | aniimo,gfl2,nte | - | - |
 | `x86_64-windows` | `gameinput.dll` | 60.0K | `active_used` | - | nte | - |
 | `x86_64-windows` | `ncrypt.dll` | 60.0K | `active_used` | arknights,endfield,genshin,gfl2,hi3 | arknights,endfield,zzz | - |
+| `x86_64-windows` | `sxs.dll` | 60.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `xapofx1_5.dll` | 60.0K | `conservative_keep` | - | wuwa | - |
 | `x86_64-windows` | `hidclass.sys` | 56.0K | `active_used` | - | aniimo,arknights,endfield,genshin,gfl2 | InfFiles |
 | `x86_64-windows` | `hidparse.sys` | 56.0K | `active_used` | endfield,nte,pgr,silver_palace,stella_sora | aniimo,arknights,endfield,genshin,gfl2 | - |
@@ -514,12 +481,15 @@
 | `x86_64-windows` | `clusapi.dll` | 52.0K | `active_used` | - | hsr | - |
 | `x86_64-windows` | `cryptdlg.dll` | 52.0K | `active_used` | - | aniimo,arknights,gfl2,hi3,hsr | RegisterDllsSection |
 | `x86_64-windows` | `d3d10core.dll` | 52.0K | `active_used` | - | - | - |
+| `x86_64-windows` | `dssenh.dll` | 52.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `dwmapi.dll` | 52.0K | `active_used` | aniimo,arknights,endfield,genshin,gfl2 | aniimo,arknights,endfield,nte,petit_planet | - |
 | `x86_64-windows` | `ksecdd.sys` | 52.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `msv1_0.dll` | 52.0K | `active_used` | - | arknights,endfield,genshin,hi3,nte | - |
 | `x86_64-windows` | `oledlg.dll` | 52.0K | `active_used` | pgr,wuwa | - | - |
+| `x86_64-windows` | `opencl.dll` | 52.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `rtworkq.dll` | 52.0K | `active_used` | - | aniimo,arknights,endfield,genshin,gfl2 | - |
 | `x86_64-windows` | `winebus.sys` | 52.0K | `active_used` | - | aniimo,arknights,endfield,genshin,gfl2 | InfFiles |
+| `x86_64-windows` | `winsta.dll` | 52.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `wintab32.dll` | 52.0K | `active_used` | - | aniimo,arknights,nte | - |
 | `x86_64-windows` | `wpc.dll` | 52.0K | `active_used` | - | arknights,nte,silver_palace,zzz | - |
 | `x86_64-windows` | `wsock32.dll` | 52.0K | `active_used` | aniimo | - | - |
@@ -527,11 +497,14 @@
 | `x86_64-windows` | `hid.dll` | 48.0K | `active_used` | aniimo,arknights,endfield,genshin,gfl2 | aniimo,arknights,endfield,genshin,gfl2 | - |
 | `x86_64-windows` | `http.sys` | 48.0K | `conservative_keep` | - | - | HTTPService |
 | `x86_64-windows` | `httpapi.dll` | 48.0K | `active_used` | hi3 | - | - |
+| `x86_64-windows` | `iertutil.dll` | 48.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `rasapi32.dll` | 48.0K | `conservative_keep` | endfield,nte,pgr,silver_palace,stella_sora | endfield,nte,pgr,silver_palace,stella_sora | - |
 | `x86_64-windows` | `vcruntime140_1.dll` | 48.0K | `active_used` | aniimo,arknights,endfield,genshin,gfl2 | aniimo,arknights,endfield,nte,pgr | - |
+| `x86_64-windows` | `wer.dll` | 48.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `wtsapi32.dll` | 48.0K | `active_used` | aniimo,arknights,endfield,genshin,gfl2 | aniimo,arknights,endfield,nte,silver_palace | - |
 | `x86_64-windows` | `cryptsp.dll` | 44.0K | `active_used` | arknights,stella_sora | endfield,silver_palace,wuwa | - |
 | `x86_64-windows` | `kerberos.dll` | 44.0K | `active_used` | - | zzz | - |
+| `x86_64-windows` | `msls31.dll` | 44.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `packager.dll` | 44.0K | `active_used` | - | stella_sora | - |
 | `x86_64-windows` | `sspicli.dll` | 44.0K | `active_used` | - | - | - |
 | `x86_64-windows` | `start.exe` | 44.0K | `core_runtime` | - | aniimo,arknights,endfield,genshin,gfl2 | FakeDllsWin32 |
@@ -541,6 +514,7 @@
 | `x86_64-windows` | `compstui.dll` | 40.0K | `active_used` | - | aniimo,arknights,endfield,genshin,gfl2 | - |
 | `x86_64-windows` | `dcomp.dll` | 40.0K | `active_used` | arknights,pgr,stella_sora,wuwa | arknights,nte,silver_palace,wuwa,zzz | - |
 | `x86_64-windows` | `dhcpcsvc.dll` | 40.0K | `active_used` | arknights,endfield,genshin,gfl2,hi3 | arknights,endfield,nte,silver_palace,wuwa | - |
+| `x86_64-windows` | `fltlib.dll` | 40.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `mouhid.sys` | 40.0K | `active_used` | - | aniimo,arknights,endfield,genshin,gfl2 | InfFiles |
 | `x86_64-windows` | `msacm32.drv` | 40.0K | `active_used` | - | wuwa | - |
 | `x86_64-windows` | `msvcp140_2.dll` | 40.0K | `active_used` | - | petit_planet | - |
@@ -556,24 +530,38 @@
 | `x86_64-windows` | `vcruntime140.dll` | 40.0K | `active_used` | aniimo,arknights,endfield,genshin,gfl2 | aniimo,arknights,endfield,nte,pgr | - |
 | `x86_64-windows` | `winebrowser.exe` | 40.0K | `conservative_keep` | - | - | Classes |
 | `x86_64-windows` | `wineusb.sys` | 40.0K | `active_used` | - | aniimo,arknights,endfield,genshin,gfl2 | InfFiles |
+| `x86_64-windows` | `avicap32.dll` | 36.0K | `already_rust` | wuwa | wuwa | - |
 | `x86_64-windows` | `avrt.dll` | 36.0K | `active_used` | aniimo,arknights,endfield,genshin,gfl2 | arknights,endfield,gfl2,hi3,petit_planet | - |
 | `x86_64-windows` | `cryptbase.dll` | 36.0K | `active_used` | - | aniimo,arknights,endfield,genshin,gfl2 | - |
+| `x86_64-windows` | `cryptdll.dll` | 36.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `d3d12core.dll` | 36.0K | `active_used` | - | endfield,gfl2,silver_palace | - |
+| `x86_64-windows` | `dhcpcsvc6.dll` | 36.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `dxcore.dll` | 36.0K | `active_used` | nte | nte | - |
+| `x86_64-windows` | `faultrep.dll` | 36.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `fontsub.dll` | 36.0K | `active_used` | arknights,endfield,pgr,silver_palace,stella_sora | - | - |
+| `x86_64-windows` | `hrtfapo.dll` | 36.0K | `conservative_keep` | - | - | - |
+| `x86_64-windows` | `initpki.dll` | 36.0K | `conservative_keep` | - | - | - |
+| `x86_64-windows` | `mscat32.dll` | 36.0K | `conservative_keep` | - | - | - |
+| `x86_64-windows` | `mssign32.dll` | 36.0K | `conservative_keep` | - | - | - |
+| `x86_64-windows` | `mssip32.dll` | 36.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `msvcp140_atomic_wait.dll` | 36.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `netutils.dll` | 36.0K | `active_used` | - | aniimo,arknights,endfield,genshin,hi3 | - |
 | `x86_64-windows` | `newdev.dll` | 36.0K | `active_used` | - | - | - |
 | `x86_64-windows` | `plugplay.exe` | 36.0K | `core_runtime` | - | aniimo,arknights,bootstrap,endfield,genshin | FakeDllsWow64,PlugPlayService |
 | `x86_64-windows` | `powrprof.dll` | 36.0K | `active_used` | aniimo,arknights,endfield,genshin,gfl2 | aniimo,arknights,genshin,gfl2,hi3 | - |
+| `x86_64-windows` | `profapi.dll` | 36.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `psapi.dll` | 36.0K | `active_used` | aniimo,endfield,genshin,gfl2,hi3 | aniimo,arknights,endfield,genshin,gfl2 | SessionMgr |
 | `x86_64-windows` | `qwave.dll` | 36.0K | `active_used` | aniimo,endfield,petit_planet,zzz | petit_planet,zzz | - |
+| `x86_64-windows` | `rstrtmgr.dll` | 36.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `rundll32.exe` | 36.0K | `core_runtime` | - | aniimo,arknights,endfield,genshin,gfl2 | Classes |
+| `x86_64-windows` | `sfc_os.dll` | 36.0K | `conservative_keep` | - | - | - |
+| `x86_64-windows` | `softpub.dll` | 36.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `svchost.exe` | 36.0K | `core_runtime` | - | aniimo,arknights,bootstrap,endfield,genshin | AudioEndpointBuilderService,BITSService,EventLogService,FontCacheService,LanmanServerService,ScardSvrService,StiService,TaskSchedulerService |
 | `x86_64-windows` | `tbs.dll` | 36.0K | `active_used` | endfield,silver_palace,wuwa | endfield,silver_palace,wuwa | - |
 | `x86_64-windows` | `usbd.sys` | 36.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `userenv.dll` | 36.0K | `active_used` | aniimo,arknights,endfield,genshin,gfl2 | aniimo,arknights,endfield,genshin,gfl2 | - |
 | `x86_64-windows` | `wdfldr.sys` | 36.0K | `active_used` | genshin,hi3,hsr,nte,petit_planet | hi3 | - |
+| `x86_64-windows` | `websocket.dll` | 36.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `wevtapi.dll` | 36.0K | `active_used` | arknights,endfield,genshin,hi3,hsr | endfield,silver_palace,wuwa,zzz | - |
 | `x86_64-windows` | `winewayland.drv` | 36.0K | `active_used` | - | aniimo,gfl2,hsr,petit_planet,pgr | - |
 | `x86_64-windows` | `winex11.drv` | 36.0K | `active_used` | - | arknights,endfield,genshin,hi3,nte | Debugger |
@@ -583,26 +571,39 @@
 | `x86_64-windows` | `wldp.dll` | 36.0K | `active_used` | - | aniimo,endfield,nte,silver_palace,wuwa | - |
 | `x86_64-windows` | `wmilib.sys` | 36.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `x3daudio1_7.dll` | 36.0K | `conservative_keep` | - | wuwa | - |
+| `x86_64-windows` | `atlthunk.dll` | 32.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `bcryptprimitives.dll` | 32.0K | `active_used` | arknights,endfield,pgr,silver_palace,stella_sora | arknights,nte,silver_palace,wuwa | - |
+| `x86_64-windows` | `difxapi.dll` | 32.0K | `already_rust` | - | aniimo,arknights,endfield,genshin,gfl2 | SessionMgr |
 | `x86_64-windows` | `icuuc.dll` | 32.0K | `active_used` | - | nte | - |
 | `x86_64-windows` | `lsass.exe` | 32.0K | `core_runtime` | - | aniimo,arknights,bootstrap,endfield,genshin | SamSsService |
 | `x86_64-windows` | `msimg32.dll` | 32.0K | `active_used` | pgr,wuwa | nte | - |
 | `x86_64-windows` | `msvcp140_1.dll` | 32.0K | `active_used` | arknights,endfield,nte | arknights,endfield,nte | - |
 | `x86_64-windows` | `nsiproxy.sys` | 32.0K | `active_used` | - | aniimo,arknights,endfield,genshin,gfl2 | NsiProxyService |
+| `x86_64-windows` | `sensapi.dll` | 32.0K | `already_rust` | - | nte | - |
+| `x86_64-windows` | `wevtsvc.dll` | 32.0K | `already_rust` | - | aniimo,arknights,endfield,genshin,gfl2 | EventLogServiceKeys |
 | `x86_64-windows` | `wow64cpu.dll` | 32.0K | `active_used` | - | aniimo,arknights,endfield,genshin,gfl2 | CurrentVersionWow64.ntamd64,SessionMgr |
 | `x86_64-windows` | `icuin.dll` | 28.0K | `conservative_keep` | - | - | - |
+| `x86_64-windows` | `shfolder.dll` | 28.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `winedevice.exe` | 28.0K | `core_runtime` | - | aniimo,arknights,bootstrap,endfield,genshin | FakeDllsPreInstall |
 | `x86_64-windows` | `winehid.sys` | 28.0K | `active_used` | - | aniimo,arknights,endfield,genshin,gfl2 | InfFiles |
+| `x86_64-windows` | `audioses.dll` | 24.0K | `conservative_keep` | - | - | - |
+| `x86_64-windows` | `iprop.dll` | 24.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `msvcp140_codecvt_ids.dll` | 24.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `stdole2.tlb` | 24.0K | `conservative_keep` | - | nte | FakeDllsWow64 |
 | `x86_64-windows` | `wined3d.dll` | 16.5K | `already_rust` | - | aniimo,arknights,endfield,nte,pgr | - |
 | `x86_64-windows` | `xinput1_4.dll` | 15.5K | `already_rust` | nte,silver_palace,zzz | aniimo,arknights,endfield,genshin,gfl2 | - |
 | `x86_64-windows` | `xinput1_3.dll` | 15.0K | `already_rust` | - | aniimo,arknights,endfield,genshin,gfl2 | - |
 | `x86_64-windows` | `xinputuap.dll` | 15.0K | `already_rust` | - | - | - |
+| `x86_64-windows` | `lz32.dll` | 12.0K | `conservative_keep` | - | - | - |
+| `x86_64-windows` | `mferror.dll` | 12.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `stdole32.tlb` | 12.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `opengl32.dll` | 9.5K | `already_rust` | aniimo,arknights,endfield,genshin,gfl2 | aniimo,arknights,endfield,genshin,gfl2 | - |
+| `x86_64-windows` | `icmp.dll` | 8.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `normaliz.dll` | 8.0K | `active_used` | arknights,endfield,genshin,hi3,hsr | aniimo,arknights,endfield,genshin,gfl2 | SessionMgr |
+| `x86_64-windows` | `security.dll` | 8.0K | `conservative_keep` | - | - | - |
+| `x86_64-windows` | `sfc.dll` | 8.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `usp10.dll` | 8.0K | `active_used` | arknights,endfield,genshin,gfl2,hi3 | arknights,endfield,zzz | - |
+| `x86_64-windows` | `wmi.dll` | 8.0K | `conservative_keep` | - | - | - |
 | `x86_64-windows` | `steam.exe` | 4.5K | `core_runtime` | - | genshin,hi3,hsr,petit_planet,zzz | Classes,SteamClient,SteamClient64 |
 | `x86_64-windows` | `xinput9_1_0.dll` | 3.5K | `already_rust` | - | nte | - |
 | `x86_64-windows` | `version.dll` | 2.0K | `already_rust` | aniimo,arknights,endfield,genshin,gfl2 | aniimo,arknights,endfield,genshin,gfl2 | - |

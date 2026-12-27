@@ -85,6 +85,10 @@ ALREADY_RUST_FILES: frozenset[str] = frozenset(
         "wmvdecod.dll",
         "wmadmod.dll",
         "mfasfsrcsnk.dll",
+        "avicap32.dll",
+        "difxapi.dll",
+        "sensapi.dll",
+        "wevtsvc.dll",
         # 3 ELF Unixlib Rust overrides
         "crypt32.so",
         "dnsapi.so",
@@ -166,6 +170,41 @@ CONSERVATIVE_KEEP: frozenset[str] = (
             "vccorlib140.dll",
             # UI glyph font required by wine.inf [FontsNT]
             "marlett.ttf",
+            # Crypto / WinTrust / Anti-Cheat providers (conservative late-load keep)
+            "dssenh.dll",
+            "softpub.dll",
+            "mssign32.dll",
+            "mssip32.dll",
+            "mscat32.dll",
+            "cryptdll.dll",
+            "initpki.dll",
+            "fltlib.dll",
+            # Audio / Media / CEF / RichEdit / Crashpad / Net (conservative late-load keep)
+            "audioses.dll",
+            "hrtfapo.dll",
+            "mferror.dll",
+            "iertutil.dll",
+            "msls31.dll",
+            "wer.dll",
+            "faultrep.dll",
+            "websocket.dll",
+            "dhcpcsvc6.dll",
+            "rstrtmgr.dll",
+            # Tiny Win32 forwarders / core helpers (scheduled for Fase 1A Rust)
+            "icmp.dll",
+            "security.dll",
+            "sfc.dll",
+            "sfc_os.dll",
+            "wmi.dll",
+            "lz32.dll",
+            "shfolder.dll",
+            "atlthunk.dll",
+            "iprop.dll",
+            "profapi.dll",
+            "winsta.dll",
+            "sxs.dll",
+            "apphelp.dll",
+            "opencl.dll",
         }
     )
 )

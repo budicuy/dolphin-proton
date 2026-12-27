@@ -5,7 +5,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 FULL_ICONS="${DOLPHIN_PROTON_FULL_ICONS:-0}"
 PATCH_HASH="$(hash_patches "$REPO_ROOT/patches/wine")"
-STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-ultra-slim-icons${FULL_ICONS}-v9:${PATCH_HASH}"
+STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-ultra-slim-icons${FULL_ICONS}-v11:${PATCH_HASH}"
 
 if stamp_matches "wine" "$STAMP_KEY" && [[ -x "$STAGE_DIR/wine/usr/bin/wine" ]]; then
     echo "[wine] stamp matches ($STAMP_KEY), skipping build"
@@ -159,24 +159,77 @@ WINE_DISABLED_MODULES=(
     # Zero-importer DB DLL across Wine, wine.inf, and all 14 supported games
     enable_winsqlite3=no
     # Wave-2 zero-game-hit modules (d3d11/d3d12 overridden by DXVK/VKD3D-Proton; mscoree/fusion disabled)
+    # NOTE (c7a7165): riched20, msftedit, and avifil32 MUST stay enabled (WuWa KRSDK & opencv_world331).
     enable_msi=no enable_msiexec=no enable_winemsibuilder=no
-    enable_riched20=no enable_riched32=no enable_atiadlxx=no
+    enable_riched32=no enable_atiadlxx=no
     enable_dhtmled_ocx=no enable_mscoree=no enable_fusion=no
     enable_gameux=no enable_scrobj=no enable_activeds=no
     enable_adsldp=no enable_ieproxy=no enable_wmp=no
     enable_d3dcompiler_43=no enable_opcservices=no enable_mstask=no
     enable_d3d11=no enable_d3d12=no
     # Ring-1 zero-game-hit legacy/enterprise modules (keeping opengl32 enabled for wined3d build link)
-    enable_glu32=no enable_avifil32=no enable_wuapi=no enable_wshom_ocx=no
+    enable_glu32=no enable_wuapi=no enable_wshom_ocx=no
     enable_dx8vb=no enable_uianimation=no enable_qmgr=no enable_hlink=no
     enable_wiaservc=no enable_explorerframe=no enable_msimtf=no enable_comsvcs=no
     enable_netcfgx=no enable_directmanipulation=no enable_browseui=no enable_uiribbon=no
     enable_inseng=no enable_dsuiext=no enable_dsquery=no enable_dispex=no
-    enable_diasymreader=no enable_xolehlp=no enable_msftedit=no enable_mmcndmgr=no
+    enable_diasymreader=no enable_xolehlp=no enable_mmcndmgr=no
     enable_objsel=no enable_infosoft=no enable_mtxdm=no enable_windows_media_speech=no
     enable_taskschd=no enable_unicows=no enable_appxdeploymentclient=no
     # Ring-2C legacy DirectSound DMO effects (0 importers, 0 wine.inf)
     enable_dsdmo=no
+    # Phase 0 Ember 2 Rust #![no_std] PE64 replacements (keep difxapi enabled for i386 WoW64 allowlist/stub source; x64 overridden by Rust)
+    enable_avicap32=no enable_sensapi=no enable_wevtsvc=no
+    # Phase 0 full audit dead-weight (168 verified 0-hit modules, docs/phase0-full-audit.md)
+    enable_acledit=no enable_aclui=no enable_activeds_tlb=no enable_adsldpc=no
+    enable_amsi=no enable_atmlib=no enable_authz=no enable_bcp47langs=no
+    enable_capabilityaccessmanagerclient=no enable_cdosys=no enable_chcp_com=no enable_comcat=no
+    enable_connect=no enable_coremessaging=no enable_cryptext=no enable_cryptowinrt=no
+    enable_cryptxml=no enable_ctl3d32=no enable_dataexchange=no enable_davclnt=no
+    enable_dciman32=no enable_dllhost=no enable_dmusic32=no enable_dpnhupnp=no
+    enable_drmclien=no enable_dxtrans=no enable_feclient=no enable_fntcache=no
+    enable_fwpuclnt=no enable_gamingtcui=no enable_geolocation=no enable_getminidump=no
+    enable_gpkcsp=no enable_graphicscapture=no enable_hvsimanagementapi=no enable_ia2comproxy=no
+    enable_icmui=no enable_igd10iumd64=no enable_inkobj=no enable_iyuv_32=no
+    enable_ksproxy_ax=no enable_ksuser=no enable_ktmw32=no enable_loadperf=no
+    enable_localui=no enable_magnification=no enable_mapistub=no enable_mf3216=no
+    enable_mgmtapi=no enable_mprapi=no enable_mscorwks=no enable_msctfmonitor=no
+    enable_msctfp=no enable_msdelta=no enable_msdrm=no enable_msident=no
+    enable_msimsg=no enable_msisys_ocx=no enable_msnet32=no enable_mspatcha=no
+    enable_msports=no enable_msscript_ocx=no enable_msttsengine=no enable_msvcm80=no
+    enable_msvcm90=no enable_nddeapi=no enable_ninput=no enable_ntdsapi=no
+    enable_ntprint=no enable_nvcuda=no enable_odbcbcp=no enable_odbccp32=no
+    enable_odbccu32=no enable_olecli32=no enable_olepro32=no enable_olesvr32=no
+    enable_olethk32=no enable_photometadatahandler=no enable_pidgen=no enable_prntvpt=no
+    enable_pstorec=no enable_pwrshplugin=no enable_qmgrprxy=no enable_query=no
+    enable_regapi=no enable_regedit=no enable_resutils=no enable_rometadata=no
+    enable_rsabase=no enable_rtutils=no enable_samlib=no enable_sas=no
+    enable_scarddlg=no enable_scardsvr=no enable_sccbase=no enable_schedsvc=no
+    enable_scrrun=no enable_serialui=no enable_servicemodelreg=no enable_slbcsp=no
+    enable_slc=no enable_sppc=no enable_srclient=no enable_srvcli=no
+    enable_srvsvc=no enable_strmdll=no enable_svrapi=no enable_t2embed=no
+    enable_taskkill=no enable_tasklist=no enable_threadpoolwinrt=no enable_traffic=no
+    enable_twaindsm=no enable_twinapi_appcore=no enable_tzres=no enable_updspapi=no
+    enable_url=no enable_utildll=no enable_vdmdbg=no enable_vga=no
+    enable_virtdisk=no enable_vssapi=no enable_wdscore=no enable_webservices=no
+    enable_wimgapi=no enable_winbio=no enable_winbrand=no enable_windows_applicationmodel=no
+    enable_windows_devices_bluetooth=no enable_windows_devices_enumeration=no
+    enable_windows_devices_usb=no enable_windows_gaming_ui_gamebar=no
+    enable_windows_globalization=no enable_windows_media_devices=no
+    enable_windows_media_mediacontrol=no enable_windows_media_playback_backgroundmediaplayer=no
+    enable_windows_media_playback_mediaplayer=no enable_windows_networking_connectivity=no
+    enable_windows_networking=no enable_windows_networking_hostname=no
+    enable_windows_perception_stub=no enable_windows_security_authentication_onlineid=no
+    enable_windows_security_credentials_ui_userconsentverifier=no
+    enable_windows_storage_applicationdata=no enable_windows_storage=no
+    enable_windows_system_profile_systemid=no enable_windows_system_profile_systemmanufacturers=no
+    enable_windows_ui_core_textinput=no enable_windows_ui_xaml=no
+    enable_windows_web=no enable_windowscodecsext=no enable_winecfg=no
+    enable_wineconsole=no enable_winepath=no enable_wing32=no
+    enable_winmgmt=no enable_winnls32=no enable_wintypes=no
+    enable_wlanui=no enable_wmasf=no enable_wmiutils=no
+    enable_wmvcore=no enable_wnaspi32=no enable_wofutil=no
+    enable_wsdapi=no enable_wsnmp32=no enable_wuaueng=no enable_wuauserv=no
 )
 
 cd "$WINE_OBJ"

@@ -75,6 +75,10 @@ touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/mfwmaaec.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/wmvdecod.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/wmadmod.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/mfasfsrcsnk.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/avicap32.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/difxapi.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/sensapi.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/wevtsvc.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/dsdmo.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/glu32.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/avifil32.dll"
@@ -128,9 +132,13 @@ for entry in nls_mod.KEEP_NLS_FILES:
     (nls_dir / entry).touch()
 (nls_dir / "c_037.nls").touch()
 
+(stage_dir / "wine/usr/share/wine/winmd").mkdir(parents=True, exist_ok=True)
+(stage_dir / "wine/usr/share/wine/winmd/windows.ui.winmd").write_bytes(b"winmd")
 (stage_dir / "wine/usr/share/wine/wine.inf").write_text(
     "[NlsFiles]\nc_037.nls\nc_1252.nls\nsortdefault.nls\n"
-    "[InfFiles]\nwinebth.inf,\"@%12%\\winebth.sys,-1\"\n",
+    "[WinmdFiles]\nwindows.ui.winmd\n"
+    "[InfFiles]\nwinebth.inf,\"@%12%\\winebth.sys,-1\"\n"
+    "[DefaultInstall.Services]\nAddService=wuauserv,0,wuauService\nAddService=RpcSs,0,RpcSsService\n",
     encoding="utf-8",
 )
 PY
@@ -164,6 +172,10 @@ printf 'rust-mfwmaaec' > "$STAGE_DIR/rust-pe/x86_64-windows/mfwmaaec.dll"
 printf 'rust-wmvdecod' > "$STAGE_DIR/rust-pe/x86_64-windows/wmvdecod.dll"
 printf 'rust-wmadmod' > "$STAGE_DIR/rust-pe/x86_64-windows/wmadmod.dll"
 printf 'rust-mfasfsrcsnk' > "$STAGE_DIR/rust-pe/x86_64-windows/mfasfsrcsnk.dll"
+printf 'rust-avicap32' > "$STAGE_DIR/rust-pe/x86_64-windows/avicap32.dll"
+printf 'rust-difxapi' > "$STAGE_DIR/rust-pe/x86_64-windows/difxapi.dll"
+printf 'rust-sensapi' > "$STAGE_DIR/rust-pe/x86_64-windows/sensapi.dll"
+printf 'rust-wevtsvc' > "$STAGE_DIR/rust-pe/x86_64-windows/wevtsvc.dll"
 printf 'rust-crypt32-so' > "$STAGE_DIR/rust-unix/x86_64-unix/crypt32.so"
 printf 'rust-dnsapi-so' > "$STAGE_DIR/rust-unix/x86_64-unix/dnsapi.so"
 printf 'rust-ws2_32-so' > "$STAGE_DIR/rust-unix/x86_64-unix/ws2_32.so"
@@ -247,6 +259,16 @@ fi
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/wmvdecod.dll")" == "rust-wmvdecod" ]] || { echo "ERROR: wmvdecod.dll was not overridden by rust-pe"; exit 1; }
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/wmadmod.dll")" == "rust-wmadmod" ]] || { echo "ERROR: wmadmod.dll was not overridden by rust-pe"; exit 1; }
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/mfasfsrcsnk.dll")" == "rust-mfasfsrcsnk" ]] || { echo "ERROR: mfasfsrcsnk.dll was not overridden by rust-pe"; exit 1; }
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/avicap32.dll")" == "rust-avicap32" ]] || { echo "ERROR: avicap32.dll was not overridden by rust-pe"; exit 1; }
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/difxapi.dll")" == "rust-difxapi" ]] || { echo "ERROR: difxapi.dll was not overridden by rust-pe"; exit 1; }
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/sensapi.dll")" == "rust-sensapi" ]] || { echo "ERROR: sensapi.dll was not overridden by rust-pe"; exit 1; }
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/wevtsvc.dll")" == "rust-wevtsvc" ]] || { echo "ERROR: wevtsvc.dll was not overridden by rust-pe"; exit 1; }
+[[ ! -e "$RUNNER_DIR/files/share/wine/winmd/windows.ui.winmd" ]] || { echo "ERROR: dead windows.ui.winmd should be pruned"; exit 1; }
+if grep -qiF 'wuauserv' "$RUNNER_DIR/files/share/wine/wine.inf"; then
+    echo "ERROR: wuauserv still referenced in packaged wine.inf"
+    exit 1
+fi
+grep -qF 'RpcSs' "$RUNNER_DIR/files/share/wine/wine.inf" || { echo "Missing RpcSs in packaged wine.inf"; exit 1; }
 for exe in dolphin-endfield-bridge.exe dolphin-silver-palace-bridge.exe dolphin-xxmi-bridge.exe; do
     [[ -x "$RUNNER_DIR/files/bin/win32/$exe" ]] || { echo "ERROR: missing packaged bridge $exe"; exit 1; }
 done

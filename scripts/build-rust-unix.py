@@ -46,6 +46,41 @@ TARGETS: dict[str, UnixTarget] = {
         expected_funcs=5,
         expected_wow64_funcs=5,
     ),
+    "winspool": UnixTarget(
+        name="winspool",
+        source="unix/winspool/lib.rs",
+        output_name="winspool.so",
+        expected_funcs=4,
+        expected_wow64_funcs=4,
+    ),
+    "amd_ags_x64": UnixTarget(
+        name="amd_ags_x64",
+        source="unix/amd_ags_x64/lib.rs",
+        output_name="amd_ags_x64.so",
+        expected_funcs=2,
+        expected_wow64_funcs=0,
+    ),
+    "msv1_0": UnixTarget(
+        name="msv1_0",
+        source="unix/msv1_0/lib.rs",
+        output_name="msv1_0.so",
+        expected_funcs=3,
+        expected_wow64_funcs=3,
+    ),
+    "mmdevapi": UnixTarget(
+        name="mmdevapi",
+        source="unix/mmdevapi/lib.rs",
+        output_name="mmdevapi.so",
+        expected_funcs=6,
+        expected_wow64_funcs=6,
+    ),
+    "wineusb": UnixTarget(
+        name="wineusb",
+        source="unix/wineusb/lib.rs",
+        output_name="wineusb.so",
+        expected_funcs=6,
+        expected_wow64_funcs=0,
+    ),
 }
 
 

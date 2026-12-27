@@ -203,19 +203,28 @@ class TestRustUnixBuildAndAbi(unittest.TestCase):
                     f"{name}.so unexpectedly large: {so_path.stat().st_size} bytes",
                 )
                 needed = read_elf_needed(so_path)
-                self.assertEqual(needed, {"libc.so.6"}, f"unexpected DT_NEEDED for {name}: {needed}")
+                # Pure `#![no_std]` modules with zero libc calls (e.g. winspool.so)
+                # have empty DT_NEEDED because `-Wl,--as-needed` drops libc.so.6.
+                self.assertLessEqual(
+                    needed,
+                    {"libc.so.6"},
+                    f"unexpected DT_NEEDED for {name}: {needed}",
+                )
 
                 syms = read_dynsym_sizes(so_path)
                 self.assertIn("__wine_unix_call_funcs", syms)
-                self.assertIn("__wine_unix_call_wow64_funcs", syms)
                 self.assertEqual(
                     syms["__wine_unix_call_funcs"],
                     target.expected_funcs * 8,
                 )
-                self.assertEqual(
-                    syms["__wine_unix_call_wow64_funcs"],
-                    target.expected_wow64_funcs * 8,
-                )
+                if target.expected_wow64_funcs > 0:
+                    self.assertIn("__wine_unix_call_wow64_funcs", syms)
+                    self.assertEqual(
+                        syms["__wine_unix_call_wow64_funcs"],
+                        target.expected_wow64_funcs * 8,
+                    )
+                else:
+                    self.assertNotIn("__wine_unix_call_wow64_funcs", syms)
 
     def test_crypt32_live_unixlib_abi(self) -> None:
         lib = ctypes.CDLL(str(self.built["crypt32"]))
@@ -535,6 +544,240 @@ pub extern "C" fn probe_nt_fns_present() -> usize {{
             lib.probe_zeroize(buf, 8)
             self.assertEqual(list(buf), [0] * 8)
             self.assertGreater(lib.probe_nt_fns_present(), 0)
+
+    def test_batch_2a_tiny_abi_and_behavior(self) -> None:
+        expected = {
+            "winspool": (4, 4),
+            "amd_ags_x64": (2, 0),
+            "msv1_0": (3, 3),
+            "mmdevapi": (6, 6),
+            "wineusb": (6, 0),
+        }
+        for name, (n_funcs, n_wow64) in expected.items():
+            with self.subTest(target=name):
+                self.assertIn(name, self.built, f"target {name!r} not registered in build-rust-unix.py")
+                so_path = self.built[name]
+                self.assertTrue(is_elf64_dyn(so_path), f"{so_path} is not ELF64 ET_DYN")
+                self.assertLessEqual(read_elf_needed(so_path), {"libc.so.6"})
+                max_ver = read_max_glibc_version(so_path)
+                self.assertTrue(
+                    max_ver is None or max_ver <= (2, 35),
+                    f"{name}.so requires GLIBC_{max_ver}, exceeding (2, 35)",
+                )
+                syms = read_dynsym_sizes(so_path)
+                self.assertEqual(syms.get("__wine_unix_call_funcs"), n_funcs * 8)
+                if n_wow64 > 0:
+                    self.assertEqual(syms.get("__wine_unix_call_wow64_funcs"), n_wow64 * 8)
+                else:
+                    self.assertNotIn("__wine_unix_call_wow64_funcs", syms)
+
+        # 1. winspool.so (4/4): no-CUPS parity
+        ws_lib = ctypes.CDLL(str(self.built["winspool"]))
+        ws_funcs = load_entry_table(ws_lib, "__wine_unix_call_funcs", 4)
+        ws_wow = load_entry_table(ws_lib, "__wine_unix_call_wow64_funcs", 4)
+
+        class _EnumPrintersParams(ctypes.Structure):
+            _fields_ = [
+                ("printers", ctypes.c_void_p),
+                ("size", ctypes.POINTER(ctypes.c_uint32)),
+                ("num", ctypes.POINTER(ctypes.c_uint32)),
+            ]
+
+        self.assertEqual(ws_funcs[0](None), 0xC000_00BB)  # STATUS_NOT_SUPPORTED
+        self.assertEqual(ws_wow[0](None), 0xC000_00BB)
+        self.assertEqual(ws_funcs[1](None), 0xC000_000D)  # STATUS_INVALID_PARAMETER
+        self.assertEqual(ws_wow[1](None), 0xC000_000D)
+        p_size = ctypes.c_uint32(128)
+        p_num = ctypes.c_uint32(7)
+        self.assertEqual(
+            ws_funcs[1](ctypes.byref(_EnumPrintersParams(None, ctypes.pointer(p_size), ctypes.pointer(p_num)))),
+            0xC000_00BB,
+        )
+        self.assertEqual(p_num.value, 0)
+        self.assertEqual(ws_funcs[2](None), 0xC000_0002)  # STATUS_NOT_IMPLEMENTED
+        self.assertEqual(ws_wow[2](None), 0xC000_0002)
+        self.assertEqual(ws_funcs[3](None), 0xC000_00BB)  # STATUS_NOT_SUPPORTED
+        self.assertEqual(ws_wow[3](None), 0xC000_00BB)
+
+        # 2. msv1_0.so (3/3): non-Samba failure parity
+        ms_lib = ctypes.CDLL(str(self.built["msv1_0"]))
+        ms_funcs = load_entry_table(ms_lib, "__wine_unix_call_funcs", 3)
+        ms_wow = load_entry_table(ms_lib, "__wine_unix_call_wow64_funcs", 3)
+
+        class _NtlmForkParams(ctypes.Structure):
+            _fields_ = [("ctx", ctypes.c_void_p), ("argv", ctypes.c_void_p)]
+
+        ctx_buf = ctypes.create_string_buffer(904)
+        self.assertEqual(ms_funcs[2](ctypes.byref(_NtlmForkParams(ctypes.cast(ctx_buf, ctypes.c_void_p), None))), 0xC000_0001)
+        pid_val = int.from_bytes(ctx_buf.raw[4:8], "little", signed=True)
+        pipe_in_val = int.from_bytes(ctx_buf.raw[12:16], "little", signed=True)
+        pipe_out_val = int.from_bytes(ctx_buf.raw[16:20], "little", signed=True)
+        self.assertEqual((pid_val, pipe_in_val, pipe_out_val), (-1, -1, -1))
+        self.assertEqual(ms_funcs[0](None), 0x8009_0304)  # SEC_E_INTERNAL_ERROR
+        self.assertEqual(ms_wow[0](None), 0x8009_0304)
+        self.assertEqual(ms_funcs[1](None), 0xC000_0008)  # STATUS_INVALID_HANDLE
+        self.assertEqual(ms_funcs[1](ctypes.cast(ctx_buf, ctypes.c_void_p)), 0xC000_0008)
+        # Mark MODE_CLIENT (1) and confirm cleanup transitions back to MODE_INVALID (0)
+        ctypes.memmove(ctx_buf, (1).to_bytes(4, "little"), 4)
+        self.assertEqual(ms_funcs[1](ctypes.cast(ctx_buf, ctypes.c_void_p)), 0)
+        self.assertEqual(int.from_bytes(ctx_buf.raw[0:4], "little"), 0)
+        self.assertEqual(ms_wow[2](None), 0xC000_000D)
+
+        # 3. mmdevapi.so (6/6): spatial.c pure-Rust lifecycle & panning without libm
+        mm_lib = ctypes.CDLL(str(self.built["mmdevapi"]))
+        mm_funcs = load_entry_table(mm_lib, "__wine_unix_call_funcs", 6)
+        mm_wow = load_entry_table(mm_lib, "__wine_unix_call_wow64_funcs", 6)
+        mm_raw = (ctypes.c_void_p * 6).in_dll(mm_lib, "__wine_unix_call_funcs")
+        mm_wow_raw = (ctypes.c_void_p * 6).in_dll(mm_lib, "__wine_unix_call_wow64_funcs")
+        self.assertEqual(list(mm_raw), list(mm_wow_raw))
+
+        class _SpatialInitParams(ctypes.Structure):
+            _fields_ = [("rate", ctypes.c_uint32), ("frames", ctypes.c_uint32), ("handle", ctypes.c_uint64)]
+
+        class _SpatialReleaseParams(ctypes.Structure):
+            _fields_ = [("handle", ctypes.c_uint64)]
+
+        class _SpatialObjParams(ctypes.Structure):
+            _fields_ = [("handle", ctypes.c_uint64), ("slot", ctypes.c_uint32)]
+
+        class _SpatialMixObj(ctypes.Structure):
+            _fields_ = [
+                ("buffer", ctypes.c_uint64),
+                ("slot", ctypes.c_uint32),
+                ("pos", ctypes.c_float * 3),
+                ("volume", ctypes.c_float),
+            ]
+
+        class _SpatialMixParams(ctypes.Structure):
+            _fields_ = [
+                ("handle", ctypes.c_uint64),
+                ("frames", ctypes.c_uint32),
+                ("count", ctypes.c_uint32),
+                ("objects", ctypes.c_uint64),
+                ("out_l", ctypes.c_uint64),
+                ("out_r", ctypes.c_uint64),
+            ]
+
+        self.assertEqual(mm_funcs[5](None), 0)  # spatial_available -> STATUS_SUCCESS
+        self.assertEqual(mm_wow[0](None), 0xC000_000D)
+        bad_init = _SpatialInitParams(48000, 0, 0)
+        self.assertEqual(mm_funcs[0](ctypes.byref(bad_init)), 0xC000_000D)
+
+        old_bass = os.environ.get("WINE_SPATIAL_BASS")
+        os.environ["WINE_SPATIAL_BASS"] = "0"
+        try:
+            init_p = _SpatialInitParams(48000, 16, 0)
+            self.assertEqual(mm_funcs[0](ctypes.byref(init_p)), 0)
+            self.assertNotEqual(init_p.handle, 0)
+
+            obj_p = _SpatialObjParams(init_p.handle, 0xFFFF)
+            self.assertEqual(mm_funcs[2](ctypes.byref(obj_p)), 0)
+            self.assertEqual(obj_p.slot, 0)
+
+            in_mono = (ctypes.c_float * 16)(*([0.5] * 16))
+            out_l = (ctypes.c_float * 16)()
+            out_r = (ctypes.c_float * 16)()
+            mix_obj = _SpatialMixObj(
+                ctypes.addressof(in_mono),
+                0,
+                (ctypes.c_float * 3)(0.0, 0.0, -1.0),
+                1.0,
+            )
+            mix_p = _SpatialMixParams(
+                init_p.handle,
+                16,
+                1,
+                ctypes.addressof(mix_obj),
+                ctypes.addressof(out_l),
+                ctypes.addressof(out_r),
+            )
+            self.assertEqual(mm_funcs[4](ctypes.byref(mix_p)), 0)
+            self.assertAlmostEqual(out_l[0], 0.5 * (0.5 ** 0.5), places=5)
+            self.assertAlmostEqual(out_r[0], 0.5 * (0.5 ** 0.5), places=5)
+
+            # Hard right (+x) pans entirely to right channel.
+            out_l_r = (ctypes.c_float * 16)()
+            out_r_r = (ctypes.c_float * 16)()
+            mix_right = _SpatialMixObj(
+                ctypes.addressof(in_mono),
+                0,
+                (ctypes.c_float * 3)(1.0, 0.0, 0.0),
+                1.0,
+            )
+            mix_p_r = _SpatialMixParams(
+                init_p.handle,
+                16,
+                1,
+                ctypes.addressof(mix_right),
+                ctypes.addressof(out_l_r),
+                ctypes.addressof(out_r_r),
+            )
+            self.assertEqual(mm_funcs[4](ctypes.byref(mix_p_r)), 0)
+            self.assertAlmostEqual(out_l_r[0], 0.0, places=5)
+            self.assertAlmostEqual(out_r_r[0], 0.5, places=5)
+
+            bad_rem = _SpatialObjParams(init_p.handle, 999)
+            self.assertEqual(mm_funcs[3](ctypes.byref(bad_rem)), 0xC000_000D)
+            self.assertEqual(mm_funcs[3](ctypes.byref(obj_p)), 0)
+            self.assertEqual(mm_funcs[1](ctypes.byref(_SpatialReleaseParams(init_p.handle))), 0)
+
+            # Verify bass shelf env parsing runs cleanly without strtod.
+            os.environ["WINE_SPATIAL_BASS"] = "1"
+            os.environ["WINE_SPATIAL_BASS_GAIN"] = "0.5"
+            os.environ["WINE_SPATIAL_BASS_HZ"] = "400"
+            init_bass = _SpatialInitParams(48000, 16, 0)
+            self.assertEqual(mm_funcs[0](ctypes.byref(init_bass)), 0)
+            self.assertEqual(mm_funcs[1](ctypes.byref(_SpatialReleaseParams(init_bass.handle))), 0)
+        finally:
+            os.environ.pop("WINE_SPATIAL_BASS_GAIN", None)
+            os.environ.pop("WINE_SPATIAL_BASS_HZ", None)
+            if old_bass is None:
+                os.environ.pop("WINE_SPATIAL_BASS", None)
+            else:
+                os.environ["WINE_SPATIAL_BASS"] = old_bass
+
+        # 4. amd_ags_x64.so (2/0): lazy libdrm/libdrm_amdgpu fallback
+        ags_lib = ctypes.CDLL(str(self.built["amd_ags_x64"]))
+        ags_funcs = load_entry_table(ags_lib, "__wine_unix_call_funcs", 2)
+        self.assertIn(ags_funcs[0](None), (0, 0xC000_0001))
+        self.assertEqual(ags_funcs[1](None), 0xC000_000D)
+
+        class _AmdDeviceInfo(ctypes.Structure):
+            _fields_ = [
+                ("device_id", ctypes.c_uint32),
+                ("_pad", ctypes.c_uint32),
+                ("asic_family", ctypes.c_uint32),
+                ("num_cu", ctypes.c_uint32),
+                ("num_wgp", ctypes.c_uint32),
+                ("num_rops", ctypes.c_uint32),
+                ("core_clock", ctypes.c_uint32),
+                ("memory_clock", ctypes.c_uint32),
+                ("memory_bandwidth", ctypes.c_uint32),
+                ("teraflops", ctypes.c_float),
+            ]
+
+        self.assertEqual(ags_funcs[1](ctypes.byref(_AmdDeviceInfo(device_id=0xFFFF))), 0xC000_0225)
+
+        # 5. wineusb.so (6/0): lazy libusb fallback and clean teardown
+        usb_lib = ctypes.CDLL(str(self.built["wineusb"]))
+        usb_funcs = load_entry_table(usb_lib, "__wine_unix_call_funcs", 6)
+        self.assertEqual(usb_funcs[0](None), 0xC000_000D)
+        self.assertEqual(usb_funcs[3](None), 0xC000_000D)
+        self.assertEqual(usb_funcs[4](None), 0xC000_000D)
+        self.assertEqual(usb_funcs[5](None), 0xC000_000D)
+        usb_init_st = usb_funcs[1](None)
+        self.assertIn(usb_init_st, (0, 0xC000_0001))
+        self.assertEqual(usb_funcs[2](None), 0)
+        if usb_init_st == 0:
+            usb_event_buf = ctypes.create_string_buffer(32)
+
+            class _UsbMainLoopParams(ctypes.Structure):
+                _fields_ = [("event", ctypes.c_void_p)]
+
+            self.assertEqual(
+                usb_funcs[0](ctypes.byref(_UsbMainLoopParams(ctypes.cast(usb_event_buf, ctypes.c_void_p)))),
+                0,
+            )
 
 
 if __name__ == "__main__":

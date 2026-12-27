@@ -84,25 +84,67 @@ WOW64_ALLOWLIST: frozenset[str] = frozenset(
     }
 )
 
-_IMPORT_RE = re.compile(r"Name:\s+([^\s]+\.dll)", re.IGNORECASE)
-_FORWARD_RE = re.compile(r"ForwardedTo:\s+([A-Za-z0-9_.-]+)\.")
+_PE_EXTENSIONS = (".dll", ".drv", ".exe", ".cpl", ".ocx", ".acm", ".exe16", ".dll16")
+_IMPORT_RE = re.compile(
+    r"Name:\s+([^\s]+\.(?:dll|drv|exe|cpl|ocx|acm|exe16|dll16))\b",
+    re.IGNORECASE,
+)
+_FORWARD_RE = re.compile(
+    r"ForwardedTo:\s+([A-Za-z0-9_.-]+(?:\.(?:exe16|dll16|dll|drv|exe|cpl|ocx|acm))?)\.",
+    re.IGNORECASE,
+)
 
 
 def _is_virtual_api_set(name: str) -> bool:
     return name.startswith("api-ms-win-") or name.startswith("ext-ms-")
 
 
+def _is_win16_module(name: str) -> bool:
+    return name.endswith(".exe16") or name.endswith(".dll16")
+
+
+def _parse_readobj_sections(readobj_stdout: str) -> tuple[set[str], set[str], set[str]]:
+    """Return (hard_imports, delay_imports, forwarders) from llvm-readobj output."""
+    hard_imports: set[str] = set()
+    delay_imports: set[str] = set()
+    forwarders: set[str] = set()
+    section: str | None = None
+    for line in readobj_stdout.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("DelayImport {"):
+            section = "delay"
+            continue
+        if stripped.startswith("Import {"):
+            section = "import"
+            continue
+        if stripped.startswith("Export {"):
+            section = "export"
+            continue
+        if stripped == "}":
+            section = None
+            continue
+        if section in {"import", "delay"}:
+            match = _IMPORT_RE.search(stripped)
+            if match:
+                target = match.group(1).lower()
+                if section == "import":
+                    hard_imports.add(target)
+                else:
+                    delay_imports.add(target)
+        elif section == "export":
+            match = _FORWARD_RE.search(stripped)
+            if match:
+                mod = match.group(1).lower()
+                if not mod.endswith(_PE_EXTENSIONS):
+                    mod += ".dll"
+                forwarders.add(mod)
+    return hard_imports, delay_imports, forwarders
+
+
 def parse_readobj_deps(readobj_stdout: str) -> set[str]:
-    """Extract lowercase DLL names from llvm-readobj --coff-imports --coff-exports output."""
-    deps: set[str] = set()
-    for match in _IMPORT_RE.finditer(readobj_stdout):
-        deps.add(match.group(1).lower())
-    for match in _FORWARD_RE.finditer(readobj_stdout):
-        mod = match.group(1).lower()
-        if not mod.endswith(".dll"):
-            mod += ".dll"
-        deps.add(mod)
-    return deps
+    """Extract lowercase PE module names from llvm-readobj --coff-imports --coff-exports output."""
+    hard_imports, delay_imports, forwarders = _parse_readobj_sections(readobj_stdout)
+    return hard_imports | delay_imports | forwarders
 
 
 def _find_readobj_bin() -> str | None:
@@ -116,26 +158,59 @@ def _find_readobj_bin() -> str | None:
     return None
 
 
+def _validate_allowlist_entries(
+    i386_dir: Path,
+    allowlist: frozenset[str],
+) -> tuple[list[Path], dict[str, list[Path]]]:
+    entries = sorted(i386_dir.iterdir(), key=lambda p: p.name.lower())
+    allow_lower = {name.lower() for name in allowlist}
+    matches: dict[str, list[Path]] = {name: [] for name in allow_lower}
+    for entry in entries:
+        lower = entry.name.lower()
+        if lower in matches:
+            matches[lower].append(entry)
+
+    missing: list[str] = []
+    duplicates: list[str] = []
+    for name in sorted(allow_lower):
+        found = matches[name]
+        real_files = [p for p in found if p.is_file()]
+        if not real_files:
+            missing.append(name)
+        elif len(found) > 1:
+            duplicates.append(f"{name} ({', '.join(p.name for p in found)})")
+
+    if missing:
+        raise FileNotFoundError(
+            f"Missing {len(missing)} required Micro-WoW64 file(s) in {i386_dir}: "
+            + ", ".join(missing)
+        )
+    if duplicates:
+        raise ValueError(
+            f"Duplicate case-variant Micro-WoW64 entries in {i386_dir}: "
+            + "; ".join(duplicates)
+        )
+    return entries, matches
+
+
 def verify_wow64_closure(
     i386_dir: Path,
     allowlist: frozenset[str] = WOW64_ALLOWLIST,
     readobj_bin: str | None = None,
 ) -> list[str]:
-    """Return sorted non-apiset DLL dependencies imported/forwarded outside allowlist."""
+    """Return sorted missing hard Import or non-Win16 ForwardedTo deps outside allowlist."""
     if not i386_dir.is_dir():
         raise FileNotFoundError(f"i386-windows directory not found: {i386_dir}")
     tool = readobj_bin or _find_readobj_bin()
     if not tool:
         raise RuntimeError("llvm-readobj not found; cannot run --verify-closure")
 
-    avail = {p.name.lower(): p for p in i386_dir.iterdir() if p.is_file() or p.is_symlink()}
+    _entries, matches = _validate_allowlist_entries(i386_dir, allowlist)
     allow_lower = {name.lower() for name in allowlist}
     missing_from_allowlist: set[str] = set()
 
     for name in sorted(allow_lower):
-        target = avail.get(name)
-        if target is None or not target.is_file():
-            continue
+        target = matches[name][0]
         res = subprocess.run(
             [tool, "--coff-imports", "--coff-exports", str(target)],
             capture_output=True,
@@ -144,8 +219,9 @@ def verify_wow64_closure(
         )
         if res.returncode != 0:
             raise RuntimeError(f"{tool} failed on {target}: {res.stderr.strip()}")
-        for dep in parse_readobj_deps(res.stdout):
-            if _is_virtual_api_set(dep) or dep in allow_lower:
+        hard_imports, _delay_imports, forwarders = _parse_readobj_sections(res.stdout)
+        for dep in hard_imports | forwarders:
+            if _is_virtual_api_set(dep) or _is_win16_module(dep) or dep in allow_lower:
                 continue
             missing_from_allowlist.add(dep)
 
@@ -162,15 +238,7 @@ def prune_wow64_dir(
         raise FileNotFoundError(f"i386-windows directory not found: {i386_dir}")
 
     allow_lower = {name.lower() for name in allowlist}
-    entries = sorted(i386_dir.iterdir(), key=lambda p: p.name.lower())
-    present_files = {p.name.lower() for p in entries if p.is_file() or p.is_symlink()}
-
-    missing = sorted(allow_lower - present_files)
-    if missing:
-        raise FileNotFoundError(
-            f"Missing {len(missing)} required Micro-WoW64 file(s) in {i386_dir}: "
-            + ", ".join(missing)
-        )
+    entries, _matches = _validate_allowlist_entries(i386_dir, allowlist)
 
     kept = 0
     removed = 0

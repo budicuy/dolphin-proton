@@ -88,9 +88,16 @@ class PruneWow64Tests(unittest.TestCase):
         Import {
           Name: FOO.dll
         }
+        DelayImport {
+          Name: winspool.drv
+        }
         Export {
           Name: RtlGenRandom
           ForwardedTo: cryptbase.SystemFunction036
+        }
+        Export {
+          Name: OldThunk
+          ForwardedTo: krnl386.exe16.OldProc
         }
         Import {
           Name: api-ms-win-core-synch-l1-2-0.dll
@@ -99,7 +106,11 @@ class PruneWow64Tests(unittest.TestCase):
         deps = mod.parse_readobj_deps(sample)
         self.assertIn("foo.dll", deps)
         self.assertIn("cryptbase.dll", deps)
+        self.assertIn("winspool.drv", deps)
+        self.assertIn("krnl386.exe16", deps)
+        self.assertNotIn("krnl386.exe16.dll", deps)
 
+        # Hard Import missing fails closure; DelayImport & Win16 .exe16 forwarders do not.
         with tempfile.TemporaryDirectory() as td:
             i386_dir = Path(td) / "i386-windows"
             i386_dir.mkdir()
@@ -115,6 +126,30 @@ class PruneWow64Tests(unittest.TestCase):
                     readobj_bin="llvm-readobj",
                 )
             self.assertEqual(missing, ["foo.dll"])
+
+    def test_prune_rejects_broken_symlink_and_case_variant_duplicates(self) -> None:
+        mod = _load_script("prune_wow64", "prune-wow64.py")
+        with tempfile.TemporaryDirectory() as td:
+            i386_dir = Path(td) / "i386-windows"
+            i386_dir.mkdir()
+            for name in mod.WOW64_ALLOWLIST:
+                if name == "cryptbase.dll":
+                    (i386_dir / name).symlink_to(Path(td) / "does-not-exist.dll")
+                else:
+                    (i386_dir / name).write_bytes(b"MZ")
+            with self.assertRaises(FileNotFoundError):
+                mod.prune_wow64_dir(i386_dir)
+            with self.assertRaises(FileNotFoundError):
+                mod.verify_wow64_closure(i386_dir, readobj_bin="llvm-readobj")
+
+        with tempfile.TemporaryDirectory() as td:
+            i386_dir = Path(td) / "i386-windows"
+            i386_dir.mkdir()
+            for name in mod.WOW64_ALLOWLIST:
+                (i386_dir / name).write_bytes(b"MZ")
+            (i386_dir / "SHELL32.DLL").write_bytes(b"MZ")
+            with self.assertRaises(ValueError):
+                mod.prune_wow64_dir(i386_dir)
 
 
 class ShrinkShell32IconsTests(unittest.TestCase):
@@ -241,6 +276,20 @@ class TrimWineNlsTests(unittest.TestCase):
             )
             with self.assertRaises(FileNotFoundError):
                 mod.trim_wine_nls(share_dir)
+
+    def test_trim_raises_when_nlsfiles_section_missing(self) -> None:
+        mod = _load_script("trim_wine_nls", "trim-wine-nls.py")
+        with tempfile.TemporaryDirectory() as td:
+            share_dir = Path(td)
+            nls_dir = share_dir / "nls"
+            nls_dir.mkdir()
+            for name in mod.KEEP_NLS_FILES:
+                (nls_dir / name).write_bytes(b"KEEP")
+            (nls_dir / "c_037.nls").write_bytes(b"DROP")
+            (share_dir / "wine.inf").write_text("[Other]\nfoo=1\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                mod.trim_wine_nls(share_dir)
+            self.assertTrue((nls_dir / "c_037.nls").is_file())
 
 
 if __name__ == "__main__":

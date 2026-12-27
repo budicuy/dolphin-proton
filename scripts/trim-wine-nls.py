@@ -53,6 +53,7 @@ def _sync_wine_inf(
         raw_lines = fh.readlines()
 
     in_nls_section = False
+    saw_nls_section = False
     out_lines: list[str] = []
     inf_removed = 0
     dangling: list[str] = []
@@ -62,6 +63,8 @@ def _sync_wine_inf(
         sec_match = _SECTION_RE.match(stripped)
         if sec_match:
             in_nls_section = sec_match.group(1).strip().lower() == "nlsfiles"
+            if in_nls_section:
+                saw_nls_section = True
             out_lines.append(line)
             continue
 
@@ -75,6 +78,8 @@ def _sync_wine_inf(
                 dangling.append(entry)
         out_lines.append(line)
 
+    if not saw_nls_section:
+        raise ValueError(f"Required [NlsFiles] section not found in {wine_inf}")
     if dangling:
         raise FileNotFoundError(
             f"[NlsFiles] in {wine_inf} references missing NLS file(s): "

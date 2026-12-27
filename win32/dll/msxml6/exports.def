@@ -1,0 +1,6 @@
+LIBRARY msxml6.dll
+EXPORTS
+    DllCanUnloadNow
+    DllGetClassObject
+    DllRegisterServer
+    DllUnregisterServer

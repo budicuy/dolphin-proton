@@ -17,7 +17,11 @@ STAMP_KEY="rust-pe:${INPUT_HASH}:x86_64-pc-windows-msvc"
 if stamp_matches rust-pe "$STAMP_KEY" \
     && [[ -f "$STAGE_DIR/shim/x86_64-windows/steam.exe" ]] \
     && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/wined3d.dll" ]] \
-    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/msxml3.dll" ]]; then
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/msxml3.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/msxml6.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/oledb32.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/msdaps.dll" ]] \
+    && [[ -f "$STAGE_DIR/rust-pe/x86_64-windows/msisip.dll" ]]; then
     echo "[rust-pe] up to date"
     exit 0
 fi

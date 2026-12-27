@@ -1,0 +1,6 @@
+LIBRARY oledb32.dll
+EXPORTS
+    DllCanUnloadNow
+    DllGetClassObject
+    DllRegisterServer
+    DllUnregisterServer

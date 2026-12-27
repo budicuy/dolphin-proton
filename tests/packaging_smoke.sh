@@ -47,7 +47,16 @@ touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-unix/ntdll.so"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/kernel32.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/wined3d.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/msxml3.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/msxml6.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/oledb32.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/msdaps.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/msisip.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/winsqlite3.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/msi.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/riched20.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/d3d11.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/d3d12.dll"
+touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/mscoree.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/libkernel32.a"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/winedbg.exe"
 touch "$STAGE_DIR/wine/usr/lib/wine/i386-windows/winedbg.exe"
@@ -98,6 +107,10 @@ done
 printf 'steam-shim' > "$STAGE_DIR/shim/x86_64-windows/steam.exe"
 printf 'rust-wined3d' > "$STAGE_DIR/rust-pe/x86_64-windows/wined3d.dll"
 printf 'rust-msxml3' > "$STAGE_DIR/rust-pe/x86_64-windows/msxml3.dll"
+printf 'rust-msxml6' > "$STAGE_DIR/rust-pe/x86_64-windows/msxml6.dll"
+printf 'rust-oledb32' > "$STAGE_DIR/rust-pe/x86_64-windows/oledb32.dll"
+printf 'rust-msdaps' > "$STAGE_DIR/rust-pe/x86_64-windows/msdaps.dll"
+printf 'rust-msisip' > "$STAGE_DIR/rust-pe/x86_64-windows/msisip.dll"
 
 bash "$REPO_ROOT/scripts/package-runner.sh" \
     --stage-dir "$STAGE_DIR" \
@@ -159,6 +172,16 @@ fi
 
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/wined3d.dll")" == "rust-wined3d" ]] || { echo "ERROR: wined3d.dll was not overridden by rust-pe"; exit 1; }
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/msxml3.dll")" == "rust-msxml3" ]] || { echo "ERROR: msxml3.dll was not overridden by rust-pe"; exit 1; }
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/msxml6.dll")" == "rust-msxml6" ]] || { echo "ERROR: msxml6.dll was not overridden by rust-pe"; exit 1; }
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/oledb32.dll")" == "rust-oledb32" ]] || { echo "ERROR: oledb32.dll was not overridden by rust-pe"; exit 1; }
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/msdaps.dll")" == "rust-msdaps" ]] || { echo "ERROR: msdaps.dll was not overridden by rust-pe"; exit 1; }
+[[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/msisip.dll")" == "rust-msisip" ]] || { echo "ERROR: msisip.dll was not overridden by rust-pe"; exit 1; }
+for pruned in msi.dll riched20.dll d3d11.dll d3d12.dll mscoree.dll winsqlite3.dll; do
+    if [[ -e "$RUNNER_DIR/files/lib/wine/x86_64-windows/$pruned" ]]; then
+        echo "ERROR: pruned Wine module still present: files/lib/wine/x86_64-windows/$pruned"
+        exit 1
+    fi
+done
 
 WOW64_COUNT="$(find "$RUNNER_DIR/files/lib/wine/i386-windows" -maxdepth 1 -type f | wc -l)"
 if [[ "$WOW64_COUNT" -ne 68 ]]; then

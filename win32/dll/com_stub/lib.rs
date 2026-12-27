@@ -1,7 +1,5 @@
-//! Minimal `#![no_std]` COM stub for `msxml3.dll` in Dolphin Proton.
-//!
-//! No game or internal Wine DLL in the supported 14-game set imports `msxml3.dll`;
-//! only `wine.inf` calls its COM registration entry points during `wineboot -u`.
+//! Shared minimal `#![no_std]` COM stub for Wine-builtin DLLs whose only runtime
+//! requirement in Dolphin Proton is `wine.inf` COM registration during `wineboot -u`.
 
 #![no_std]
 #![no_main]

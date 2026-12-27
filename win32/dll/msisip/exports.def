@@ -1,0 +1,10 @@
+LIBRARY msisip.dll
+EXPORTS
+    MsiSIPIsMyTypeOfFile=msisip_stub_false @5
+    MsiSIPGetSignedDataMsg=msisip_stub_false @6
+    MsiSIPPutSignedDataMsg=msisip_stub_false @7
+    MsiSIPRemoveSignedDataMsg=msisip_stub_false @8
+    MsiSIPCreateIndirectData=msisip_stub_false @9
+    MsiSIPVerifyIndirectData=msisip_stub_false @10
+    DllRegisterServer @11
+    DllUnregisterServer @12

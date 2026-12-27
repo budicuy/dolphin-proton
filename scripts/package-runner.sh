@@ -168,14 +168,25 @@ cp -f "$SHIM_SRC" "$RUNNER_DIR/files/lib/wine/x86_64-windows/steam.exe"
 # Rust `#![no_std]` PE64 DLL overrides (opt-out: DOLPHIN_PROTON_NO_RUST_PE=1)
 if [[ "${DOLPHIN_PROTON_NO_RUST_PE:-0}" != "1" ]]; then
     RUST_PE_DIR="$ARG_STAGE_DIR/rust-pe/x86_64-windows"
-    for dll in wined3d.dll msxml3.dll; do
+    for dll in wined3d.dll msxml3.dll msxml6.dll oledb32.dll msdaps.dll msisip.dll; do
         src="$RUST_PE_DIR/$dll"
         [[ -f "$src" ]] || { echo "Missing staged Rust PE DLL: $src" >&2; exit 1; }
         cp -f "$src" "$RUNNER_DIR/files/lib/wine/x86_64-windows/$dll"
     done
-    rm -f "$RUNNER_DIR/files/lib/wine/x86_64-windows/winsqlite3.dll"
+    # Remove zero-importer / DXVK-VKD3D-overridden Wine x64 modules
+    for pruned in \
+        winsqlite3.dll \
+        msi.dll msiexec.exe winemsibuilder.exe \
+        riched20.dll riched32.dll atiadlxx.dll \
+        dhtmled.ocx mscoree.dll fusion.dll \
+        gameux.dll scrobj.dll activeds.dll \
+        adsldp.dll ieproxy.dll wmp.dll \
+        d3dcompiler_43.dll opcservices.dll mstask.dll \
+        d3d11.dll d3d12.dll; do
+        rm -f "$RUNNER_DIR/files/lib/wine/x86_64-windows/$pruned"
+    done
 else
-    echo "[package] DOLPHIN_PROTON_NO_RUST_PE=1 set; keeping Wine wined3d.dll/msxml3.dll/winsqlite3.dll"
+    echo "[package] DOLPHIN_PROTON_NO_RUST_PE=1 set; keeping Wine PE64 DLLs intact"
 fi
 
 # Optional bundled minimal decode-only GStreamer fallback (with static libav)

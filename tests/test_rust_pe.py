@@ -119,8 +119,28 @@ class RustPeTests(unittest.TestCase):
         self.assertIn("CreateProcessW", imports["kernel32.dll"])
         self.assertIn("GetProcAddress", imports["kernel32.dll"])
 
-    def test_msxml3_dll_header_size_exports_and_zero_imports(self) -> None:
-        path = self.out_dir / "msxml3.dll"
+    def test_com_stub_dlls_header_size_exports_and_zero_imports(self) -> None:
+        expected_exports = {
+            "DllCanUnloadNow",
+            "DllGetClassObject",
+            "DllRegisterServer",
+            "DllUnregisterServer",
+        }
+        for dll_name in ("msxml3.dll", "msxml6.dll", "oledb32.dll", "msdaps.dll"):
+            path = self.out_dir / dll_name
+            self.assertTrue(path.is_file(), f"missing {dll_name}")
+            self.assertLess(path.stat().st_size, 12 * 1024)
+            machine, opt_magic, pe_off, sig = _parse_pe_header(path)
+            self.assertEqual(machine, 0x8664)
+            self.assertEqual(opt_magic, 0x020B)
+            self.assertGreaterEqual(pe_off, 0x60)
+            self.assertEqual(sig, WINE_BUILTIN_SIG)
+            self.assertEqual(_parse_imports(self.readobj, path), {})
+            exports = _parse_exports(self.readobj, path)
+            self.assertEqual({name for _, name, _ in exports}, expected_exports)
+
+    def test_msisip_dll_exports_ordinals_and_zero_imports(self) -> None:
+        path = self.out_dir / "msisip.dll"
         self.assertTrue(path.is_file())
         self.assertLess(path.stat().st_size, 12 * 1024)
         machine, opt_magic, pe_off, sig = _parse_pe_header(path)
@@ -128,17 +148,20 @@ class RustPeTests(unittest.TestCase):
         self.assertEqual(opt_magic, 0x020B)
         self.assertGreaterEqual(pe_off, 0x60)
         self.assertEqual(sig, WINE_BUILTIN_SIG)
-        imports = _parse_imports(self.readobj, path)
-        self.assertEqual(imports, {})
+        self.assertEqual(_parse_imports(self.readobj, path), {})
         exports = _parse_exports(self.readobj, path)
-        export_names = {name for _, name, _ in exports}
+        by_ord = {ord_num: name for ord_num, name, _ in exports}
         self.assertEqual(
-            export_names,
+            by_ord,
             {
-                "DllCanUnloadNow",
-                "DllGetClassObject",
-                "DllRegisterServer",
-                "DllUnregisterServer",
+                5: "MsiSIPIsMyTypeOfFile",
+                6: "MsiSIPGetSignedDataMsg",
+                7: "MsiSIPPutSignedDataMsg",
+                8: "MsiSIPRemoveSignedDataMsg",
+                9: "MsiSIPCreateIndirectData",
+                10: "MsiSIPVerifyIndirectData",
+                11: "DllRegisterServer",
+                12: "DllUnregisterServer",
             },
         )
 
@@ -192,7 +215,14 @@ class RustPeTests(unittest.TestCase):
         if not strip_bin:
             self.skipTest("llvm-strip not found")
         with tempfile.TemporaryDirectory(prefix="test-rust-pe-strip-") as tmp:
-            for name, expected_count in (("msxml3.dll", 4), ("wined3d.dll", 371)):
+            for name, expected_count in (
+                ("msxml3.dll", 4),
+                ("msxml6.dll", 4),
+                ("oledb32.dll", 4),
+                ("msdaps.dll", 4),
+                ("msisip.dll", 8),
+                ("wined3d.dll", 371),
+            ):
                 copy_path = Path(tmp) / name
                 shutil.copy2(self.out_dir / name, copy_path)
                 subprocess.run([strip_bin, "--strip-unneeded", str(copy_path)], check=True)

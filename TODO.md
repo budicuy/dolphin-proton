@@ -10,12 +10,12 @@
 
 ---
 
-## Posisi Baseline Saat Ini (`exp/phase1a-core1`, pasca Fase 1 Wave 1A-Core-1)
+## Posisi Baseline Saat Ini (`exp/phase1a-core2`, pasca Fase 1 Wave 1A-Core-2)
 
 ### Sudah 100% Native Rust / Non-Wine (Selesai)
-- [x] `proton` CLI runner (`target/release/dolphin-proton`), cold prefix bootstrapper (`seed.bin.zlib`, `320.7 KiB`, 0 panggilan `wineboot.exe`)
+- [x] `proton` CLI runner (`target/release/dolphin-proton`), cold prefix bootstrapper (`seed.bin.zlib`, `320.6 KiB`, 0 panggilan `wineboot.exe`)
 - [x] 3 Win32 PE64 game bridges di `files/bin/win32/` (`dolphin-endfield-bridge.exe`, `dolphin-silver-palace-bridge.exe`, `dolphin-xxmi-bridge.exe`) + `steam.exe` shim
-- [x] **43 PE64 Rust `#![no_std]` (`0,16 MiB`):** `wined3d`, `opengl32`, `version`, `xinput1_3`, `xinput1_4`, `xinput9_1_0`, `xinputuap`, `msxml3`, `msxml6`, `oledb32`, `msdaps`, `msisip`, `mfh264enc`, `l3codecx`, `mfwmaaec`, `wmvdecod`, `wmadmod`, `mfasfsrcsnk`, `avicap32`, `difxapi`, `sensapi`, `wevtsvc`, `icmp`, `normaliz`, `security`, `sfc`, `wmi`, `usp10`, `lz32`, `shfolder`, `iprop`, `psapi`, `audioses`, `mferror`, `bcryptprimitives`, `msimg32`, `avrt`, `atlthunk`, `nsi`, `dwmapi`, `powrprof`, `cryptbase` *(+ `steam.exe`)*
+- [x] **47 PE64 Rust `#![no_std]` (`0,21 MiB`):** `wined3d`, `opengl32`, `version`, `xinput1_3`, `xinput1_4`, `xinput9_1_0`, `xinputuap`, `msxml3`, `msxml6`, `oledb32`, `msdaps`, `msisip`, `mfh264enc`, `l3codecx`, `mfwmaaec`, `wmvdecod`, `wmadmod`, `mfasfsrcsnk`, `avicap32`, `difxapi`, `sensapi`, `wevtsvc`, `icmp`, `normaliz`, `security`, `sfc`, `wmi`, `usp10`, `lz32`, `shfolder`, `iprop`, `psapi`, `audioses`, `mferror`, `bcryptprimitives`, `msimg32`, `avrt`, `atlthunk`, `nsi`, `dwmapi`, `powrprof`, `cryptbase`, `userenv`, `wtsapi32`, `hid`, `pdh` *(+ `steam.exe`)*
 - [x] **3 ELF Unixlib Rust `#![no_std]` (`0,03 MiB`, `DT_NEEDED: [libc.so.6]`):** `crypt32.so`, `dnsapi.so`, `ws2_32.so`
 - [x] **32 PE32 WoW64 stubs export-exact (`0,53 MiB`)** dari generator Python murni (`scripts/shrink-wow64-stubs.py`; 0 binary C Wine 32-bit tersisa)
 - [x] **`dolphin-wineserver` Fondasi + Wave 2 (`561 KiB`, opt-in `DOLPHIN_PROTON_RUST_WINESERVER=1`):** codegen 312 opcode / proto v932, wrapper `/dev/ntsync`, proxy `poll()`, engine Registry penuh (13 Registry + 8 handle opcodes), fix Yama `-f` foreground child — **14/14 E2E PASS**
@@ -25,7 +25,7 @@
 |---|---:|---:|---|
 | `files/bin/` | 2 | `0,93 MiB` | `wineserver` (`939,2 KiB`), `wine` (`9,9 KiB`) |
 | `files/lib/wine/x86_64-unix/` | 24 | `5,06 MiB` | 20 `.so` + 4 loader (`wine`, `wine64`, `wine-preloader`, `wine64-preloader`) |
-| `files/lib/wine/x86_64-windows/` | 240 *(283 total incl. 43 Rust)* | `41,64 MiB` | 195 `.dll` (+42 Rust incl. `l3codecx.ax`), 17 `.exe` (+`steam.exe`), 20 `.sys`, 4 `.drv`, 2 `.tlb`, 1 `.cpl`, 0 `.ocx`, 0 `.com` |
+| `files/lib/wine/x86_64-windows/` | 236 *(283 total incl. 47 Rust)* | `41,49 MiB` | 191 `.dll` (+46 Rust incl. `l3codecx.ax`), 17 `.exe` (+`steam.exe`), 20 `.sys`, 4 `.drv`, 2 `.tlb`, 1 `.cpl`, 0 `.ocx`, 0 `.com` |
 | `files/share/wine/` | 81 | `6,66 MiB` | 24 NLS (`5,81 MiB`), 56 fonts (`791,9 KiB`), 0 winmd, `wine.inf` (tersinkronisasi) |
 
 *(Komponen non-Wine terpisah yang tidak termasuk target penghapusan Wine: DXVK `7,82 MiB`, VKD3D-Proton `5,47 MiB`, NVAPI `1,66 MiB`, ICU 68.2 `14,50 MiB`, GStreamer fallback `15,60 MiB` — opsi pengurangan GStreamer tercatat di Fase 4B.)*
@@ -63,14 +63,16 @@
 - [x] **`avrt.dll` (`36K → 4,6 KiB`) — MMCSS thread priority nyata** via slot table atomik 64-slot + `kernel32!SetThreadPriority` (0 heap alloc, 0 `ucrtbase`)
 - [x] `psapi.dll` (`36K → 3,0 KiB`, 27/27 forwarder ke `kernel32.K32*`)
 - [x] **`atlthunk.dll` (`3,0 KiB`), `powrprof.dll` (`5,0 KiB`), `dwmapi.dll` (`4,5 KiB`, 84 export / 47 `NONAME`)** — Rust `#![no_std]` PE64 penuh (0 `ucrtbase`, spinlock atomik, layout ABI Win64 exact)
-- [ ] `wtsapi32.dll`, `userenv.dll`, `uxtheme.dll`, `hid.dll`, `wow64cpu.dll` (`32K`)
+- [x] **`wtsapi32.dll` (`7,0 KiB`, 52 export), `userenv.dll` (`9,5 KiB`, 23 export / `@138` `NONAME`), `hid.dll` (`15,0 KiB`, 44 export, layout `hid_preparsed_data` binary-exact)** — Rust `#![no_std]` PE64 penuh (0 `ucrtbase`)
+- [ ] `uxtheme.dll` *(ditunda ke Fase 5D)*
 
 ### 1B — Core Helper, Network, Crypto & High-Res Timer PE64
 - [x] `bcryptprimitives.dll` (`32K → 2,0 KiB`) — `ProcessPrng` → `advapi32!SystemFunction036` (0 `ucrtbase`)
 - [x] **`cryptbase.dll` (`6,5 KiB`)** — port penuh DES `SystemFunction001..005` + `SystemFunction036` spinlock (0 `ucrtbase`)
 - [ ] `bcrypt.dll` (wrapper ke Unixlib Rust / RustCrypto)
 - [ ] `shlwapi.dll` (`368K`) — string/path/URL/registry helper
-- [ ] `cfgmgr32.dll`, `propsys.dll`, `pdh.dll`
+- [x] **`pdh.dll` (`13,0 KiB`, 163 export)** — query/counter engine penuh, `pow10_f64` murni tanpa `libm`, spinlock atomik (0 `ucrtbase`)
+- [ ] `cfgmgr32.dll`, `propsys.dll`
 - [x] **`nsi.dll` (`8,0 KiB`)** — 26 export, `512 B` stack fast-path, `nsiproxy` IOCTL exact (0 `ucrtbase`)
 - [ ] `iphlpapi.dll` (dipakai game & webview untuk cek jaringan/ping)
 - [ ] **`winmm.dll`** — fokus pada `timeGetTime` / `timeBeginPeriod` presisi tinggi tanpa spin overhead
@@ -166,8 +168,8 @@
 
 - [ ] **6A — Linux PE64 Loader (`files/bin/wine`, `wine-preloader`, `x86_64-unix/wine{,64}{,-preloader}`):**
   - Loader Rust murni: reservasi ruang alamat Windows (`mmap`), mapping section PE64, `arch_prctl(ARCH_SET_GS)` untuk TEB/PEB, direct syscall trampoline tanpa context-switch ganda
-- [ ] **6B — `ntdll.so` (`660,8 KiB`) + `ntdll.dll` (`596 KiB`):**
-  - Dynamic PE loader & import/forwarder resolver, NT syscalls langsung ke kernel Linux / `dolphin-wineserver`, SEH/VEH x64 unwind, bridge sinyal Linux (`SIGSEGV`/`SIGILL`/`SIGFPE`) → NT exception, virtual memory manager, threadpool, low-latency slab allocator
+- [ ] **6B — `ntdll.so` (`660,8 KiB`) + `ntdll.dll` (`596 KiB`) + `wow64cpu.dll` (`32 KiB`):**
+  - Dynamic PE loader & import/forwarder resolver, NT syscalls langsung ke kernel Linux / `dolphin-wineserver`, SEH/VEH x64 unwind, bridge sinyal Linux (`SIGSEGV`/`SIGILL`/`SIGFPE`) → NT exception, virtual memory manager, threadpool, low-latency slab allocator, serta WoW64 32↔64-bit trampoline (`wow64cpu.dll`)
 - [ ] **6C — `kernelbase.dll` (`1.152 KiB`), `kernel32.dll` (`364 KiB`), `advapi32.dll`, `sechost.dll` & NLS (`5,81 MiB`):**
   - Win32 core APIs di Rust + tabel Unicode/case-folding/codepage kompak (menggantikan 24 file `files/share/wine/nls/`)
   - Evaluasi mengganti `files/share/wine/fonts` (`792K`) & `wine.inf` (`86K`) dengan aset/metadata bawaan Rust

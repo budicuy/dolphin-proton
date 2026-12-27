@@ -79,6 +79,9 @@ touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/avicap32.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/difxapi.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/sensapi.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/wevtsvc.dll"
+for w1a in icmp.dll normaliz.dll security.dll sfc.dll wmi.dll usp10.dll lz32.dll shfolder.dll iprop.dll psapi.dll audioses.dll mferror.dll bcryptprimitives.dll msimg32.dll avrt.dll; do
+    touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/$w1a"
+done
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/dsdmo.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/glu32.dll"
 touch "$STAGE_DIR/wine/usr/lib/wine/x86_64-windows/avifil32.dll"
@@ -176,6 +179,9 @@ printf 'rust-avicap32' > "$STAGE_DIR/rust-pe/x86_64-windows/avicap32.dll"
 printf 'rust-difxapi' > "$STAGE_DIR/rust-pe/x86_64-windows/difxapi.dll"
 printf 'rust-sensapi' > "$STAGE_DIR/rust-pe/x86_64-windows/sensapi.dll"
 printf 'rust-wevtsvc' > "$STAGE_DIR/rust-pe/x86_64-windows/wevtsvc.dll"
+for w1a in icmp.dll normaliz.dll security.dll sfc.dll wmi.dll usp10.dll lz32.dll shfolder.dll iprop.dll psapi.dll audioses.dll mferror.dll bcryptprimitives.dll msimg32.dll avrt.dll; do
+    printf 'rust-%s' "${w1a%.dll}" > "$STAGE_DIR/rust-pe/x86_64-windows/$w1a"
+done
 printf 'rust-crypt32-so' > "$STAGE_DIR/rust-unix/x86_64-unix/crypt32.so"
 printf 'rust-dnsapi-so' > "$STAGE_DIR/rust-unix/x86_64-unix/dnsapi.so"
 printf 'rust-ws2_32-so' > "$STAGE_DIR/rust-unix/x86_64-unix/ws2_32.so"
@@ -263,6 +269,10 @@ fi
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/difxapi.dll")" == "rust-difxapi" ]] || { echo "ERROR: difxapi.dll was not overridden by rust-pe"; exit 1; }
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/sensapi.dll")" == "rust-sensapi" ]] || { echo "ERROR: sensapi.dll was not overridden by rust-pe"; exit 1; }
 [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/wevtsvc.dll")" == "rust-wevtsvc" ]] || { echo "ERROR: wevtsvc.dll was not overridden by rust-pe"; exit 1; }
+for w1a in icmp.dll normaliz.dll security.dll sfc.dll wmi.dll usp10.dll lz32.dll shfolder.dll iprop.dll psapi.dll audioses.dll mferror.dll bcryptprimitives.dll msimg32.dll avrt.dll; do
+    expected="rust-${w1a%.dll}"
+    [[ "$(cat "$RUNNER_DIR/files/lib/wine/x86_64-windows/$w1a")" == "$expected" ]] || { echo "ERROR: $w1a was not overridden by rust-pe"; exit 1; }
+done
 [[ ! -e "$RUNNER_DIR/files/share/wine/winmd/windows.ui.winmd" ]] || { echo "ERROR: dead windows.ui.winmd should be pruned"; exit 1; }
 if grep -qiF 'wuauserv' "$RUNNER_DIR/files/share/wine/wine.inf"; then
     echo "ERROR: wuauserv still referenced in packaged wine.inf"

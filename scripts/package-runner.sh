@@ -173,7 +173,10 @@ if [[ "${DOLPHIN_PROTON_NO_RUST_PE:-0}" != "1" ]]; then
         opengl32.dll mfh264enc.dll l3codecx.ax \
         version.dll xinput9_1_0.dll xinput1_3.dll xinput1_4.dll xinputuap.dll \
         mfwmaaec.dll wmvdecod.dll wmadmod.dll mfasfsrcsnk.dll \
-        avicap32.dll difxapi.dll sensapi.dll wevtsvc.dll; do
+        avicap32.dll difxapi.dll sensapi.dll wevtsvc.dll \
+        icmp.dll normaliz.dll security.dll sfc.dll wmi.dll usp10.dll \
+        lz32.dll shfolder.dll iprop.dll psapi.dll audioses.dll mferror.dll \
+        bcryptprimitives.dll msimg32.dll avrt.dll; do
         src="$RUST_PE_DIR/$dll"
         [[ -f "$src" ]] || { echo "Missing staged Rust PE DLL: $src" >&2; exit 1; }
         cp -f "$src" "$RUNNER_DIR/files/lib/wine/x86_64-windows/$dll"

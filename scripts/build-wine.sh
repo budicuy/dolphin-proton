@@ -5,7 +5,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 FULL_ICONS="${DOLPHIN_PROTON_FULL_ICONS:-0}"
 PATCH_HASH="$(hash_patches "$REPO_ROOT/patches/wine")"
-STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-ultra-slim-icons${FULL_ICONS}-v11:${PATCH_HASH}"
+STAMP_KEY="wine:${WINE_REF}:${DOLPHIN_MARCH}:clang-thinlto-wow64-ultra-slim-icons${FULL_ICONS}-v12:${PATCH_HASH}"
 
 if stamp_matches "wine" "$STAMP_KEY" && [[ -x "$STAGE_DIR/wine/usr/bin/wine" ]]; then
     echo "[wine] stamp matches ($STAMP_KEY), skipping build"
@@ -180,6 +180,11 @@ WINE_DISABLED_MODULES=(
     enable_dsdmo=no
     # Phase 0 Ember 2 Rust #![no_std] PE64 replacements (keep difxapi enabled for i386 WoW64 allowlist/stub source; x64 overridden by Rust)
     enable_avicap32=no enable_sensapi=no enable_wevtsvc=no
+    # Phase 1 Wave 1A-Quick Rust #![no_std] PE64 replacements
+    # (keep normaliz/psapi enabled for i386 WoW64 source and msimg32 for uxtheme delay-import; all 15 x64 DLLs overridden by Rust)
+    enable_icmp=no enable_security=no enable_sfc=no enable_wmi=no
+    enable_usp10=no enable_lz32=no enable_shfolder=no enable_iprop=no
+    enable_audioses=no enable_mferror=no enable_bcryptprimitives=no enable_avrt=no
     # Phase 0 full audit dead-weight (168 verified 0-hit modules, docs/phase0-full-audit.md)
     enable_acledit=no enable_aclui=no enable_activeds_tlb=no enable_adsldpc=no
     enable_amsi=no enable_atmlib=no enable_authz=no enable_bcp47langs=no

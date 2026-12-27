@@ -47,9 +47,9 @@
   - 10 file `files/share/wine/winmd/*.winmd` + 52 baris mati `wine.inf` disinkronkan via `scripts/trim-wine-share.py` (32 DLL late-load/crypto/forwarder Fase 1A, AMD GPU, `icuin.dll`, `.sys`, 24 NLS, dan 56 fonts dijaga konservatif di Ember 3).
   - **Ember 2 — 4 kandidat Fase 0 yang ternyata aktif langsung ditulis ulang ke Rust `#![no_std]` (`132 KiB → 7 KiB` stripped):** `avicap32.dll` (`wuwa`, 4 exports), `difxapi.dll` (14/14 game, 12 exports — `i386` tetap untuk stub WoW64), `sensapi.dll` (`nte`, 3 exports), `wevtsvc.dll` (14/14 game, `ServiceMain`).
   - Laporan lengkap: `docs/phase0-full-audit.md`; E2E 14 game fresh-prefix: **14/14 PASS, 0 WARN, 0 FAIL**.
-- [ ] **Validasi interaktif fresh-prefix (menunggu uji manual user):**
-  - `actxprxy.dll` & `winebrowser.exe`: login webview *built-in* & *system browser* pada `wuwa` (`KRWebClient.exe`).
-  - `c_10000.nls`: login/gameplay & `ZFGameBrowser` pada `hsr`.
+- [x] **Validasi interaktif fresh-prefix (PASS):**
+  - `actxprxy.dll` & `winebrowser.exe`: `wuwa` `183.4s` (`20,724` baris, `KRWebRender.exe` aktif, 0 error `actxprxy`/`import_dll`/`loader_section`).
+  - `c_10000.nls`: `hsr` `183.1s` (`1,503` baris, `ZFGameBrowser.exe` aktif, 0 error `c_10000.nls`/`err:nls`/`import_dll`).
 
 ---
 

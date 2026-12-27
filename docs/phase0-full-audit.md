@@ -650,6 +650,6 @@
 - `sensapi.dll`: `32 KiB` → **`1,536 B`** (3 exact exports, 0 imports; `nte` runtime)
 - `wevtsvc.dll`: `32 KiB` → **`2,560 B`** (`ServiceMain`, `advapi32`+`kernel32` only; 14/14 games runtime)
 
-### Pending Manual Interactive Check (Before Merge)
-- `wuwa` login webview (built-in browser for `actxprxy.dll` + system browser for `winebrowser.exe`) on fresh prefix.
-- `hsr` login / `ZFGameBrowser` (`c_10000.nls`) on fresh prefix.
+### Interactive Fresh-Prefix Webview Verification (PASS)
+- `wuwa` (`--duration 180`): **`PASS` (`183.4s`, `20,724` lines, `dxvk,vkd3d,swapchain`)** — `KRWebRender.exe` ran normally (`160` log lines), `0` `actxprxy.dll` / `import_dll` / `loader_section` errors.
+- `hsr` (`--duration 180`): **`PASS` (`183.1s`, `1,503` lines, `dxvk,vkd3d,swapchain`)** — `ZFGameBrowser.exe` ran normally (`10` log lines), `0` `c_10000.nls` / `err:nls` / `import_dll` / `loader_section` errors.

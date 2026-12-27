@@ -1200,6 +1200,317 @@ pub extern "C" fn probe_nt_fns_present() -> usize {{
         self.assertEqual(funcs[0](None), 0)
         self.assertEqual(funcs[1](None), 0)
 
+    def test_mountmgr_live_unixlib_abi_and_mounts(self) -> None:
+        self.assertIn("mountmgr", self.built, "target 'mountmgr' not registered in build-rust-unix.py")
+        so_path = self.built["mountmgr"]
+        self.assertTrue(is_elf64_dyn(so_path), f"{so_path} is not ELF64 ET_DYN")
+        self.assertLess(so_path.stat().st_size, 32 * 1024)
+        self.assertEqual(read_elf_needed(so_path), {"libc.so.6"})
+        max_ver = read_max_glibc_version(so_path)
+        self.assertTrue(
+            max_ver is None or max_ver <= (2, 35),
+            f"mountmgr.so requires GLIBC_{max_ver}, exceeding (2, 35)",
+        )
+        syms = read_dynsym_sizes(so_path)
+        self.assertEqual(syms.get("__wine_unix_call_funcs"), 20 * 8)
+        self.assertNotIn("__wine_unix_call_wow64_funcs", syms)
+
+        class _Guid(ctypes.Structure):
+            _fields_ = [
+                ("Data1", ctypes.c_uint32),
+                ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        class _ScsiAddress(ctypes.Structure):
+            _fields_ = [
+                ("Length", ctypes.c_uint32),
+                ("PortNumber", ctypes.c_ubyte),
+                ("PathId", ctypes.c_ubyte),
+                ("TargetId", ctypes.c_ubyte),
+                ("Lun", ctypes.c_ubyte),
+            ]
+
+        class _ScsiInfo(ctypes.Structure):
+            _fields_ = [
+                ("type", ctypes.c_uint32),
+                ("addr", _ScsiAddress),
+                ("init_id", ctypes.c_uint32),
+                ("driver", ctypes.c_char * 64),
+                ("model", ctypes.c_char * 64),
+            ]
+
+        class _DeviceInfo(ctypes.Structure):
+            _fields_ = [
+                ("op", ctypes.c_uint32),
+                ("type", ctypes.c_uint32),
+                ("udi", ctypes.c_char_p),
+                ("device", ctypes.c_char_p),
+                ("mount_point", ctypes.c_char_p),
+                ("serial", ctypes.c_char_p),
+                ("label", ctypes.c_char_p),
+                ("guid", ctypes.POINTER(_Guid)),
+                ("scsi_info", ctypes.POINTER(_ScsiInfo)),
+                ("guid_buffer", _Guid),
+                ("scsi_buffer", _ScsiInfo),
+                ("str_buffer", ctypes.c_char * 1024),
+            ]
+
+        class _RunLoopParams(ctypes.Structure):
+            _fields_ = [("op_thread", ctypes.c_void_p), ("op_apc", ctypes.c_void_p)]
+
+        class _DequeueParams(ctypes.Structure):
+            _fields_ = [("arg", ctypes.c_uint64), ("info", ctypes.POINTER(_DeviceInfo))]
+
+        class _AddDriveParams(ctypes.Structure):
+            _fields_ = [
+                ("device", ctypes.c_char_p),
+                ("type", ctypes.c_uint32),
+                ("letter", ctypes.POINTER(ctypes.c_int32)),
+            ]
+
+        class _SizeInfo(ctypes.Structure):
+            _fields_ = [
+                ("total_allocation_units", ctypes.c_int64),
+                ("caller_available_allocation_units", ctypes.c_int64),
+                ("actual_available_allocation_units", ctypes.c_int64),
+                ("sectors_per_allocation_unit", ctypes.c_uint32),
+                ("bytes_per_sector", ctypes.c_uint32),
+            ]
+
+        class _GetVolumeSizeInfoParams(ctypes.Structure):
+            _fields_ = [("unix_mount", ctypes.c_char_p), ("info", ctypes.POINTER(_SizeInfo))]
+
+        class _GetDosdevSymlinkParams(ctypes.Structure):
+            _fields_ = [("dev", ctypes.c_char_p), ("dest", ctypes.c_void_p), ("size", ctypes.c_uint32)]
+
+        class _SetDosdevSymlinkParams(ctypes.Structure):
+            _fields_ = [("dev", ctypes.c_char_p), ("dest", ctypes.c_char_p)]
+
+        class _GetVolumeDosDevicesParams(ctypes.Structure):
+            _fields_ = [("mount_point", ctypes.c_char_p), ("dosdev", ctypes.POINTER(ctypes.c_uint32))]
+
+        class _ReadVolumeFileParams(ctypes.Structure):
+            _fields_ = [
+                ("volume", ctypes.c_char_p),
+                ("file", ctypes.c_char_p),
+                ("buffer", ctypes.c_void_p),
+                ("size", ctypes.POINTER(ctypes.c_uint32)),
+            ]
+
+        class _MatchUnixdevParams(ctypes.Structure):
+            _fields_ = [("device", ctypes.c_char_p), ("unix_dev", ctypes.c_uint64)]
+
+        class _DetectPortsParams(ctypes.Structure):
+            _fields_ = [("names", ctypes.c_void_p), ("size", ctypes.c_uint32)]
+
+        class _DhcpReqParam(ctypes.Structure):
+            _fields_ = [("id", ctypes.c_uint32), ("offset", ctypes.c_uint32), ("size", ctypes.c_uint32)]
+
+        class _DhcpRequestParams(ctypes.Structure):
+            _fields_ = [
+                ("unix_name", ctypes.c_char_p),
+                ("req", ctypes.POINTER(_DhcpReqParam)),
+                ("buffer", ctypes.c_void_p),
+                ("offset", ctypes.c_uint32),
+                ("size", ctypes.c_uint32),
+                ("ret_size", ctypes.POINTER(ctypes.c_uint32)),
+            ]
+
+        class _IoctlParams(ctypes.Structure):
+            _fields_ = [
+                ("buff", ctypes.c_void_p),
+                ("insize", ctypes.c_uint32),
+                ("outsize", ctypes.c_uint32),
+                ("info", ctypes.POINTER(ctypes.c_uint32)),
+            ]
+
+        self.assertEqual(ctypes.sizeof(_DeviceInfo), 1248)
+        self.assertEqual(ctypes.sizeof(_SizeInfo), 32)
+        self.assertEqual(ctypes.sizeof(_DhcpRequestParams), 40)
+        self.assertEqual(ctypes.sizeof(_IoctlParams), 24)
+
+        lib = ctypes.CDLL(str(so_path))
+        funcs = load_entry_table(lib, "__wine_unix_call_funcs", 20)
+
+        # Safe STATUS_NOT_SUPPORTED (0xC00000BB) stubs for D-Bus DHCP, macOS symbol/cred ops.
+        req = _DhcpReqParam(1, 99, 88)
+        ret_size = ctypes.c_uint32(77)
+        dhcp_p = _DhcpRequestParams(b"eth0", ctypes.pointer(req), None, 0, 0, ctypes.pointer(ret_size))
+        self.assertEqual(funcs[14](ctypes.byref(dhcp_p)), 0xC000_00BB)
+        self.assertEqual((req.offset, req.size, ret_size.value), (0, 0, 0))
+        self.assertEqual(funcs[14](None), 0xC000_00BB)
+        for idx in (15, 16, 17, 18, 19):
+            info = ctypes.c_uint32(55)
+            ip = _IoctlParams(None, 0, 0, ctypes.pointer(info))
+            self.assertEqual(funcs[idx](ctypes.byref(ip)), 0xC000_00BB)
+            self.assertEqual(info.value, 0)
+            self.assertEqual(funcs[idx](None), 0xC000_00BB)
+
+        # Null safety across parameter-taking entries.
+        for idx in (0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13):
+            self.assertEqual(funcs[idx](None), 0xC000_000D, f"slot {idx} null args")
+        self.assertEqual(funcs[8](None), 0)  # match_unixdev returns BOOL 0
+        self.assertEqual(funcs[9](None), 0)  # check_device_access returns STATUS_SUCCESS on Linux
+
+        # get_volume_size_info on root filesystem "/".
+        sz_info = _SizeInfo()
+        self.assertEqual(
+            funcs[5](ctypes.byref(_GetVolumeSizeInfoParams(b"/", ctypes.pointer(sz_info)))),
+            0,
+        )
+        self.assertGreater(sz_info.total_allocation_units, 0)
+        self.assertIn(sz_info.bytes_per_sector, (512, 2048))
+        self.assertIn(sz_info.sectors_per_allocation_unit, (1, 8))
+
+        # dosdevices symlink roundtrip, get_volume_dos_devices, read_volume_file, add_drive.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dosdevices = tmp_path / "dosdevices"
+            dosdevices.mkdir()
+            vol_dir = tmp_path / "vol"
+            vol_dir.mkdir()
+            (vol_dir / "autorun.inf").write_bytes(b"[autorun]\n")
+
+            old_prefix = os.environ.get("WINEPREFIX")
+            os.environ["WINEPREFIX"] = str(tmp_path)
+            try:
+                set_p = _SetDosdevSymlinkParams(b"z:", str(vol_dir).encode())
+                self.assertEqual(funcs[4](ctypes.byref(set_p)), 0)
+
+                dest_buf = ctypes.create_string_buffer(256)
+                get_p = _GetDosdevSymlinkParams(b"z:", ctypes.cast(dest_buf, ctypes.c_void_p), 256)
+                self.assertEqual(funcs[3](ctypes.byref(get_p)), 0)
+                self.assertEqual(dest_buf.value, str(vol_dir).encode())
+
+                tiny_buf = ctypes.create_string_buffer(2)
+                self.assertEqual(
+                    funcs[3](ctypes.byref(_GetDosdevSymlinkParams(b"z:", ctypes.cast(tiny_buf, ctypes.c_void_p), 2))),
+                    0xC000_0023,  # STATUS_BUFFER_TOO_SMALL
+                )
+
+                dosdev_mask = ctypes.c_uint32(0)
+                self.assertEqual(
+                    funcs[6](ctypes.byref(_GetVolumeDosDevicesParams(str(vol_dir).encode(), ctypes.pointer(dosdev_mask)))),
+                    0,
+                )
+                self.assertTrue(dosdev_mask.value & (1 << 25))
+
+                rf_buf = ctypes.create_string_buffer(64)
+                rf_sz = ctypes.c_uint32(64)
+                self.assertEqual(
+                    funcs[7](ctypes.byref(_ReadVolumeFileParams(
+                        str(vol_dir).encode(), b"autorun.inf", ctypes.cast(rf_buf, ctypes.c_void_p), ctypes.pointer(rf_sz)
+                    ))),
+                    0,
+                )
+                self.assertEqual(rf_buf.raw[:rf_sz.value], b"[autorun]\n")
+
+                # Remove symlink by passing null dest.
+                self.assertEqual(funcs[4](ctypes.byref(_SetDosdevSymlinkParams(b"z:", None))), 0)
+                self.assertEqual(funcs[3](ctypes.byref(get_p)), 0xC000_000E)  # STATUS_NO_SUCH_DEVICE
+
+                # add_drive on a regular directory must fail with STATUS_NO_SUCH_DEVICE.
+                letter = ctypes.c_int32(-1)
+                self.assertEqual(
+                    funcs[2](ctypes.byref(_AddDriveParams(str(vol_dir).encode(), 1, ctypes.pointer(letter)))),
+                    0xC000_000E,
+                )
+
+                # detect_serial_ports / detect_parallel_ports must produce NUL-terminated multi-sz.
+                port_buf = ctypes.create_string_buffer(1024)
+                self.assertEqual(funcs[10](ctypes.byref(_DetectPortsParams(ctypes.cast(port_buf, ctypes.c_void_p), 1024))), 0)
+                self.assertEqual(funcs[11](ctypes.byref(_DetectPortsParams(ctypes.cast(port_buf, ctypes.c_void_p), 1024))), 0)
+
+                # match_unixdev with bogus device returns 0.
+                self.assertEqual(funcs[8](ctypes.byref(_MatchUnixdevParams(b"/nonexistent_dev_xyz", 123))), 0)
+
+                # Volume enumeration via local-scope fake ntdll.so exporting NtQueueApcThread.
+                fake_c = tmp_path / "fake_ntdll.c"
+                fake_so = tmp_path / "ntdll.so"
+                fake_c.write_text(
+                    "#include <stdint.h>\n"
+                    "#include <stddef.h>\n"
+                    "static uintptr_t g_items[64];\n"
+                    "static size_t g_count = 0;\n"
+                    "void reset_queue(void) { g_count = 0; }\n"
+                    "size_t get_queue_count(void) { return g_count; }\n"
+                    "uintptr_t get_queue_item(size_t i) { return i < g_count ? g_items[i] : 0; }\n"
+                    "uint32_t NtQueueApcThread(void *t, const void *a, uintptr_t arg1, uintptr_t arg2, uintptr_t arg3) {\n"
+                    "    (void)t; (void)a; (void)arg2; (void)arg3;\n"
+                    "    if (g_count < 64) { g_items[g_count++] = arg1; return 0; }\n"
+                    "    return 0xC0000017u;\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                subprocess.run(
+                    ["cc", "-shared", "-fPIC", "-Wl,-soname,ntdll.so", str(fake_c), "-o", str(fake_so)],
+                    check=True,
+                )
+                # Load with RTLD_LOCAL (default in ctypes.CDLL) to verify ntdll_bridge avoids RTLD_DEFAULT.
+                nt_lib = ctypes.CDLL(str(fake_so))
+                nt_lib.get_queue_count.restype = ctypes.c_size_t
+                nt_lib.get_queue_item.argtypes = [ctypes.c_size_t]
+                nt_lib.get_queue_item.restype = ctypes.c_uint64
+                nt_lib.reset_queue()
+
+                sentinel = ctypes.c_void_p(0x1234)
+                self.assertEqual(funcs[0](ctypes.byref(_RunLoopParams(sentinel, sentinel))), 0)
+
+                count = nt_lib.get_queue_count()
+                # Check if host /proc/mounts contains at least one /dev/ block mount with a UUID.
+                seen_devices: list[bytes] = []
+                for i in range(count):
+                    arg = nt_lib.get_queue_item(i)
+                    self.assertNotEqual(arg, 0)
+                    di = _DeviceInfo()
+                    self.assertEqual(funcs[1](ctypes.byref(_DequeueParams(arg, ctypes.pointer(di)))), 0)
+                    self.assertIn(di.op, (0, 1))
+                    self.assertTrue(di.device and di.device.startswith(b"/dev/"))
+                    self.assertTrue(di.mount_point and di.mount_point.startswith(b"/"))
+                    self.assertTrue(di.udi)
+                    if di.op == 1:
+                        self.assertTrue(bool(di.guid))
+                    seen_devices.append(di.device)
+
+                has_by_uuid = Path("/dev/disk/by-uuid").is_dir() and any(Path("/dev/disk/by-uuid").iterdir())
+                proc_mounts = Path("/proc/mounts").read_text(encoding="utf-8", errors="replace")
+                has_dev_mount = any(line.startswith("/dev/") for line in proc_mounts.splitlines())
+                if has_by_uuid and has_dev_mount:
+                    self.assertGreater(len(seen_devices), 0, "Expected at least one enumerated /dev/ volume")
+
+                # Shell folder stubs without ntdll_get_unix_file_name must return STATUS_NOT_SUPPORTED.
+                class _SetShellFolderParams(ctypes.Structure):
+                    _fields_ = [
+                        ("folder", ctypes.c_void_p),
+                        ("link", ctypes.c_char_p),
+                        ("create_backup", ctypes.c_int32),
+                    ]
+
+                class _GetShellFolderParams(ctypes.Structure):
+                    _fields_ = [
+                        ("folder", ctypes.c_void_p),
+                        ("buffer", ctypes.c_void_p),
+                        ("size", ctypes.c_uint32),
+                    ]
+
+                dummy_w = (ctypes.c_uint16 * 2)(ord("C"), 0)
+                sf_buf = ctypes.create_string_buffer(64)
+                self.assertEqual(
+                    funcs[12](ctypes.byref(_SetShellFolderParams(ctypes.addressof(dummy_w), None, 0))),
+                    0xC000_00BB,
+                )
+                self.assertEqual(
+                    funcs[13](ctypes.byref(_GetShellFolderParams(ctypes.addressof(dummy_w), ctypes.cast(sf_buf, ctypes.c_void_p), 64))),
+                    0xC000_00BB,
+                )
+            finally:
+                if old_prefix is None:
+                    os.environ.pop("WINEPREFIX", None)
+                else:
+                    os.environ["WINEPREFIX"] = old_prefix
+
 
 if __name__ == "__main__":
     unittest.main()

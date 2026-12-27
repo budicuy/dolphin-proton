@@ -88,6 +88,13 @@ TARGETS: dict[str, UnixTarget] = {
         expected_funcs=10,
         expected_wow64_funcs=10,
     ),
+    "mountmgr": UnixTarget(
+        name="mountmgr",
+        source="unix/mountmgr/lib.rs",
+        output_name="mountmgr.so",
+        expected_funcs=20,
+        expected_wow64_funcs=0,
+    ),
 }
 
 

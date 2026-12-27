@@ -1,0 +1,17 @@
+LIBRARY kernel32.dll
+EXPORTS
+    DeleteCriticalSection
+    DisableThreadLibraryCalls
+    EnterCriticalSection
+    FileTimeToSystemTime
+    GetProcessHeap
+    HeapAlloc
+    HeapFree
+    InitializeCriticalSectionEx
+    LeaveCriticalSection
+    MultiByteToWideChar
+    WideCharToMultiByte
+    lstrcmpA
+    lstrcmpW
+    lstrcmpiA
+    lstrcmpiW

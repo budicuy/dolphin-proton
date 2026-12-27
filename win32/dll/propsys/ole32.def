@@ -1,0 +1,7 @@
+LIBRARY ole32.dll
+EXPORTS
+    CoTaskMemAlloc
+    CoTaskMemFree
+    PropVariantClear
+    PropVariantCopy
+    StringFromGUID2

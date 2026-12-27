@@ -1,0 +1,209 @@
+EXPORTS
+    GetProxyDllInfo=propsys_stub_enotimpl @3
+    ClearPropVariantArray=propsys_stub_enotimpl @4
+    ClearVariantArray=propsys_stub_enotimpl @5
+    DllCanUnloadNow @6
+    DllGetClassObject @7
+    DllRegisterServer @8
+    DllUnregisterServer @9
+    InitPropVariantFromBooleanVector=propsys_stub_enotimpl @10
+    InitPropVariantFromBuffer @11
+    InitPropVariantFromCLSID @12
+    InitPropVariantFromDoubleVector=propsys_stub_enotimpl @13
+    InitPropVariantFromFileTime=propsys_stub_enotimpl @14
+    InitPropVariantFromFileTimeVector=propsys_stub_enotimpl @15
+    InitPropVariantFromGUIDAsString @16
+    InitPropVariantFromInt16Vector=propsys_stub_enotimpl @17
+    InitPropVariantFromInt32Vector=propsys_stub_enotimpl @18
+    InitPropVariantFromInt64Vector=propsys_stub_enotimpl @19
+    InitPropVariantFromPropVariantVectorElem=propsys_stub_enotimpl @20
+    InitPropVariantFromResource=propsys_stub_enotimpl @21
+    InitPropVariantFromStrRet=propsys_stub_enotimpl @22
+    InitPropVariantFromStringAsVector=propsys_stub_enotimpl @23
+    InitPropVariantFromStringVector @24
+    InitPropVariantFromUInt16Vector=propsys_stub_enotimpl @25
+    InitPropVariantFromUInt32Vector=propsys_stub_enotimpl @26
+    InitPropVariantFromUInt64Vector=propsys_stub_enotimpl @27
+    InitPropVariantVectorFromPropVariant=propsys_stub_enotimpl @28
+    InitVariantFromBooleanArray=propsys_stub_enotimpl @29
+    InitVariantFromBuffer @30
+    InitVariantFromDoubleArray=propsys_stub_enotimpl @31
+    InitVariantFromFileTime @32
+    InitVariantFromFileTimeArray=propsys_stub_enotimpl @33
+    InitVariantFromGUIDAsString @34
+    InitVariantFromInt16Array=propsys_stub_enotimpl @35
+    InitVariantFromInt32Array=propsys_stub_enotimpl @36
+    InitVariantFromInt64Array=propsys_stub_enotimpl @37
+    InitVariantFromResource=propsys_stub_enotimpl @38
+    InitVariantFromStrRet=propsys_stub_enotimpl @39
+    InitVariantFromStringArray=propsys_stub_enotimpl @40
+    InitVariantFromUInt16Array=propsys_stub_enotimpl @41
+    InitVariantFromUInt32Array=propsys_stub_enotimpl @42
+    InitVariantFromUInt64Array=propsys_stub_enotimpl @43
+    InitVariantFromVariantArrayElem=propsys_stub_enotimpl @44
+    PSCoerceToCanonicalValue=propsys_stub_enotimpl @45
+    PSCreateAdapterFromPropertyStore=propsys_stub_enotimpl @46
+    PSCreateDelayedMultiplexPropertyStore=propsys_stub_enotimpl @47
+    PSCreateMemoryPropertyStore @48
+    PSCreateMultiplexPropertyStore=propsys_stub_enotimpl @49
+    PSCreatePropertyChangeArray=propsys_stub_enotimpl @50
+    PSCreatePropertyStoreFromObject @51
+    PSCreatePropertyStoreFromPropertySetStorage=propsys_stub_enotimpl @52
+    PSCreateSimplePropertyChange=propsys_stub_enotimpl @53
+    PSEnumeratePropertyDescriptions=propsys_stub_enotimpl @54
+    PSFormatForDisplay=propsys_stub_enotimpl @55
+    PSFormatForDisplayAlloc=propsys_stub_enotimpl @56
+    PSFormatPropertyValue=propsys_stub_enotimpl @57
+    PSGetItemPropertyHandler=propsys_stub_enotimpl @58
+    PSGetItemPropertyHandlerWithCreateObject=propsys_stub_enotimpl @59
+    PSGetNameFromPropertyKey @60
+    PSGetNamedPropertyFromPropertyStorage=propsys_stub_enotimpl @61
+    PSGetPropertyDescription @62
+    PSGetPropertyDescriptionByName=propsys_stub_enotimpl @63
+    PSGetPropertyDescriptionListFromString @64
+    PSGetPropertyFromPropertyStorage=propsys_stub_enotimpl @65
+    PSGetPropertyKeyFromName @66
+    PSGetPropertySystem @67
+    PSGetPropertyValue=propsys_stub_enotimpl @68
+    PSLookupPropertyHandlerCLSID=propsys_stub_enotimpl @69
+    PSPropertyKeyFromString @70
+    PSRefreshPropertySchema @71
+    PSRegisterPropertySchema @72
+    PSSetPropertyValue=propsys_stub_enotimpl @73
+    PSStringFromPropertyKey @74
+    PSUnregisterPropertySchema @75
+    PropVariantChangeType @76
+    PropVariantCompareEx @77
+    PropVariantGetBooleanElem=propsys_stub_enotimpl @78
+    PropVariantGetDoubleElem=propsys_stub_enotimpl @79
+    PropVariantGetElementCount=propsys_stub_zero @80
+    PropVariantGetFileTimeElem=propsys_stub_enotimpl @81
+    PropVariantGetInt16Elem=propsys_stub_enotimpl @82
+    PropVariantGetInt32Elem=propsys_stub_enotimpl @83
+    PropVariantGetInt64Elem=propsys_stub_enotimpl @84
+    PropVariantGetStringElem @85
+    PropVariantGetUInt16Elem=propsys_stub_enotimpl @86
+    PropVariantGetUInt32Elem=propsys_stub_enotimpl @87
+    PropVariantGetUInt64Elem=propsys_stub_enotimpl @88
+    PropVariantToBSTR @89
+    PropVariantToBoolean @90
+    PropVariantToBooleanVector=propsys_stub_enotimpl @91
+    PropVariantToBooleanVectorAlloc=propsys_stub_enotimpl @92
+    PropVariantToBooleanWithDefault=propsys_stub_enotimpl @93
+    PropVariantToBuffer @94
+    PropVariantToDouble @95
+    PropVariantToDoubleVector=propsys_stub_enotimpl @96
+    PropVariantToDoubleVectorAlloc=propsys_stub_enotimpl @97
+    PropVariantToDoubleWithDefault=propsys_stub_enotimpl @98
+    PropVariantToFileTime @99
+    PropVariantToFileTimeVector=propsys_stub_enotimpl @100
+    PropVariantToFileTimeVectorAlloc=propsys_stub_enotimpl @101
+    PropVariantToGUID @102
+    PropVariantToInt16 @103
+    PropVariantToInt16Vector=propsys_stub_enotimpl @104
+    PropVariantToInt16VectorAlloc=propsys_stub_enotimpl @105
+    PropVariantToInt16WithDefault=propsys_stub_enotimpl @106
+    PropVariantToInt32 @107
+    PropVariantToInt32Vector=propsys_stub_enotimpl @108
+    PropVariantToInt32VectorAlloc=propsys_stub_enotimpl @109
+    PropVariantToInt32WithDefault=propsys_stub_enotimpl @110
+    PropVariantToInt64 @111
+    PropVariantToInt64Vector=propsys_stub_enotimpl @112
+    PropVariantToInt64VectorAlloc=propsys_stub_enotimpl @113
+    PropVariantToInt64WithDefault=propsys_stub_enotimpl @114
+    PropVariantToStrRet=propsys_stub_enotimpl @115
+    PropVariantToString @116
+    PropVariantToStringAlloc @117
+    PropVariantToStringVector=propsys_stub_enotimpl @118
+    PropVariantToStringVectorAlloc=propsys_stub_enotimpl @119
+    PropVariantToStringWithDefault @120
+    PropVariantToUInt16 @121
+    PropVariantToUInt16Vector=propsys_stub_enotimpl @122
+    PropVariantToUInt16VectorAlloc=propsys_stub_enotimpl @123
+    PropVariantToUInt16WithDefault=propsys_stub_enotimpl @124
+    PropVariantToUInt32 @125
+    PropVariantToUInt32Vector @126
+    PropVariantToUInt32VectorAlloc=propsys_stub_enotimpl @127
+    PropVariantToUInt32WithDefault @128
+    PropVariantToUInt64 @129
+    PropVariantToUInt64Vector=propsys_stub_enotimpl @130
+    PropVariantToUInt64VectorAlloc=propsys_stub_enotimpl @131
+    PropVariantToUInt64WithDefault=propsys_stub_enotimpl @132
+    PropVariantToVariant @133
+    StgDeserializePropVariant=propsys_stub_enotimpl @134
+    StgSerializePropVariant=propsys_stub_enotimpl @135
+    VariantCompare @136
+    VariantGetBooleanElem=propsys_stub_enotimpl @137
+    VariantGetDoubleElem=propsys_stub_enotimpl @138
+    VariantGetElementCount=propsys_stub_zero @139
+    VariantGetInt16Elem=propsys_stub_enotimpl @140
+    VariantGetInt32Elem=propsys_stub_enotimpl @141
+    VariantGetInt64Elem=propsys_stub_enotimpl @142
+    VariantGetStringElem=propsys_stub_enotimpl @143
+    VariantGetUInt16Elem=propsys_stub_enotimpl @144
+    VariantGetUInt32Elem=propsys_stub_enotimpl @145
+    VariantGetUInt64Elem=propsys_stub_enotimpl @146
+    VariantToBoolean=propsys_stub_enotimpl @147
+    VariantToBooleanArray=propsys_stub_enotimpl @148
+    VariantToBooleanArrayAlloc=propsys_stub_enotimpl @149
+    VariantToBooleanWithDefault=propsys_stub_enotimpl @150
+    VariantToBuffer=propsys_stub_enotimpl @151
+    VariantToDosDateTime=propsys_stub_enotimpl @152
+    VariantToDouble=propsys_stub_enotimpl @153
+    VariantToDoubleArray=propsys_stub_enotimpl @154
+    VariantToDoubleArrayAlloc=propsys_stub_enotimpl @155
+    VariantToDoubleWithDefault=propsys_stub_enotimpl @156
+    VariantToFileTime=propsys_stub_enotimpl @157
+    VariantToGUID @158
+    VariantToInt16=propsys_stub_enotimpl @159
+    VariantToInt16Array=propsys_stub_enotimpl @160
+    VariantToInt16ArrayAlloc=propsys_stub_enotimpl @161
+    VariantToInt16WithDefault=propsys_stub_enotimpl @162
+    VariantToInt32=propsys_stub_enotimpl @163
+    VariantToInt32Array=propsys_stub_enotimpl @164
+    VariantToInt32ArrayAlloc=propsys_stub_enotimpl @165
+    VariantToInt32WithDefault=propsys_stub_enotimpl @166
+    VariantToInt64=propsys_stub_enotimpl @167
+    VariantToInt64Array=propsys_stub_enotimpl @168
+    VariantToInt64ArrayAlloc=propsys_stub_enotimpl @169
+    VariantToInt64WithDefault=propsys_stub_enotimpl @170
+    VariantToPropVariant @171
+    VariantToStrRet=propsys_stub_enotimpl @172
+    VariantToString @173
+    VariantToStringAlloc=propsys_stub_enotimpl @174
+    VariantToStringArray=propsys_stub_enotimpl @175
+    VariantToStringArrayAlloc=propsys_stub_enotimpl @176
+    VariantToStringWithDefault @177
+    VariantToUInt16=propsys_stub_enotimpl @178
+    VariantToUInt16Array=propsys_stub_enotimpl @179
+    VariantToUInt16ArrayAlloc=propsys_stub_enotimpl @180
+    VariantToUInt16WithDefault=propsys_stub_enotimpl @181
+    VariantToUInt32=propsys_stub_enotimpl @182
+    VariantToUInt32Array=propsys_stub_enotimpl @183
+    VariantToUInt32ArrayAlloc=propsys_stub_enotimpl @184
+    VariantToUInt32WithDefault=propsys_stub_enotimpl @185
+    VariantToUInt64=propsys_stub_enotimpl @186
+    VariantToUInt64Array=propsys_stub_enotimpl @187
+    VariantToUInt64ArrayAlloc=propsys_stub_enotimpl @188
+    VariantToUInt64WithDefault=propsys_stub_enotimpl @189
+    propsys_ord_400=propsys_stub_enotimpl @400 NONAME
+    propsys_ord_402=propsys_stub_enotimpl @402 NONAME
+    propsys_ord_403=propsys_stub_enotimpl @403 NONAME
+    propsys_ord_404=propsys_stub_enotimpl @404 NONAME
+    propsys_ord_405=propsys_stub_enotimpl @405 NONAME
+    propsys_ord_406=propsys_stub_enotimpl @406 NONAME
+    propsys_ord_407=propsys_stub_enotimpl @407 NONAME
+    propsys_ord_408=propsys_stub_enotimpl @408 NONAME
+    propsys_ord_409=propsys_stub_enotimpl @409 NONAME
+    propsys_ord_410=propsys_stub_enotimpl @410 NONAME
+    propsys_ord_411=propsys_stub_enotimpl @411 NONAME
+    propsys_ord_412=propsys_stub_enotimpl @412 NONAME
+    propsys_ord_413=propsys_stub_enotimpl @413 NONAME
+    propsys_ord_414=propsys_stub_enotimpl @414 NONAME
+    propsys_ord_415=propsys_stub_enotimpl @415 NONAME
+    propsys_ord_416=propsys_stub_enotimpl @416 NONAME
+    propsys_ord_417=propsys_stub_enotimpl @417 NONAME
+    propsys_ord_418=propsys_stub_enotimpl @418 NONAME
+    propsys_ord_420=propsys_stub_enotimpl @420 NONAME
+    propsys_ord_421=propsys_stub_enotimpl @421 NONAME
+    propsys_ord_422=propsys_stub_enotimpl @422 NONAME

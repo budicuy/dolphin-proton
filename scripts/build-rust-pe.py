@@ -748,6 +748,26 @@ TARGETS: dict[str, PeTarget] = {
         wine_builtin=True,
         default_stage_subdir="rust-pe/x86_64-windows",
     ),
+    "propsys": PeTarget(
+        name="propsys",
+        kind="dll",
+        source="win32/dll/propsys/lib.rs",
+        output_name="propsys.dll",
+        entry="_DllMainCRTStartup",
+        import_defs=(
+            "win32/dll/propsys/kernel32.def",
+            "win32/dll/propsys/ntdll.def",
+            "win32/dll/propsys/ole32.def",
+            "win32/dll/propsys/oleaut32.def",
+        ),
+        export_def="win32/dll/propsys/exports.def",
+        include_syms=(
+            "propsys_stub_enotimpl",
+            "propsys_stub_zero",
+        ),
+        wine_builtin=True,
+        default_stage_subdir="rust-pe/x86_64-windows",
+    ),
 }
 
 

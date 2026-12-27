@@ -605,10 +605,17 @@ class RustPeTests(unittest.TestCase):
 
     def test_phase1b_core_dlls(self) -> None:
         baseline_win = MAIN_REPO_ROOT / "dist/dolphin-proton-0.3.0/files/lib/wine/x86_64-windows"
+        # Note: baseline propsys.dll spans ordinals 3..422 (420 table slots):
+        # 208 active exports (incl. 21 active NONAME) plus 212 empty RVA=0x0 ordinal gaps
+        # filtered by _parse_exports.
         specs = {
             "cfgmgr32.dll": (
                 {"advapi32.dll", "kernel32.dll", "ntdll.dll", "sechost.dll"},
                 276,
+            ),
+            "propsys.dll": (
+                {"kernel32.dll", "ntdll.dll", "ole32.dll", "oleaut32.dll"},
+                208,
             ),
         }
         for dll_name, (allowed_dlls, expected_count) in specs.items():

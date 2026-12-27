@@ -1,0 +1,13 @@
+LIBRARY oleaut32.dll
+EXPORTS
+    SafeArrayAccessData
+    SafeArrayCreateVector
+    SafeArrayDestroy
+    SafeArrayGetDim
+    SafeArrayGetElement
+    SafeArrayUnaccessData
+    SysAllocString
+    SysAllocStringLen
+    SysStringLen
+    SystemTimeToVariantTime
+    VariantInit

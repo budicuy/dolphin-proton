@@ -394,7 +394,7 @@ unsafe extern "C" fn pw_main_loop_start(_args: *mut c_void) -> NtStatus {
 }
 
 unsafe extern "C" fn pw_main_loop_stop(_args: *mut c_void) -> NtStatus {
-    if active_backend() == Some(AudioBackend::PipeWire) {
+    if active_backend() == Some(AudioBackend::PipeWire) || active_backend().is_none() {
         pipewire::main_loop_stop();
     }
     STATUS_SUCCESS
@@ -1267,16 +1267,18 @@ unsafe extern "C" fn pw_get_position(args: *mut c_void) -> NtStatus {
     s.lock.lock();
     let written = s.clock_written.load(Ordering::Acquire);
     let held = s.ring.len() as u64;
-    let mut pos = written.saturating_sub(held);
-    if s.share == AUDCLNT_SHAREMODE_EXCLUSIVE || params.device != 0 {
-        pos /= s.frame_size as u64;
-    }
+    let mut pos_bytes = written.saturating_sub(held);
     let last = s.clock_lastpos.load(Ordering::Acquire);
-    if pos < last {
-        pos = last;
+    if pos_bytes < last {
+        pos_bytes = last;
     } else {
-        s.clock_lastpos.store(pos, Ordering::Release);
+        s.clock_lastpos.store(pos_bytes, Ordering::Release);
     }
+    let pos = if s.share == AUDCLNT_SHAREMODE_EXCLUSIVE || params.device != 0 {
+        pos_bytes / s.frame_size as u64
+    } else {
+        pos_bytes
+    };
     s.lock.unlock();
     unsafe { *params.pos = pos };
     if !params.qpctime.is_null() {

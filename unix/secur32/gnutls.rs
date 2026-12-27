@@ -1615,8 +1615,9 @@ unsafe fn get_x509_key(fns: &GnuTlsFns, key_size: u32, key_blob: *const u8) -> G
         return ptr::null_mut();
     }
     // 4 bytes pubexp + body + up to 8 leading 0x00 sign bytes.
+    // Zero-initialize so `zeroize_bytes(&mut [u8])` never reads uninitialized bytes.
     let tmp_cap = 4 + body_len + 8;
-    let tmp = unsafe { malloc(tmp_cap) } as *mut u8;
+    let tmp = unsafe { calloc(1, tmp_cap) } as *mut u8;
     if tmp.is_null() {
         return ptr::null_mut();
     }
@@ -1645,7 +1646,9 @@ unsafe fn get_x509_key(fns: &GnuTlsFns, key_size: u32, key_blob: *const u8) -> G
             (fns.privkey_import_rsa_raw)(key, &m, &e, &d, &p, &q, &u, &e1, &e2)
         } >= 0
         {
-            let _ = unsafe { (fns.privkey_export_x509)(key, &raw mut x509key) };
+            if unsafe { (fns.privkey_export_x509)(key, &raw mut x509key) } < 0 {
+                x509key = ptr::null_mut();
+            }
         }
         unsafe { (fns.privkey_deinit)(key) };
     }

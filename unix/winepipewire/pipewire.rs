@@ -4,7 +4,6 @@
 use crate::abi::*;
 use crate::dlopen;
 use crate::ring::{SpscRing, target_quantum_frames};
-use crate::runtime::SpinLock;
 use core::ffi::{c_char, c_int, c_void};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -95,7 +94,7 @@ pub struct PwApi {
     loop_invoke: PwLoopInvokeFn,
 }
 
-static PW_API_STATE: SpinLock = SpinLock::new();
+static PW_API_STATE: FutexMutex = FutexMutex::new();
 static mut PW_API: Option<PwApi> = None;
 static mut PW_LOAD_FAILED: bool = false;
 static PW_INITED: AtomicBool = AtomicBool::new(false);
@@ -277,6 +276,7 @@ pub fn host_min_quantum() -> u32 {
 }
 
 pub fn get_api() -> Option<&'static PwApi> {
+    let _sigquit_guard = SigQuitGuard::block();
     PW_API_STATE.lock();
     let res = unsafe {
         let slot = &raw mut PW_API;
@@ -715,6 +715,7 @@ pub struct ProbeOutput {
 /// Probe PipeWire (`>= 1.2.0` required via `pw_stream_get_data_loop` symbol check).
 /// Returns `None` if `libpipewire-0.3.so.0` is absent, pre-1.2.0, or daemon cannot be reached.
 pub fn probe(out: &mut ProbeOutput) -> bool {
+    let _sigquit_guard = SigQuitGuard::block();
     let Some(api) = get_api() else {
         return false;
     };
@@ -1265,6 +1266,10 @@ pub fn main_loop_start() {
 }
 
 pub fn main_loop_stop() {
+    let _sigquit_guard = SigQuitGuard::block();
+    if PW_LOOP_GLOBAL.load(Ordering::Acquire) == 0 && !PW_INITED.load(Ordering::Acquire) {
+        return;
+    }
     let Some(api) = get_api() else {
         return;
     };

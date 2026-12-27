@@ -4076,6 +4076,16 @@ else:
         self.assertEqual(funcs[23](ctypes.byref(gp)), 0)
         self.assertEqual(gp.result, 0)
 
+        # Drain live audio briefly so clock_lastpos watermark is non-zero, then verify
+        # interleaving device=0 (bytes) and device=1 (frames) keeps units consistent.
+        import time as _time
+        deadline = _time.monotonic() + 0.5
+        while pos.value == 0 and _time.monotonic() < deadline:
+            _time.sleep(0.01)
+            self.assertEqual(funcs[23](ctypes.byref(gp)), 0)
+            self.assertEqual(gp.result, 0)
+        self.assertGreater(pos.value, 0, "expected live render stream to advance clock position")
+
         dr = _GetDisconnectReasonParams(sh_out.value, 9, 9)
         self.assertEqual(funcs[38](ctypes.byref(dr)), 0)
         self.assertEqual(dr.result, 1)  # S_FALSE
@@ -4084,6 +4094,168 @@ else:
         self.assertEqual(st_res.result, 0)
         self.assertEqual(funcs[28](ctypes.byref(ist)), 0)  # is_started -> S_FALSE
         self.assertEqual(ist.result, 1)
+
+        frame_size = wfx.Format.nBlockAlign
+        pos_b1 = ctypes.c_uint64(0)
+        pos_f = ctypes.c_uint64(0)
+        pos_b2 = ctypes.c_uint64(0)
+        gp_b1 = _GetPositionParams(sh_out.value, 0, 1, ctypes.pointer(pos_b1), ctypes.pointer(qpc))
+        gp_f = _GetPositionParams(sh_out.value, 1, 1, ctypes.pointer(pos_f), ctypes.pointer(qpc))
+        gp_b2 = _GetPositionParams(sh_out.value, 0, 1, ctypes.pointer(pos_b2), ctypes.pointer(qpc))
+        self.assertEqual(funcs[23](ctypes.byref(gp_b1)), 0)
+        self.assertEqual(gp_b1.result, 0)
+        self.assertGreater(pos_b1.value, 0)
+        self.assertEqual(funcs[23](ctypes.byref(gp_f)), 0)
+        self.assertEqual(gp_f.result, 0)
+        self.assertEqual(pos_f.value, pos_b1.value // frame_size)
+        self.assertEqual(funcs[23](ctypes.byref(gp_b2)), 0)
+        self.assertEqual(gp_b2.result, 0)
+        self.assertEqual(pos_b2.value, pos_b1.value)
+
+        # Live non-null WoW64 MAP_32BIT ABI tests for slots 18..25
+        libc = ctypes.CDLL("libc.so.6")
+        libc.mmap.restype = ctypes.c_void_p
+        libc.mmap.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_long,
+        ]
+        libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        arena = libc.mmap(None, 65536, 3, 0x62, -1, 0)  # PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_32BIT
+        if arena and arena != ctypes.c_void_p(-1).value and arena + 65536 <= 0x1_0000_0000:
+            try:
+                class _StreamU32Out32(ctypes.Structure):
+                    _fields_ = [("stream", ctypes.c_uint64), ("result", ctypes.c_uint32), ("ptr", ctypes.c_uint32)]
+
+                class _GetPositionParams32(ctypes.Structure):
+                    _fields_ = [
+                        ("stream", ctypes.c_uint64),
+                        ("device", ctypes.c_int32),
+                        ("result", ctypes.c_uint32),
+                        ("pos", ctypes.c_uint32),
+                        ("qpctime", ctypes.c_uint32),
+                    ]
+
+                class _SetVolumesParams32(ctypes.Structure):
+                    _fields_ = [
+                        ("stream", ctypes.c_uint64),
+                        ("master_volume", ctypes.c_float),
+                        ("volumes", ctypes.c_uint32),
+                        ("session_volumes", ctypes.c_uint32),
+                    ]
+
+                class _SetEventHandleParams32(ctypes.Structure):
+                    _fields_ = [("stream", ctypes.c_uint64), ("event", ctypes.c_uint32), ("result", ctypes.c_uint32)]
+
+                p_bs = arena
+                p_lat = arena + 16
+                p_pad = arena + 32
+                p_pkt = arena + 48
+                p_freq = arena + 64
+                p_pos = arena + 80
+                p_qpc = arena + 96
+                p_vols = arena + 128
+                p_svols = arena + 256
+                p_arg = arena + 512
+
+                # Slot 18: get_buffer_size
+                a18 = _StreamU32Out32.from_address(p_arg)
+                a18.stream, a18.result, a18.ptr = sh_out.value, 9, p_bs
+                self.assertEqual(wow_funcs[18](ctypes.c_void_p(p_arg)), 0)
+                self.assertEqual(a18.result, 0)
+                self.assertEqual(ctypes.c_uint32.from_address(p_bs).value, bs.value)
+
+                # Slot 19: get_latency
+                a19 = _StreamU32Out32.from_address(p_arg)
+                a19.stream, a19.result, a19.ptr = sh_out.value, 9, p_lat
+                self.assertEqual(wow_funcs[19](ctypes.c_void_p(p_arg)), 0)
+                self.assertEqual(a19.result, 0)
+                self.assertEqual(ctypes.c_int64.from_address(p_lat).value, lat.value)
+
+                # Slot 20: get_current_padding
+                ctypes.c_uint32.from_address(p_pad).value = 0xDEAD_BEEF
+                a20 = _StreamU32Out32.from_address(p_arg)
+                a20.stream, a20.result, a20.ptr = sh_out.value, 9, p_pad
+                self.assertEqual(wow_funcs[20](ctypes.c_void_p(p_arg)), 0)
+                self.assertEqual(a20.result, 0)
+                self.assertLessEqual(ctypes.c_uint32.from_address(p_pad).value, bs.value)
+
+                # Slot 21: get_next_packet_size
+                ctypes.c_uint32.from_address(p_pkt).value = 0xDEAD_BEEF
+                a21 = _StreamU32Out32.from_address(p_arg)
+                a21.stream, a21.result, a21.ptr = sh_out.value, 9, p_pkt
+                self.assertEqual(wow_funcs[21](ctypes.c_void_p(p_arg)), 0)
+                self.assertEqual(a21.result, 0)
+                self.assertLessEqual(ctypes.c_uint32.from_address(p_pkt).value, bs.value)
+
+                # Slot 22: get_frequency
+                a22 = _StreamU32Out32.from_address(p_arg)
+                a22.stream, a22.result, a22.ptr = sh_out.value, 9, p_freq
+                self.assertEqual(wow_funcs[22](ctypes.c_void_p(p_arg)), 0)
+                self.assertEqual(a22.result, 0)
+                self.assertEqual(ctypes.c_uint64.from_address(p_freq).value, freq.value)
+
+                # Slot 23: get_position (both device=0 bytes and device=1 frames)
+                a23 = _GetPositionParams32.from_address(p_arg)
+                a23.stream, a23.device, a23.result, a23.pos, a23.qpctime = sh_out.value, 0, 9, p_pos, p_qpc
+                self.assertEqual(wow_funcs[23](ctypes.c_void_p(p_arg)), 0)
+                self.assertEqual(a23.result, 0)
+                self.assertEqual(ctypes.c_uint64.from_address(p_pos).value, pos_b1.value)
+                self.assertGreater(ctypes.c_uint64.from_address(p_qpc).value, 0)
+                a23.device, a23.result = 1, 9
+                self.assertEqual(wow_funcs[23](ctypes.c_void_p(p_arg)), 0)
+                self.assertEqual(a23.result, 0)
+                self.assertEqual(ctypes.c_uint64.from_address(p_pos).value, pos_b1.value // frame_size)
+
+                # Slot 24: set_volumes
+                ch_count = wfx.Format.nChannels
+                for i in range(ch_count):
+                    ctypes.c_float.from_address(p_vols + i * 4).value = 0.5
+                    ctypes.c_float.from_address(p_svols + i * 4).value = 0.8
+                a24 = _SetVolumesParams32.from_address(p_arg)
+                a24.stream, a24.master_volume, a24.volumes, a24.session_volumes = sh_out.value, 1.0, p_vols, p_svols
+                self.assertEqual(wow_funcs[24](ctypes.c_void_p(p_arg)), 0)
+
+                # Slot 25: set_event_handle on non-EVENTCALLBACK stream -> AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED
+                a25 = _SetEventHandleParams32.from_address(p_arg)
+                a25.stream, a25.event, a25.result = sh_out.value, 0x1234, 9
+                self.assertEqual(wow_funcs[25](ctypes.c_void_p(p_arg)), 0)
+                self.assertEqual(a25.result, 0x8889_0011)
+
+                # Slot 25: set_event_handle on EVENTCALLBACK stream -> S_OK, then duplicate -> ERROR_INVALID_NAME
+                ev_ch = ctypes.c_uint32(0)
+                ev_sh = ctypes.c_uint64(0)
+                cs_ev = _CreateStreamParams(
+                    ctypes.cast(app_name, ctypes.c_void_p),
+                    b"",
+                    0,
+                    0,
+                    0x0004_0000,  # AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                    1_000_000,
+                    0,
+                    wfx_ptr,
+                    1,
+                    ctypes.pointer(ev_ch),
+                    ctypes.pointer(ev_sh),
+                    0,
+                )
+                self.assertEqual(funcs[5](ctypes.byref(cs_ev)), 0)
+                self.assertEqual(cs_ev.result, 0)
+                try:
+                    a25.stream, a25.event, a25.result = ev_sh.value, 0x1234, 9
+                    self.assertEqual(wow_funcs[25](ctypes.c_void_p(p_arg)), 0)
+                    self.assertEqual(a25.result, 0)
+                    a25.result = 9
+                    self.assertEqual(wow_funcs[25](ctypes.c_void_p(p_arg)), 0)
+                    self.assertEqual(a25.result, 0x8007_007B)
+                finally:
+                    ev_rel = _StreamResult(ev_sh.value, 9)
+                    self.assertEqual(funcs[6](ctypes.byref(ev_rel)), 0)
+                    self.assertEqual(ev_rel.result, 0)
+            finally:
+                libc.munmap(ctypes.c_void_p(arena), 65536)
+        else:
+            self.fail("MAP_32BIT mmap arena unavailable for WoW64 slots 18..25 test")
+
         self.assertEqual(funcs[9](ctypes.byref(st_res)), 0)  # reset
         self.assertEqual(st_res.result, 0)
         self.assertEqual(funcs[6](ctypes.byref(st_res)), 0)  # release_stream
@@ -4287,7 +4459,7 @@ assert funcs[1](None) == 0
 #include <time.h>
 #include <unistd.h>
 
-static int ctor_sigquit, init_sigquit, tl_new_sigquit, ctx_new_sigquit, tl_start_sigquit;
+static int ctor_sigquit, init_sigquit, tl_new_sigquit, ctx_new_sigquit, tl_start_sigquit, deinit_sigquit;
 static int notified;
 
 static int is_sigquit_blocked(void) {
@@ -4305,7 +4477,9 @@ void pw_init(int *argc, char ***argv) {
     (void)argc; (void)argv;
     init_sigquit = is_sigquit_blocked();
 }
-void pw_deinit(void) {}
+void pw_deinit(void) {
+    deinit_sigquit = is_sigquit_blocked();
+}
 void *pw_thread_loop_new(const char *name, const void *props) {
     (void)name; (void)props;
     tl_new_sigquit = is_sigquit_blocked();
@@ -4370,6 +4544,7 @@ int test_get_pw_state(int idx) {
         case 2: return tl_new_sigquit;
         case 3: return ctx_new_sigquit;
         case 4: return tl_start_sigquit;
+        case 5: return deinit_sigquit;
         default: return -1;
     }
 }
@@ -4420,6 +4595,8 @@ cpu_s = cpu1 - cpu0
 assert wall_s >= 0.08, f"expected contention wait, got wall={{wall_s:.4f}}s"
 assert cpu_s < 0.025, f"expected sleeping FutexMutex, got thread cpu={{cpu_s:.4f}}s"
 assert funcs[3](None) == 0
+assert signal.SIGQUIT not in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+assert pw.test_get_pw_state(5) == 1, f"deinit_sigquit got {{pw.test_get_pw_state(5)}}"
 assert funcs[1](None) == 0
 """
             subprocess.run([sys.executable, "-c", pw_child], env=pw_env, check=True)

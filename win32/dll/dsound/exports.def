@@ -1,0 +1,15 @@
+EXPORTS
+    DirectSoundCreate=dsound_stub_nodriver @1
+    DirectSoundEnumerateA=dsound_stub_ok @2
+    DirectSoundEnumerateW=dsound_stub_ok @3
+    DllCanUnloadNow=dsound_stub_ok @4
+    DllGetClassObject=dsound_stub_class_not_avail @5
+    DirectSoundCaptureCreate=dsound_stub_nodriver @6
+    DirectSoundCaptureEnumerateA=dsound_stub_ok @7
+    DirectSoundCaptureEnumerateW=dsound_stub_ok @8
+    GetDeviceID=dsound_stub_nodriver @9
+    DirectSoundFullDuplexCreate=dsound_stub_nodriver @10
+    DirectSoundCreate8=dsound_stub_nodriver @11
+    DirectSoundCaptureCreate8=dsound_stub_nodriver @12
+    DllRegisterServer=dsound_stub_ok @13
+    DllUnregisterServer=dsound_stub_ok @14

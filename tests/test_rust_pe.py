@@ -571,6 +571,38 @@ class RustPeTests(unittest.TestCase):
                         [(o, n) for o, n, _ in base_exps],
                     )
 
+    def test_phase1c_quick_dlls(self) -> None:
+        baseline_win = MAIN_REPO_ROOT / "dist/dolphin-proton-0.3.0/files/lib/wine/x86_64-windows"
+        # Note: baseline wldap32.dll spans ordinals 10..333 (324 table slots):
+        # 245 real named exports plus 79 empty RVA=0x0 ordinal gaps filtered by _parse_exports.
+        specs = {
+            "d2d1.dll": (set(), 12),
+            "evr.dll": (set(), 28),
+            "cryptui.dll": ({"kernel32.dll"}, 48),
+            "wldap32.dll": (set(), 245),
+            "mscms.dll": ({"kernel32.dll"}, 104),
+            "dsound.dll": (set(), 14),
+        }
+        for dll_name, (allowed_dlls, expected_count) in specs.items():
+            with self.subTest(dll=dll_name):
+                path = self.out_dir / dll_name
+                self.assertTrue(path.is_file(), f"missing {dll_name}")
+                self.assertLess(path.stat().st_size, 24 * 1024)
+                machine, opt_magic, pe_off, sig = _parse_pe_header(path)
+                self.assertEqual((machine, opt_magic, sig), (0x8664, 0x020B, WINE_BUILTIN_SIG))
+                self.assertGreaterEqual(pe_off, 0x60)
+                imports = _parse_imports(self.readobj, path)
+                self.assertNotIn("ucrtbase.dll", imports)
+                self.assertNotIn("msvcrt.dll", imports)
+                self.assertTrue(set(imports.keys()).issubset(allowed_dlls), imports.keys())
+                exports = _parse_exports(self.readobj, path)
+                self.assertEqual(len(exports), expected_count)
+                base_exps = _parse_exports(self.readobj, baseline_win / dll_name)
+                self.assertEqual(
+                    [(o, n) for o, n, _ in exports],
+                    [(o, n) for o, n, _ in base_exps],
+                )
+
     def test_builtin_signature_and_exports_survive_llvm_strip(self) -> None:
         strip_bin = _find_llvm_tool("llvm-strip")
         if not strip_bin:

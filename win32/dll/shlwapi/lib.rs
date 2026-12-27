@@ -76,6 +76,7 @@ pub const E_FAIL: i32 = 0x8000_4005u32 as i32;
 pub const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 pub const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
 pub const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
+pub const E_POINTER: i32 = 0x8000_4003u32 as i32;
 pub const E_UNEXPECTED: i32 = 0x8000_FFFFu32 as i32;
 pub const E_NOT_SUFFICIENT_BUFFER: i32 = 0x8007_007Au32 as i32;
 pub const CLASS_E_CLASSNOTAVAILABLE: i32 = 0x8004_0111u32 as i32;
@@ -95,6 +96,8 @@ pub const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
 pub const KEY_READ: u32 = 0x0002_0019;
 pub const KEY_ALL_ACCESS: u32 = 0x000F_003F;
 pub const REG_NONE: u32 = 0;
+pub const REG_SZ: u32 = 1;
+pub const REG_EXPAND_SZ: u32 = 2;
 pub const REG_DWORD: u32 = 4;
 
 pub const PAGE_READWRITE: u32 = 0x0004;

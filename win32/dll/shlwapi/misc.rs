@@ -25,13 +25,14 @@ use crate::{
     KEY_READ, LOCALE_USER_DEFAULT, LoadLibraryA, LoadLibraryW, LoadStringA, LoadStringW,
     LocalFree, MIIM_ID, MenuItemInfoW, MessageBoxA, MessageBoxW, MultiByteToWideChar,
     NTDLL_VSNPRINTF, NTDLL_VSNWPRINTF, PLATFORM_BROWSERONLY, PLATFORM_INTEGRATED,
-    PLATFORM_UNKNOWN, REG_DWORD, RegCloseKey, RegDeleteKeyA, RegDeleteKeyW, RegDeleteValueA,
-    RegOpenKeyExA, RegOpenKeyExW, RegQueryInfoKeyA, RegQueryInfoKeyW, RegQueryValueExA,
-    RegQueryValueExW, RegSetValueExA, SHLoadIndirectString, SHRegGetBoolUSValueW, SHStrDupA,
-    SHStrDupW, SMTO_ABORTIFHUNG, SendMessageTimeoutA, SendMessageTimeoutW, SetParent,
-    SetWindowLongW, SysAllocString, SystemTime, SystemTimeToTzSpecificLocalTime, TIME_NOSECONDS,
-    WS_CHILD, WS_POPUP, WideCharToMultiByte, copy_ascii_to_u16, is_int_resource_a,
-    is_int_resource_w, wide_to_ansi_buf,
+    PLATFORM_UNKNOWN, REG_DWORD, REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegDeleteKeyA, RegDeleteKeyW,
+    RegDeleteValueA, RegOpenKeyExA, RegOpenKeyExW, RegQueryInfoKeyA, RegQueryInfoKeyW,
+    RegQueryValueExA, RegQueryValueExW, RegSetValueExA, SHLoadIndirectString,
+    SHRegGetBoolUSValueW, SHStrDupA, SHStrDupW, SMTO_ABORTIFHUNG, SendMessageTimeoutA,
+    SendMessageTimeoutW, SetParent, SetWindowLongW, SysAllocString, SystemTime,
+    SystemTimeToTzSpecificLocalTime, TIME_NOSECONDS, WS_CHILD, WS_POPUP, WideCharToMultiByte,
+    copy_ascii_to_u16, heap_alloc_bytes, heap_free, is_int_resource_a, is_int_resource_w,
+    wide_to_ansi_buf,
 };
 
 #[cfg(all(target_os = "windows", not(test)))]
@@ -1389,10 +1390,21 @@ unsafe extern "system" fn shell_message_box_w_v(
     utype: u32,
     args: *const u8,
 ) -> i32 {
+    if text.is_null() {
+        return 0;
+    }
     let mut title_buf = [0u16; 100];
-    let psz_title = if is_int_resource_w(caption) {
-        unsafe { LoadStringW(hinst, (caption as usize & 0xFFFF) as u32, title_buf.as_mut_ptr(), 100) };
-        title_buf.as_ptr()
+    let psz_title = if caption.is_null() {
+        ptr::null()
+    } else if is_int_resource_w(caption) {
+        let len = unsafe {
+            LoadStringW(hinst, (caption as usize & 0xFFFF) as u32, title_buf.as_mut_ptr(), 100)
+        };
+        if len <= 0 {
+            ptr::null()
+        } else {
+            title_buf.as_ptr()
+        }
     } else {
         caption
     };
@@ -1408,7 +1420,7 @@ unsafe extern "system" fn shell_message_box_w_v(
     };
     let mut formatted: *mut u16 = ptr::null_mut();
     let mut va = args;
-    unsafe {
+    let fm_len = unsafe {
         FormatMessageW(
             FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_STRING,
             psz_text as *const c_void,
@@ -1417,12 +1429,16 @@ unsafe extern "system" fn shell_message_box_w_v(
             &mut formatted,
             0,
             &mut va as *mut *const u8 as *const c_void,
-        );
+        )
+    };
+    if fm_len == 0 || formatted.is_null() {
+        if !formatted.is_null() {
+            unsafe { LocalFree(formatted as *mut c_void) };
+        }
+        return 0;
     }
     let ret = unsafe { MessageBoxW(hwnd, formatted, psz_title, utype) };
-    if !formatted.is_null() {
-        unsafe { LocalFree(formatted as *mut c_void) };
-    }
+    unsafe { LocalFree(formatted as *mut c_void) };
     ret
 }
 
@@ -1436,10 +1452,21 @@ unsafe extern "system" fn shell_message_box_a_v(
     utype: u32,
     args: *const u8,
 ) -> i32 {
+    if text.is_null() {
+        return 0;
+    }
     let mut title_buf = [0u8; 100];
-    let psz_title = if is_int_resource_a(caption) {
-        unsafe { LoadStringA(hinst, (caption as usize & 0xFFFF) as u32, title_buf.as_mut_ptr(), 100) };
-        title_buf.as_ptr()
+    let psz_title = if caption.is_null() {
+        ptr::null()
+    } else if is_int_resource_a(caption) {
+        let len = unsafe {
+            LoadStringA(hinst, (caption as usize & 0xFFFF) as u32, title_buf.as_mut_ptr(), 100)
+        };
+        if len <= 0 {
+            ptr::null()
+        } else {
+            title_buf.as_ptr()
+        }
     } else {
         caption
     };
@@ -1455,7 +1482,7 @@ unsafe extern "system" fn shell_message_box_a_v(
     };
     let mut formatted: *mut u8 = ptr::null_mut();
     let mut va = args;
-    unsafe {
+    let fm_len = unsafe {
         FormatMessageA(
             FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_STRING,
             psz_text as *const c_void,
@@ -1464,12 +1491,16 @@ unsafe extern "system" fn shell_message_box_a_v(
             &mut formatted,
             0,
             &mut va as *mut *const u8 as *const c_void,
-        );
+        )
+    };
+    if fm_len == 0 || formatted.is_null() {
+        if !formatted.is_null() {
+            unsafe { LocalFree(formatted as *mut c_void) };
+        }
+        return 0;
     }
     let ret = unsafe { MessageBoxA(hwnd, formatted, psz_title, utype) };
-    if !formatted.is_null() {
-        unsafe { LocalFree(formatted as *mut c_void) };
-    }
+    unsafe { LocalFree(formatted as *mut c_void) };
     ret
 }
 
@@ -1487,7 +1518,10 @@ core::arch::global_asm!(
     "    jmp wvnsprintfW",
     ".globl ShellMessageBoxA",
     "ShellMessageBoxA:",
+    "    .seh_proc ShellMessageBoxA",
     "    sub rsp, 56",
+    "    .seh_stackalloc 56",
+    "    .seh_endprologue",
     "    mov eax, dword ptr [rsp + 96]",
     "    mov dword ptr [rsp + 32], eax",
     "    lea rax, [rsp + 104]",
@@ -1495,9 +1529,13 @@ core::arch::global_asm!(
     "    call shell_message_box_a_v",
     "    add rsp, 56",
     "    ret",
+    "    .seh_endproc",
     ".globl ShellMessageBoxW",
     "ShellMessageBoxW:",
+    "    .seh_proc ShellMessageBoxW",
     "    sub rsp, 56",
+    "    .seh_stackalloc 56",
+    "    .seh_endprologue",
     "    mov eax, dword ptr [rsp + 96]",
     "    mov dword ptr [rsp + 32], eax",
     "    lea rax, [rsp + 104]",
@@ -1505,6 +1543,7 @@ core::arch::global_asm!(
     "    call shell_message_box_w_v",
     "    add rsp, 56",
     "    ret",
+    "    .seh_endproc",
 );
 
 #[cfg(all(target_os = "windows", not(test)))]
@@ -2231,6 +2270,14 @@ pub unsafe extern "system" fn CLSIDFromStringWrap(idstr: *const u16, id: *mut Gu
     }
 }
 
+/// Computes the safe NUL-termination wchar index within a `size + 1` wchar source buffer.
+#[inline]
+pub(crate) const fn reg_ui_nul_index(size: u32, sz_bytes: u32) -> usize {
+    let wchars = (sz_bytes as usize) / 2;
+    let cap = size as usize;
+    if wchars < cap { wchars } else { cap }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn SHLoadRegUIStringW(
     hkey: usize,
@@ -2247,20 +2294,32 @@ pub unsafe extern "system" fn SHLoadRegUIStringW(
         let Some(mut sz_bytes) = size.checked_mul(2) else {
             return E_FAIL;
         };
-        if unsafe {
+        let Some(alloc_bytes) = (size as usize).checked_add(1).and_then(|c| c.checked_mul(2)) else {
+            return E_FAIL;
+        };
+        let src_buf = unsafe { heap_alloc_bytes(alloc_bytes) as *mut u16 };
+        if src_buf.is_null() {
+            return E_OUTOFMEMORY;
+        }
+        let err = unsafe {
             RegQueryValueExW(
                 hkey,
                 value,
                 ptr::null_mut(),
                 &mut reg_type,
-                buf as *mut u8,
+                src_buf as *mut u8,
                 &mut sz_bytes,
             )
-        } != 0
-        {
-            return E_FAIL;
-        }
-        unsafe { SHLoadIndirectString(buf, buf, size, ptr::null_mut()) }
+        };
+        let hr = if err != 0 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
+            E_FAIL
+        } else {
+            let nul_idx = reg_ui_nul_index(size, sz_bytes);
+            unsafe { *src_buf.add(nul_idx) = 0 };
+            unsafe { SHLoadIndirectString(src_buf, buf, size, ptr::null_mut()) }
+        };
+        unsafe { heap_free(src_buf as *mut c_void) };
+        hr
     }
     #[cfg(not(all(target_os = "windows", not(test))))]
     {
@@ -2560,5 +2619,54 @@ mod tests {
         let n = unsafe { StrFromTimeIntervalW(t.as_mut_ptr(), 64, ms, 4) };
         assert!(n > 0);
         assert_eq!(&read_wstr_ascii(&t)[..wlen(&t)], b" 138 hr 40 min");
+    }
+
+    #[test]
+    fn compact_path_zero_cap_and_bounds_helpers() {
+        use crate::assoc::{
+            AnsiOutPlan, assoc_ansi_len_valid, assoc_init_and_query_flags, plan_ansi_output,
+        };
+        use crate::path::{compact_path_ex_w_impl, env_var_len_valid};
+        use crate::shared::shmap_duplicate_options;
+        use crate::{DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, SHLWAPI_DEF_ASSOCF};
+
+        // `compact_path_ex_w_impl` must not write when `cch_max == 0`.
+        let src = to_w(b"C:\\folder\\file.txt");
+        let mut sentinel = [0xBEEFu16; 4];
+        assert_eq!(unsafe { compact_path_ex_w_impl(sentinel.as_mut_ptr(), src.as_ptr(), 0) }, 1);
+        assert_eq!(sentinel, [0xBEEFu16; 4]);
+
+        // `env_var_len_valid` guards concurrent `%PATH%` growth and zero/error returns.
+        assert_eq!(env_var_len_valid(10, 0), None);
+        assert_eq!(env_var_len_valid(10, 11), None);
+        assert_eq!(env_var_len_valid(10, 10), Some(10));
+        assert_eq!(env_var_len_valid(10, 7), Some(7));
+
+        // `AssocQuery*` flag masking applies only to `Init`, not `GetKey`/`GetString`.
+        let raw_flags = SHLWAPI_DEF_ASSOCF | 0x0000_0040; // ASSOCF_NOTRUNCATE
+        assert_eq!(assoc_init_and_query_flags(raw_flags), (SHLWAPI_DEF_ASSOCF, raw_flags));
+
+        // `AssocQueryString*A` short-buffer / size-query planning.
+        assert_eq!(plan_ansi_output(0, 12, false), AnsiOutPlan::QuerySize { needed: 12 });
+        assert_eq!(plan_ansi_output(0, 12, true), AnsiOutPlan::TooSmall { needed: 12 });
+        assert_eq!(plan_ansi_output(5, 12, true), AnsiOutPlan::TooSmall { needed: 12 });
+        assert_eq!(plan_ansi_output(12, 12, true), AnsiOutPlan::Write);
+        assert_eq!(plan_ansi_output(32, 12, true), AnsiOutPlan::Write);
+        assert!(assoc_ansi_len_valid(i32::MAX as u32));
+        assert!(!assoc_ansi_len_valid((i32::MAX as u32) + 1));
+
+        // `SHMapHandle` must forward caller `options` unchanged.
+        assert_eq!(shmap_duplicate_options(0), 0);
+        assert_eq!(shmap_duplicate_options(DUPLICATE_CLOSE_SOURCE), DUPLICATE_CLOSE_SOURCE);
+        assert_eq!(
+            shmap_duplicate_options(DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS),
+            DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS
+        );
+
+        // `SHLoadRegUIStringW` NUL placement clamps within allocated `size + 1` wchars.
+        assert_eq!(reg_ui_nul_index(16, 0), 0);
+        assert_eq!(reg_ui_nul_index(16, 10), 5);
+        assert_eq!(reg_ui_nul_index(16, 32), 16);
+        assert_eq!(reg_ui_nul_index(16, 99), 16);
     }
 }

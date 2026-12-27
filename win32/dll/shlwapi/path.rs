@@ -208,6 +208,16 @@ pub unsafe extern "system" fn PathFileExistsDefExtA(path: *mut u8, which: u32) -
     }
 }
 
+/// Validates the second `GetEnvironmentVariableW` return value against the allocated capacity.
+#[inline]
+pub(crate) const fn env_var_len_valid(needed: u32, env_len: u32) -> Option<usize> {
+    if env_len == 0 || env_len > needed {
+        None
+    } else {
+        Some(env_len as usize)
+    }
+}
+
 #[cfg(all(target_os = "windows", not(test)))]
 unsafe fn find_in_other_dirs(file: *mut u16, which: u32) -> i32 {
     let mut buff = [0u16; MAX_PATH];
@@ -258,7 +268,11 @@ unsafe fn find_in_other_dirs(file: *mut u16, which: u32) -> i32 {
     if env_buf.is_null() {
         return 0;
     }
-    let env_len = unsafe { GetEnvironmentVariableW(path_env.as_ptr(), env_buf, needed + 1) } as usize;
+    let env_len_raw = unsafe { GetEnvironmentVariableW(path_env.as_ptr(), env_buf, needed + 1) };
+    let Some(env_len) = env_var_len_valid(needed, env_len_raw) else {
+        unsafe { heap_free(env_buf as *mut core::ffi::c_void) };
+        return 0;
+    };
     let mut cur = 0usize;
     let mut found = 0i32;
     while cur < env_len {
@@ -397,6 +411,9 @@ pub unsafe fn compact_path_ex_w_impl(
     if src.is_null() || dst.is_null() {
         return 0;
     }
+    if cch_max == 0 {
+        return 1;
+    }
     unsafe { *dst = 0 };
     if cch_max < 2 {
         return 1;
@@ -533,7 +550,7 @@ pub unsafe extern "system" fn PathCompactPathExA(
 ) -> i32 {
     #[cfg(all(target_os = "windows", not(test)))]
     {
-        if dst.is_null() || path.is_null() {
+        if dst.is_null() || path.is_null() || cch_max == 0 {
             return 0;
         }
         let mut path_w = [0u16; MAX_PATH];
@@ -547,7 +564,12 @@ pub unsafe extern "system" fn PathCompactPathExA(
             cch_max
         };
         let ret = unsafe { PathCompactPathExW(dst_w.as_mut_ptr(), path_w.as_ptr(), capped, flags) };
-        unsafe { wide_to_ansi_buf(dst_w.as_ptr(), dst, MAX_PATH) };
+        let ansi_cap = if cch_max > i32::MAX as u32 {
+            i32::MAX as usize
+        } else {
+            cch_max as usize
+        };
+        unsafe { wide_to_ansi_buf(dst_w.as_ptr(), dst, ansi_cap) };
         ret
     }
     #[cfg(not(all(target_os = "windows", not(test))))]

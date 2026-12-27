@@ -5,15 +5,110 @@ use core::ptr;
 
 #[cfg(all(target_os = "windows", not(test)))]
 use crate::{
-    CLSID_QueryAssociations, CP_ACP, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_UNEXPECTED,
-    ERROR_FILE_NOT_FOUND, Guid, IID_IQueryAssociations, MAX_PATH, MultiByteToWideChar,
-    SHCoCreateInstance, SHLWAPI_DEF_ASSOCF, WideCharToMultiByte, heap_alloc_bytes, heap_free,
+    CLSID_QueryAssociations, CP_ACP, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER,
+    E_UNEXPECTED, ERROR_FILE_NOT_FOUND, Guid, IID_IQueryAssociations, MAX_PATH,
+    MultiByteToWideChar, S_FALSE, SHCoCreateInstance, SHLWAPI_DEF_ASSOCF, WideCharToMultiByte,
+    heap_alloc_bytes, heap_free,
 };
 #[cfg(not(all(target_os = "windows", not(test))))]
 use crate::{
     CLASS_E_CLASSNOTAVAILABLE, CLSID_QueryAssociations, E_INVALIDARG, E_NOTIMPL, E_UNEXPECTED,
-    ERROR_FILE_NOT_FOUND, Guid,
+    ERROR_FILE_NOT_FOUND, Guid, SHLWAPI_DEF_ASSOCF,
 };
+
+/// Result of checking whether a converted ANSI string fits in the caller's buffer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AnsiOutPlan {
+    /// `psz_out` is NULL: report required byte count and return `S_FALSE`.
+    QuerySize { needed: u32 },
+    /// Caller buffer is non-NULL but too small (or 0): report required count and return `E_POINTER`.
+    TooSmall { needed: u32 },
+    /// Caller buffer is large enough to hold the converted ANSI string including NUL.
+    Write,
+}
+
+/// Computes `(init_flags, query_flags)` so `SHLWAPI_DEF_ASSOCF` only masks `Init`.
+#[inline]
+pub(crate) const fn assoc_init_and_query_flags(flags: u32) -> (u32, u32) {
+    (flags & SHLWAPI_DEF_ASSOCF, flags)
+}
+
+/// Decides how `AssocQueryString*A` handles a required ANSI buffer length `needed`.
+#[inline]
+pub(crate) const fn plan_ansi_output(orig_len: u32, needed: u32, has_out: bool) -> AnsiOutPlan {
+    if !has_out {
+        AnsiOutPlan::QuerySize { needed }
+    } else if orig_len == 0 || needed > orig_len {
+        AnsiOutPlan::TooSmall { needed }
+    } else {
+        AnsiOutPlan::Write
+    }
+}
+
+#[cfg(all(target_os = "windows", not(test)))]
+unsafe fn finish_ansi_query(
+    hr: i32,
+    ret_w: *const u16,
+    len_out: u32,
+    orig_len: u32,
+    psz_out: *mut u8,
+    pcch_out: *mut u32,
+) -> i32 {
+    if hr < 0 {
+        unsafe { *pcch_out = len_out };
+        return hr;
+    }
+    let needed = unsafe {
+        WideCharToMultiByte(CP_ACP, 0, ret_w, -1, ptr::null_mut(), 0, ptr::null(), ptr::null_mut())
+    };
+    if needed <= 0 {
+        if !psz_out.is_null() && orig_len > 0 {
+            unsafe { *psz_out = 0 };
+        }
+        unsafe { *pcch_out = 0 };
+        return E_FAIL;
+    }
+    match plan_ansi_output(orig_len, needed as u32, !psz_out.is_null()) {
+        AnsiOutPlan::QuerySize { needed } => {
+            unsafe { *pcch_out = needed };
+            S_FALSE
+        }
+        AnsiOutPlan::TooSmall { needed } => {
+            if !psz_out.is_null() && orig_len > 0 {
+                unsafe { *psz_out = 0 };
+            }
+            unsafe { *pcch_out = needed };
+            E_POINTER
+        }
+        AnsiOutPlan::Write => {
+            let written = unsafe {
+                WideCharToMultiByte(
+                    CP_ACP,
+                    0,
+                    ret_w,
+                    -1,
+                    psz_out,
+                    orig_len as i32,
+                    ptr::null(),
+                    ptr::null_mut(),
+                )
+            };
+            if written <= 0 {
+                unsafe { *psz_out = 0 };
+                unsafe { *pcch_out = 0 };
+                return E_FAIL;
+            }
+            unsafe { *pcch_out = written as u32 };
+            hr
+        }
+    }
+}
+
+/// Ensures `AssocQueryString*A` callers never hit `i32` overflow in `WideCharToMultiByte`.
+#[inline]
+pub(crate) const fn assoc_ansi_len_valid(orig_len: u32) -> bool {
+    orig_len <= i32::MAX as u32
+}
 
 #[cfg(all(target_os = "windows", not(test)))]
 const CLASS_E_CLASSNOTAVAILABLE: i32 = 0x8004_0111u32 as i32;
@@ -155,10 +250,10 @@ pub unsafe extern "system" fn AssocQueryKeyW(
         }
         let iface = assoc_ptr as *mut IQueryAssociations;
         let vtbl = unsafe { &*(*iface).vtbl };
-        let masked = flags & SHLWAPI_DEF_ASSOCF;
-        hr = unsafe { (vtbl.init)(assoc_ptr, masked, psz_assoc, 0, 0) };
+        let (init_flags, query_flags) = assoc_init_and_query_flags(flags);
+        hr = unsafe { (vtbl.init)(assoc_ptr, init_flags, psz_assoc, 0, 0) };
         if hr >= 0 {
-            hr = unsafe { (vtbl.get_key)(assoc_ptr, masked, assockey, psz_extra, phkey_out) };
+            hr = unsafe { (vtbl.get_key)(assoc_ptr, query_flags, assockey, psz_extra, phkey_out) };
         }
         unsafe { (vtbl.release)(assoc_ptr) };
         hr
@@ -279,38 +374,32 @@ pub unsafe extern "system" fn AssocQueryStringA(
         if ok_a && ok_e {
             let mut ret_buf = [0u16; MAX_PATH];
             let orig_len = unsafe { *pcch_out };
-            let mut len_out = orig_len;
-            let (ret_w, heap_r) = if (orig_len as usize) >= MAX_PATH {
-                match (orig_len as usize).checked_add(1).and_then(|c| c.checked_mul(2)) {
-                    Some(bytes) => {
-                        let p = unsafe { heap_alloc_bytes(bytes) as *mut u16 };
-                        (p, !p.is_null())
-                    }
-                    None => (ptr::null_mut(), false),
-                }
+            if !assoc_ansi_len_valid(orig_len) {
+                hr = E_INVALIDARG;
             } else {
-                len_out = ret_buf.len() as u32;
-                (ret_buf.as_mut_ptr(), false)
-            };
-            if !ret_w.is_null() {
-                hr = unsafe { AssocQueryStringW(flags, str_kind, assoc_w, extra_w, ret_w, &mut len_out) };
-                if hr >= 0 {
-                    len_out = unsafe {
-                        WideCharToMultiByte(
-                            CP_ACP,
-                            0,
-                            ret_w,
-                            -1,
-                            psz_out,
-                            orig_len as i32,
-                            ptr::null(),
-                            ptr::null_mut(),
-                        ) as u32
+                let mut len_out = orig_len;
+                let (ret_w, heap_r) = if (orig_len as usize) >= MAX_PATH {
+                    match (orig_len as usize).checked_add(1).and_then(|c| c.checked_mul(2)) {
+                        Some(bytes) => {
+                            let p = unsafe { heap_alloc_bytes(bytes) as *mut u16 };
+                            (p, !p.is_null())
+                        }
+                        None => (ptr::null_mut(), false),
+                    }
+                } else {
+                    len_out = ret_buf.len() as u32;
+                    (ret_buf.as_mut_ptr(), false)
+                };
+                if !ret_w.is_null() {
+                    hr = unsafe {
+                        AssocQueryStringW(flags, str_kind, assoc_w, extra_w, ret_w, &mut len_out)
                     };
-                }
-                unsafe { *pcch_out = len_out };
-                if heap_r {
-                    unsafe { heap_free(ret_w as *mut c_void) };
+                    hr = unsafe {
+                        finish_ansi_query(hr, ret_w, len_out, orig_len, psz_out, pcch_out)
+                    };
+                    if heap_r {
+                        unsafe { heap_free(ret_w as *mut c_void) };
+                    }
                 }
             }
         }
@@ -356,10 +445,12 @@ pub unsafe extern "system" fn AssocQueryStringByKeyW(
         }
         let iface = assoc_ptr as *mut IQueryAssociations;
         let vtbl = unsafe { &*(*iface).vtbl };
-        let masked = flags & SHLWAPI_DEF_ASSOCF;
-        hr = unsafe { (vtbl.init)(assoc_ptr, masked, ptr::null(), hk_assoc, 0) };
+        let (init_flags, query_flags) = assoc_init_and_query_flags(flags);
+        hr = unsafe { (vtbl.init)(assoc_ptr, init_flags, ptr::null(), hk_assoc, 0) };
         if hr >= 0 {
-            hr = unsafe { (vtbl.get_string)(assoc_ptr, masked, str_kind, psz_extra, psz_out, pcch_out) };
+            hr = unsafe {
+                (vtbl.get_string)(assoc_ptr, query_flags, str_kind, psz_extra, psz_out, pcch_out)
+            };
         }
         unsafe { (vtbl.release)(assoc_ptr) };
         hr
@@ -392,40 +483,39 @@ pub unsafe extern "system" fn AssocQueryStringByKeyA(
         if ok_e {
             let mut ret_buf = [0u16; MAX_PATH];
             let orig_len = unsafe { *pcch_out };
-            let mut len_out = orig_len;
-            let (ret_w, heap_r) = if (orig_len as usize) >= MAX_PATH {
-                match (orig_len as usize).checked_add(1).and_then(|c| c.checked_mul(2)) {
-                    Some(bytes) => {
-                        let p = unsafe { heap_alloc_bytes(bytes) as *mut u16 };
-                        (p, !p.is_null())
-                    }
-                    None => (ptr::null_mut(), false),
-                }
+            if !assoc_ansi_len_valid(orig_len) {
+                hr = E_INVALIDARG;
             } else {
-                len_out = ret_buf.len() as u32;
-                (ret_buf.as_mut_ptr(), false)
-            };
-            if !ret_w.is_null() {
-                hr = unsafe {
-                    AssocQueryStringByKeyW(flags, str_kind, hk_assoc, extra_w, ret_w, &mut len_out)
+                let mut len_out = orig_len;
+                let (ret_w, heap_r) = if (orig_len as usize) >= MAX_PATH {
+                    match (orig_len as usize).checked_add(1).and_then(|c| c.checked_mul(2)) {
+                        Some(bytes) => {
+                            let p = unsafe { heap_alloc_bytes(bytes) as *mut u16 };
+                            (p, !p.is_null())
+                        }
+                        None => (ptr::null_mut(), false),
+                    }
+                } else {
+                    len_out = ret_buf.len() as u32;
+                    (ret_buf.as_mut_ptr(), false)
                 };
-                if hr >= 0 {
-                    len_out = unsafe {
-                        WideCharToMultiByte(
-                            CP_ACP,
-                            0,
+                if !ret_w.is_null() {
+                    hr = unsafe {
+                        AssocQueryStringByKeyW(
+                            flags,
+                            str_kind,
+                            hk_assoc,
+                            extra_w,
                             ret_w,
-                            -1,
-                            psz_out,
-                            orig_len as i32,
-                            ptr::null(),
-                            ptr::null_mut(),
-                        ) as u32
+                            &mut len_out,
+                        )
                     };
-                }
-                unsafe { *pcch_out = len_out };
-                if heap_r {
-                    unsafe { heap_free(ret_w as *mut c_void) };
+                    hr = unsafe {
+                        finish_ansi_query(hr, ret_w, len_out, orig_len, psz_out, pcch_out)
+                    };
+                    if heap_r {
+                        unsafe { heap_free(ret_w as *mut c_void) };
+                    }
                 }
             }
         }

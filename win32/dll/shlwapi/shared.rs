@@ -91,6 +91,12 @@ pub unsafe extern "system" fn SHStringFromGUIDW(
     formatted.len() as i32
 }
 
+/// Returns the `dwOptions` passed to `DuplicateHandle` unchanged so caller `access` is honored.
+#[inline]
+pub(crate) const fn shmap_duplicate_options(options: u32) -> u32 {
+    options
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn SHMapHandle(
     h_shared: isize,
@@ -128,7 +134,7 @@ pub unsafe extern "system" fn SHMapHandle(
                     &mut h_ret,
                     access,
                     0,
-                    options | DUPLICATE_SAME_ACCESS,
+                    shmap_duplicate_options(options),
                 )
             };
             if ok == 0 {

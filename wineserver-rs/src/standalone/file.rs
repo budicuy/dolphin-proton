@@ -13,6 +13,7 @@ use crate::protocol::{
     SYNCHRONIZE, UnlockFileRequest, WRITE_DAC, WRITE_OWNER, errno_to_ntstatus,
     parse_object_attributes,
 };
+use crate::standalone::completion::CompletionEngine;
 use crate::standalone::fd::{
     FD_TYPE_CHAR, FILE_ATTRIBUTE_READONLY, FdCore, FdId, FdOwner, STATUS_OBJECT_PATH_SYNTAX_BAD,
     fd_id_from_obj, is_file_executable,
@@ -439,6 +440,7 @@ pub fn handle_create_file(
     store: &mut ObjectStore,
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
+    completions: &mut CompletionEngine,
     procs: &mut ProcessTable,
     threads: &ThreadTable,
     tokens: &TokenStore,
@@ -482,7 +484,7 @@ pub fn handle_create_file(
 
     let res = alloc_file_obj_handle(procs, store, cur_pid, file_obj, req.access, attr.attributes);
     if store.release(file_obj).is_some() {
-        let _ = fds.close_fd(fd_id, Some(cur_pid), store, sync, select);
+        let _ = fds.close_fd(fd_id, Some(cur_pid), store, sync, select, completions);
     }
     res
 }
@@ -497,6 +499,7 @@ pub fn handle_alloc_file_handle(
     store: &mut ObjectStore,
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
+    completions: &mut CompletionEngine,
     procs: &mut ProcessTable,
     threads: &ThreadTable,
 ) -> Result<u32, u32> {
@@ -533,7 +536,7 @@ pub fn handle_alloc_file_handle(
     );
     let res = alloc_file_obj_handle(procs, store, cur_pid, obj, req.access, req.attributes);
     if store.release(obj).is_some() {
-        let _ = fds.close_fd(fd_id, Some(cur_pid), store, sync, select);
+        let _ = fds.close_fd(fd_id, Some(cur_pid), store, sync, select, completions);
     }
     res
 }
@@ -586,6 +589,7 @@ pub fn handle_open_file_object(
     ns: &Namespace,
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
+    completions: &mut CompletionEngine,
     procs: &mut ProcessTable,
     threads: &ThreadTable,
     tokens: &TokenStore,
@@ -641,7 +645,7 @@ pub fn handle_open_file_object(
 
     let res = alloc_file_obj_handle(procs, store, cur_pid, obj, req.access, req.attributes);
     if store.release(obj).is_some() {
-        let _ = fds.close_fd(new_fd_id, Some(cur_pid), store, sync, select);
+        let _ = fds.close_fd(new_fd_id, Some(cur_pid), store, sync, select, completions);
     }
     res
 }
@@ -677,9 +681,9 @@ pub fn handle_lock_file(
         req.wait != 0,
         store,
         sync,
-    )? {
-        None => Ok((0, overlapped, STATUS_SUCCESS)),
-        Some(ev_obj) => {
+    ) {
+        Ok(None) => Ok((0, overlapped, STATUS_SUCCESS)),
+        Ok(Some(ev_obj)) => {
             let wait_handle = procs
                 .get_mut(cur_pid)
                 .ok_or(STATUS_INVALID_HANDLE)?
@@ -688,6 +692,8 @@ pub fn handle_lock_file(
             store.grab_for_handle(ev_obj);
             Ok((wait_handle, overlapped, STATUS_PENDING))
         }
+        Err(STATUS_PENDING) => Ok((0, overlapped, STATUS_PENDING)),
+        Err(err) => Err(err),
     }
 }
 
@@ -722,7 +728,7 @@ mod tests {
     use crate::protocol::{
         FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
         GENERIC_ALL, IMAGE_FILE_MACHINE_AMD64, STATUS_FILE_IS_A_DIRECTORY,
-        STATUS_LOCK_NOT_GRANTED, STATUS_NOT_A_DIRECTORY, STATUS_NO_SUCH_FILE,
+        STATUS_FILE_LOCK_CONFLICT, STATUS_NOT_A_DIRECTORY, STATUS_NO_SUCH_FILE,
         STATUS_OBJECT_NAME_COLLISION, STATUS_WAIT_0, SelectOp, SelectOpWait, SelectOpcode,
         TIMEOUT_INFINITE,
     };
@@ -735,6 +741,7 @@ mod tests {
         _ns: Namespace,
         sync: SyncEngine,
         select: SelectEngine,
+        completions: CompletionEngine,
         procs: ProcessTable,
         threads: ThreadTable,
         tokens: TokenStore,
@@ -777,6 +784,7 @@ mod tests {
                 _ns: ns,
                 sync,
                 select: SelectEngine::new(),
+                completions: CompletionEngine::new(),
                 procs,
                 threads,
                 tokens,
@@ -819,6 +827,7 @@ mod tests {
                             &mut self.store,
                             &mut self.sync,
                             &mut self.select,
+                            &mut self.completions,
                         );
                     }
                     other => self.sync.destroy_object(&other),
@@ -854,6 +863,7 @@ mod tests {
                 &mut h.store,
                 &mut h.sync,
                 &mut h.select,
+                &mut h.completions,
                 &mut h.procs,
                 &h.threads,
                 &h.tokens,
@@ -871,6 +881,7 @@ mod tests {
             &mut h.store,
             &mut h.sync,
             &mut h.select,
+            &mut h.completions,
             &mut h.procs,
             &h.threads,
             &h.tokens,
@@ -886,6 +897,7 @@ mod tests {
                 &mut h.store,
                 &mut h.sync,
                 &mut h.select,
+                &mut h.completions,
                 &mut h.procs,
                 &h.threads,
                 &h.tokens,
@@ -905,6 +917,7 @@ mod tests {
             &mut h.store,
             &mut h.sync,
             &mut h.select,
+            &mut h.completions,
             &mut h.procs,
             &h.threads,
             &h.tokens,
@@ -923,6 +936,7 @@ mod tests {
                 &mut h.store,
                 &mut h.sync,
                 &mut h.select,
+                &mut h.completions,
                 &mut h.procs,
                 &h.threads,
                 &h.tokens,
@@ -942,6 +956,7 @@ mod tests {
             &mut h.store,
             &mut h.sync,
             &mut h.select,
+            &mut h.completions,
             &mut h.procs,
             &h.threads,
             &h.tokens,
@@ -959,6 +974,7 @@ mod tests {
                 &mut h.store,
                 &mut h.sync,
                 &mut h.select,
+                &mut h.completions,
                 &mut h.procs,
                 &h.threads,
                 &h.tokens,
@@ -978,6 +994,7 @@ mod tests {
             &mut h.store,
             &mut h.sync,
             &mut h.select,
+            &mut h.completions,
             &mut h.procs,
             &h.threads,
             &h.tokens,
@@ -1021,6 +1038,7 @@ mod tests {
             &mut h.store,
             &mut h.sync,
             &mut h.select,
+            &mut h.completions,
             &mut h.procs,
             &h.threads,
         )
@@ -1036,6 +1054,7 @@ mod tests {
                 &mut h.store,
                 &mut h.sync,
                 &mut h.select,
+                &mut h.completions,
                 &mut h.procs,
                 &h.threads,
             )
@@ -1068,7 +1087,14 @@ mod tests {
         if let Some(removed) = h.store.release(obj)
             && let ObjectKind::File(id) = removed.kind
         {
-            let _ = h.fds.close_fd(id, Some(h.pid), &mut h.store, &mut h.sync, &mut h.select);
+            let _ = h.fds.close_fd(
+                id,
+                Some(h.pid),
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+            );
         }
     }
 
@@ -1089,11 +1115,11 @@ mod tests {
         };
         let fh1 = handle_create_file(
             h.tid, &mk_req, &oa, &mut h.fds, &mut h.store, &mut h.sync, &mut h.select,
-            &mut h.procs, &h.threads, &h.tokens,
+            &mut h.completions, &mut h.procs, &h.threads, &h.tokens,
         ).unwrap();
         let fh2 = handle_create_file(
             h.tid, &mk_req, &oa, &mut h.fds, &mut h.store, &mut h.sync, &mut h.select,
-            &mut h.procs, &h.threads, &h.tokens,
+            &mut h.completions, &mut h.procs, &h.threads, &h.tokens,
         ).unwrap();
 
         let (wh, overlapped, st) = handle_lock_file(
@@ -1133,7 +1159,7 @@ mod tests {
                 &h.threads,
             )
             .unwrap_err(),
-            STATUS_LOCK_NOT_GRANTED
+            STATUS_FILE_LOCK_CONFLICT
         );
 
         let (wh_wait, _, st_wait) = handle_lock_file(

@@ -15,10 +15,9 @@ use crate::protocol::{
     GetHandleFdReply, GetHandleFdRequest, STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW,
     STATUS_CANNOT_DELETE, STATUS_DIRECTORY_NOT_EMPTY, STATUS_FILE_IS_A_DIRECTORY,
     STATUS_FILE_LOCK_CONFLICT, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_DEVICE_REQUEST,
-    STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_LOCK_NOT_GRANTED,
-    STATUS_NOT_A_DIRECTORY, STATUS_NOT_IMPLEMENTED, STATUS_OBJECT_NAME_COLLISION,
-    STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_TYPE_MISMATCH, STATUS_SHARING_VIOLATION,
-    STATUS_SUCCESS, SetCompletionInfoRequest, SetFdCompletionModeRequest, SetFdDispInfoRequest,
+    STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_NOT_A_DIRECTORY,
+    STATUS_NOT_IMPLEMENTED, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID,
+    STATUS_OBJECT_TYPE_MISMATCH, STATUS_PENDING, STATUS_SHARING_VIOLATION, STATUS_SUCCESS, SetCompletionInfoRequest, SetFdCompletionModeRequest, SetFdDispInfoRequest,
     SetFdEofInfoRequest, SetFdNameInfoRequest, errno_to_ntstatus,
 };
 use crate::standalone::completion::{
@@ -165,6 +164,7 @@ struct ClosedFd {
     unix_fd: Option<OwnedFd>,
     disp_flags: u32,
     unix_name: Option<Vec<u8>>,
+    defer_close_for_epoll: bool,
 }
 
 struct InodeEntry {
@@ -224,6 +224,7 @@ pub struct FdCore {
     devices: HashMap<u64, DeviceInfo>,
     locks: Slab<FileLock>,
     pending_epoll_ops: Vec<FdEpollOp>,
+    pending_close_fds: Vec<OwnedFd>,
     max_unix_offset: u64,
 }
 
@@ -378,6 +379,7 @@ fn is_dir_empty(raw_fd: RawFd) -> Result<bool, u32> {
         unsafe { libc::close(dup_fd) };
         return Err(errno_to_ntstatus(err));
     }
+    unsafe { libc::rewinddir(dir) };
     let mut empty = true;
     loop {
         let de = unsafe { libc::readdir(dir) };
@@ -412,20 +414,26 @@ fn unlink_closed_fd(dev: u64, ino: u64, unix_name: &[u8]) {
 }
 
 fn grow_file(raw_fd: RawFd, new_size: u64) -> Result<(), u32> {
-    let off_max = MAX_UNIX_OFFSET_INIT;
-    if new_size > off_max {
+    if new_size > MAX_UNIX_OFFSET_INIT {
         return Err(STATUS_INVALID_PARAMETER);
     }
     let size = new_size as libc::off_t;
-    let zero: u8 = 0;
-    let ret = unsafe { libc::pwrite(raw_fd, (&zero as *const u8).cast(), 1, size) };
-    if ret == -1 {
+    if size > 0 {
+        let zero: u8 = 0;
+        let ret = unsafe { libc::pwrite(raw_fd, (&zero as *const u8).cast(), 1, size - 1) };
+        if ret == -1 {
+            let err = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            return Err(errno_to_ntstatus(err));
+        }
+    }
+    if unsafe { libc::ftruncate(raw_fd, size) } == -1 {
         let err = std::io::Error::last_os_error()
             .raw_os_error()
             .unwrap_or(libc::EIO);
         return Err(errno_to_ntstatus(err));
     }
-    let _ = unsafe { libc::ftruncate(raw_fd, size) };
     Ok(())
 }
 
@@ -450,7 +458,7 @@ fn classify_unix_lock_errno(
     match err {
         libc::EACCES => {
             if probe_getlk() {
-                UnixLockAction::Err(STATUS_LOCK_NOT_GRANTED)
+                UnixLockAction::Err(STATUS_FILE_LOCK_CONFLICT)
             } else {
                 *fs_locks = false;
                 UnixLockAction::Done
@@ -460,7 +468,7 @@ fn classify_unix_lock_errno(
             *fs_locks = false;
             UnixLockAction::Done
         }
-        libc::EAGAIN => UnixLockAction::Err(STATUS_LOCK_NOT_GRANTED),
+        libc::EAGAIN => UnixLockAction::Err(STATUS_FILE_LOCK_CONFLICT),
         libc::EBADF => {
             if *lock_type == libc::F_WRLCK as i16 {
                 *lock_type = libc::F_RDLCK as i16;
@@ -478,6 +486,14 @@ fn classify_unix_lock_errno(
             }
         }
         _ => UnixLockAction::Err(errno_to_ntstatus(err)),
+    }
+}
+
+fn lock_fd_unix_conflict_result(err: u32, wait: bool) -> u32 {
+    if err == STATUS_FILE_LOCK_CONFLICT && wait {
+        STATUS_PENDING
+    } else {
+        err
     }
 }
 
@@ -537,6 +553,7 @@ impl FdCore {
             devices: HashMap::new(),
             locks: Slab::default(),
             pending_epoll_ops: Vec::new(),
+            pending_close_fds: Vec::new(),
             max_unix_offset: MAX_UNIX_OFFSET_INIT,
         }
     }
@@ -1075,8 +1092,17 @@ impl FdCore {
         }
     }
 
+    /// Drains queued epoll operations. Callers must apply every `FdEpollOp::Del`
+    /// via `epoll_ctl(EPOLL_CTL_DEL, ...)` **before** calling [`Self::drain_closed_fds`]
+    /// and dropping the returned `OwnedFd`s.
     pub fn drain_epoll_ops(&mut self) -> Vec<FdEpollOp> {
         std::mem::take(&mut self.pending_epoll_ops)
+    }
+
+    /// Drains `OwnedFd`s deferred by `close_fd` so `FdEpollOp::Del` runs against a
+    /// live descriptor. Call only after applying [`Self::drain_epoll_ops`].
+    pub fn drain_closed_fds(&mut self) -> Vec<OwnedFd> {
+        std::mem::take(&mut self.pending_close_fds)
     }
 
     pub fn owner(&self, fd_id: FdId) -> Option<FdOwner> {
@@ -1175,6 +1201,13 @@ impl FdCore {
         else {
             return;
         };
+        let can_assign = self
+            .fds
+            .get(dst)
+            .is_some_and(|d| d.completion.is_none());
+        if !can_assign {
+            return;
+        }
         if let Some(port_obj) = port_opt {
             store.grab(port_obj);
         }
@@ -1319,8 +1352,15 @@ impl FdCore {
         };
         let mut retained = Vec::new();
         for mut closed in inode.closed.drain(..) {
-            closed.unix_fd = None;
+            if let Some(owned) = closed.unix_fd.take() {
+                if closed.defer_close_for_epoll {
+                    self.pending_close_fds.push(owned);
+                } else {
+                    drop(owned);
+                }
+            }
             if keep_unlinks && (closed.disp_flags & FILE_DISPOSITION_DELETE) != 0 {
+                closed.defer_close_for_epoll = false;
                 retained.push(closed);
             }
         }
@@ -1337,7 +1377,13 @@ impl FdCore {
         }
         if let Some(inode) = self.inodes.remove(&inode_key) {
             for mut closed in inode.closed {
-                closed.unix_fd = None;
+                if let Some(owned) = closed.unix_fd.take() {
+                    if closed.defer_close_for_epoll {
+                        self.pending_close_fds.push(owned);
+                    } else {
+                        drop(owned);
+                    }
+                }
                 if (closed.disp_flags & FILE_DISPOSITION_DELETE) != 0
                     && let Some(ref name) = closed.unix_name
                 {
@@ -1440,7 +1486,7 @@ impl FdCore {
 
         if let Some(lid) = conflicting_lock {
             if !wait {
-                return Err(STATUS_LOCK_NOT_GRANTED);
+                return Err(STATUS_FILE_LOCK_CONFLICT);
             }
             let existing_ev = self.locks.get(lid).and_then(|l| l.event_obj);
             let ev_obj = match existing_ev {
@@ -1461,7 +1507,12 @@ impl FdCore {
         } else {
             libc::F_WRLCK as i16
         };
-        self.set_unix_lock(fd_id, start, end, lock_type)?;
+        if let Err(err) = self.set_unix_lock(fd_id, start, end, lock_type) {
+            // Wine C `server/fd.c:1551-1556` + `dlls/ntdll/unix/file.c:7524-7533`:
+            // on a Unix-level lock conflict with wait=true, return STATUS_PENDING
+            // with handle=0 so the client sleeps briefly and retries without deadlocking.
+            return Err(lock_fd_unix_conflict_result(err, wait));
+        }
 
         let lock_id = self.locks.insert(FileLock {
             id: 0,
@@ -1488,7 +1539,7 @@ impl FdCore {
     #[allow(clippy::too_many_arguments)]
     pub fn unlock_fd(
         &mut self,
-        pid: u32,
+        _pid: u32,
         fd_id: FdId,
         start: u64,
         count: u64,
@@ -1498,14 +1549,16 @@ impl FdCore {
     ) -> Result<Vec<WaitWakeup>, u32> {
         let end = start.wrapping_add(count);
         let fd = self.fds.get(fd_id).ok_or(STATUS_INVALID_HANDLE)?;
+        // Match Wine C `server/fd.c:1566-1575`: match (start, end) on `fd.locks`
+        // regardless of owning PID so duplicated/inherited handles can unlock.
         let lock_id = fd
             .locks
             .iter()
             .copied()
             .find(|&lid| {
-                self.locks.get(lid).is_some_and(|l| {
-                    l.start == start && l.end == end && (pid == 0 || l.pid == pid)
-                })
+                self.locks
+                    .get(lid)
+                    .is_some_and(|l| l.start == start && l.end == end)
             })
             .ok_or(STATUS_FILE_LOCK_CONFLICT)?;
         Ok(self.remove_lock_inner(lock_id, true, store, sync, select))
@@ -1541,7 +1594,9 @@ impl FdCore {
     }
 
     /// Closes `fd_id`, removes its locks, runs delete-on-close unlink on last inode ref,
-    /// and queues `FdEpollOp::Del` **before** dropping the `OwnedFd`.
+    /// destroys any last-ref `IoCompletion` port, and queues `FdEpollOp::Del` while
+    /// keeping the `OwnedFd` alive in `pending_close_fds` until [`Self::drain_closed_fds`].
+    #[allow(clippy::too_many_arguments)]
     pub fn close_fd(
         &mut self,
         fd_id: FdId,
@@ -1549,12 +1604,14 @@ impl FdCore {
         store: &mut ObjectStore,
         sync: &mut SyncEngine,
         select: &mut SelectEngine,
+        completions: &mut CompletionEngine,
     ) -> Vec<WaitWakeup> {
         let Some(mut fd) = self.fds.remove(fd_id) else {
             return Vec::new();
         };
 
-        // Emit EPOLL_CTL_DEL while `unix_fd` is still open.
+        // Queue EPOLL_CTL_DEL while `unix_fd` is still open and defer dropping `OwnedFd`.
+        let mut defer_close_for_epoll = false;
         if fd.poll_events.take().is_some()
             && let Some(ref owned) = fd.unix_fd
         {
@@ -1562,10 +1619,15 @@ impl FdCore {
                 fd_id,
                 unix_fd: owned.as_raw_fd(),
             });
+            defer_close_for_epoll = true;
         }
 
-        if let Some(port_obj) = fd.completion.take() {
-            let _ = store.release(port_obj);
+        if let Some(port_obj) = fd.completion.take()
+            && let Some(removed) = store.release(port_obj)
+            && let ObjectKind::IoCompletion(port_idx) = removed.kind
+        {
+            select.clear_object_signaled(port_obj);
+            completions.destroy_completion_object(port_idx, sync);
         }
 
         // Remove all byte-range locks held on this FD (matching `server/fd.c:remove_fd_locks`).
@@ -1650,12 +1712,25 @@ impl FdCore {
                         unix_fd: fd.unix_fd.take(),
                         disp_flags: fd.disp_flags,
                         unix_name: fd.unix_name.take(),
+                        defer_close_for_epoll,
                     });
                 } else if delete && posix_unlink {
-                    drop(fd.unix_fd.take());
+                    if let Some(owned) = fd.unix_fd.take() {
+                        if defer_close_for_epoll {
+                            self.pending_close_fds.push(owned);
+                        } else {
+                            drop(owned);
+                        }
+                    }
                     unlink_now = true;
                 } else if delete {
-                    drop(fd.unix_fd.take());
+                    if let Some(owned) = fd.unix_fd.take() {
+                        if defer_close_for_epoll {
+                            self.pending_close_fds.push(owned);
+                        } else {
+                            drop(owned);
+                        }
+                    }
                     let already_pending = inode
                         .closed
                         .iter()
@@ -1665,18 +1740,27 @@ impl FdCore {
                             unix_fd: None,
                             disp_flags: fd.disp_flags,
                             unix_name: fd.unix_name.take(),
+                            defer_close_for_epoll: false,
                         });
                     }
-                } else {
-                    drop(fd.unix_fd.take());
+                } else if let Some(owned) = fd.unix_fd.take() {
+                    if defer_close_for_epoll {
+                        self.pending_close_fds.push(owned);
+                    } else {
+                        drop(owned);
+                    }
                 }
             }
             if unlink_now && let Some(ref name) = fd.unix_name {
                 unlink_closed_fd(key.dev, key.ino, name);
             }
             self.maybe_destroy_inode(key);
-        } else {
-            drop(fd.unix_fd.take());
+        } else if let Some(owned) = fd.unix_fd.take() {
+            if defer_close_for_epoll {
+                self.pending_close_fds.push(owned);
+            } else {
+                drop(owned);
+            }
         }
 
         wakeups
@@ -1874,7 +1958,7 @@ impl FdCore {
                     _ => (FILE_CASE_PRESERVED_NAMES | FILE_PERSISTENT_ACLS, 255, "NTFS"),
                 };
                 let name_bytes = encode_utf16_ascii(fs_name);
-                let copy_len = name_bytes.len().min(max_reply - 12);
+                let copy_len = name_bytes.len().min((max_reply - 12) & !1);
                 let mut out = Vec::with_capacity(12 + copy_len);
                 out.extend_from_slice(&attrs.to_le_bytes());
                 out.extend_from_slice(&max_comp.to_le_bytes());
@@ -1894,6 +1978,9 @@ impl FdCore {
         store: &mut ObjectStore,
         sync: &SyncEngine,
     ) -> Result<(), u32> {
+        if self.fds.get(fd_id).is_none() {
+            return Err(STATUS_INVALID_HANDLE);
+        }
         if !self.is_overlapped(fd_id) {
             return Err(STATUS_INVALID_PARAMETER);
         }
@@ -2403,13 +2490,15 @@ mod tests {
 
     struct TestEnv {
         store: ObjectStore,
+        ns: Namespace,
         sync: SyncEngine,
         select: SelectEngine,
+        completions: CompletionEngine,
         procs: ProcessTable,
-        _threads: ThreadTable,
+        threads: ThreadTable,
         fds: FdCore,
         pid: u32,
-        _tid1: u32,
+        tid1: u32,
         tid2: u32,
     }
 
@@ -2417,7 +2506,7 @@ mod tests {
         fn new() -> Self {
             let reg = Registry::new_empty();
             let mut store = ObjectStore::new();
-            let _ns = Namespace::init(&mut store, &reg);
+            let ns = Namespace::init(&mut store, &reg);
             let mut sync = SyncEngine::detect(0, true, true);
             assert_eq!(sync.tier(), SyncTier::ServerOnly);
             let mut tokens = TokenStore::new();
@@ -2456,13 +2545,15 @@ mod tests {
                 .unwrap();
             Self {
                 store,
+                ns,
                 sync,
                 select: SelectEngine::new(),
+                completions: CompletionEngine::new(),
                 procs,
-                _threads: threads,
+                threads,
                 fds: FdCore::new(),
                 pid,
-                _tid1: tid1,
+                tid1,
                 tid2,
             }
         }
@@ -2537,18 +2628,41 @@ mod tests {
         env.fds
             .set_fd_disp_info(fd1, FILE_DISPOSITION_DELETE)
             .unwrap();
-        let _ = env
-            .fds
-            .close_fd(fd1, Some(env.pid), &mut env.store, &mut env.sync, &mut env.select);
+        let raw_fd1 = env.fds.get_unix_fd(fd1).unwrap();
+        let _ = env.fds.close_fd(
+            fd1,
+            Some(env.pid),
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.completions,
+        );
         let ops_del = env.fds.drain_epoll_ops();
         assert_eq!(ops_del.len(), 1);
-        assert!(matches!(ops_del[0], FdEpollOp::Del { fd_id, .. } if fd_id == fd1));
+        match ops_del[0] {
+            FdEpollOp::Del { fd_id, unix_fd } => {
+                assert_eq!(fd_id, fd1);
+                assert_eq!(unix_fd, raw_fd1);
+                // Descriptor must remain open until caller finishes EPOLL_CTL_DEL and drains.
+                assert_ne!(unsafe { libc::fcntl(unix_fd, libc::F_GETFD) }, -1);
+            }
+            other => panic!("expected FdEpollOp::Del, got {other:?}"),
+        }
+        let deferred = env.fds.drain_closed_fds();
+        assert_eq!(deferred.len(), 1);
+        drop(deferred);
+        assert_eq!(unsafe { libc::fcntl(raw_fd1, libc::F_GETFD) }, -1);
         // File stays until last inode ref closes.
         assert!(path.exists());
 
-        let _ = env
-            .fds
-            .close_fd(fd2, Some(env.pid), &mut env.store, &mut env.sync, &mut env.select);
+        let _ = env.fds.close_fd(
+            fd2,
+            Some(env.pid),
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.completions,
+        );
         assert!(!path.exists());
     }
 
@@ -2579,12 +2693,12 @@ mod tests {
             None
         );
 
-        // Overlapping shared lock [20, 40) on fd2 fails with STATUS_LOCK_NOT_GRANTED.
+        // Overlapping shared lock [20, 40) on fd2 fails with STATUS_FILE_LOCK_CONFLICT (Wine C parity).
         assert_eq!(
             env.fds
                 .lock_fd(env.pid, fd2, 20, 20, true, false, &mut env.store, &mut env.sync)
                 .unwrap_err(),
-            STATUS_LOCK_NOT_GRANTED
+            STATUS_FILE_LOCK_CONFLICT
         );
 
         // Blocking wait returns waitable event signaled when fd1 unlocks.
@@ -2661,7 +2775,19 @@ mod tests {
             env.fds
                 .lock_fd(env.pid, fd2, 0, 16, false, false, &mut env.store, &mut env.sync)
                 .unwrap_err(),
-            STATUS_LOCK_NOT_GRANTED
+            STATUS_FILE_LOCK_CONFLICT
+        );
+        // Duplicated/inherited handle from another PID can unlock on the same fd_id.
+        let pid_dup = pid_other + 4;
+        let _ = env
+            .fds
+            .unlock_fd(pid_dup, fd1, 0, 16, &mut env.store, &mut env.sync, &mut env.select)
+            .unwrap();
+        assert_eq!(
+            env.fds
+                .lock_fd(pid_other, fd1, 0, 16, false, false, &mut env.store, &mut env.sync)
+                .unwrap(),
+            None
         );
         let _ = env
             .fds
@@ -2672,6 +2798,35 @@ mod tests {
                 .unwrap(),
             None
         );
+
+        // Unix lock conflict maps to STATUS_PENDING when wait=true and STATUS_FILE_LOCK_CONFLICT otherwise.
+        assert_eq!(
+            lock_fd_unix_conflict_result(STATUS_FILE_LOCK_CONFLICT, true),
+            STATUS_PENDING
+        );
+        assert_eq!(
+            lock_fd_unix_conflict_result(STATUS_FILE_LOCK_CONFLICT, false),
+            STATUS_FILE_LOCK_CONFLICT
+        );
+        assert_eq!(
+            lock_fd_unix_conflict_result(STATUS_ACCESS_DENIED, true),
+            STATUS_ACCESS_DENIED
+        );
+
+        // Verify EAGAIN and EACCES (with active flock) map to STATUS_FILE_LOCK_CONFLICT.
+        {
+            let mut fs_locks = true;
+            let mut lock_type = libc::F_WRLCK as i16;
+            let mut max_off = MAX_UNIX_OFFSET_INIT;
+            assert_eq!(
+                classify_unix_lock_errno(libc::EAGAIN, &mut fs_locks, &mut lock_type, &mut max_off, || false),
+                UnixLockAction::Err(STATUS_FILE_LOCK_CONFLICT)
+            );
+            assert_eq!(
+                classify_unix_lock_errno(libc::EACCES, &mut fs_locks, &mut lock_type, &mut max_off, || true),
+                UnixLockAction::Err(STATUS_FILE_LOCK_CONFLICT)
+            );
+        }
 
         // Verify ENOLCK / EOPNOTSUPP / ENOSYS are non-fatal and disable fs_locks.
         for errno in [libc::ENOLCK, libc::EOPNOTSUPP, libc::ENOSYS] {
@@ -2689,12 +2844,22 @@ mod tests {
             assert!(!fs_locks);
         }
 
-        let _ = env
-            .fds
-            .close_fd(fd1, Some(env.pid), &mut env.store, &mut env.sync, &mut env.select);
-        let _ = env
-            .fds
-            .close_fd(fd2, Some(env.pid), &mut env.store, &mut env.sync, &mut env.select);
+        let _ = env.fds.close_fd(
+            fd1,
+            Some(env.pid),
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.completions,
+        );
+        let _ = env.fds.close_fd(
+            fd2,
+            Some(env.pid),
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.completions,
+        );
     }
 
     #[test]
@@ -2769,10 +2934,23 @@ mod tests {
         assert!(max_comp >= 221);
         assert_eq!(attr_buf.len(), 12 + fs_name_len);
         assert!(fs_name_len > 0);
-
-        let _ = env
+        // Odd max_reply clamps FileSystemNameLength to an even UTF-16 byte boundary.
+        let attr_odd = env
             .fds
-            .close_fd(fd, Some(env.pid), &mut env.store, &mut env.sync, &mut env.select);
+            .get_volume_info(fd, FILE_FS_ATTRIBUTE_INFORMATION_CLASS, 17)
+            .unwrap();
+        let odd_len = u32::from_le_bytes(attr_odd[8..12].try_into().unwrap()) as usize;
+        assert_eq!(odd_len % 2, 0);
+        assert_eq!(odd_len, 4);
+
+        let _ = env.fds.close_fd(
+            fd,
+            Some(env.pid),
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.completions,
+        );
     }
 
     #[test]
@@ -2820,8 +2998,147 @@ mod tests {
         assert_eq!(n, 7);
         assert_eq!(&buf, b"payload");
 
-        let _ = env
+        let _ = env.fds.close_fd(
+            fd,
+            Some(env.pid),
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.completions,
+        );
+    }
+
+    #[test]
+    fn close_fd_destroys_last_completion_port_ref_and_copy_completion_guards_refs() {
+        let mut env = TestEnv::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("iocp.bin");
+        fs::write(&path, b"abc").unwrap();
+
+        let (port_handle, _) = env
+            .completions
+            .create_completion(
+                &mut env.store,
+                &env.ns,
+                &mut env.procs,
+                &env.threads,
+                &mut env.sync,
+                env.tid1,
+                crate::standalone::completion::IO_COMPLETION_ALL_ACCESS,
+                0,
+                &[],
+            )
+            .unwrap();
+        let port_obj = env
+            .procs
+            .get(env.pid)
+            .unwrap()
+            .handles
+            .get(port_handle)
+            .unwrap()
+            .obj;
+
+        // Invalid fd_id returns STATUS_INVALID_HANDLE before overlapped check.
+        assert_eq!(
+            env.fds
+                .set_completion_info(999, port_obj, 0x11, &mut env.store, &env.sync)
+                .unwrap_err(),
+            STATUS_INVALID_HANDLE
+        );
+
+        let fd1 = env
             .fds
-            .close_fd(fd, Some(env.pid), &mut env.store, &mut env.sync, &mut env.select);
+            .open_unix_fd(
+                None,
+                &path,
+                ascii_to_utf16("\\??\\C:\\iocp.bin"),
+                0,
+                0o644,
+                FILE_READ_DATA,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                0,
+                FdOwner::RegularFile,
+                &mut env.sync,
+            )
+            .unwrap();
+        let fd2 = env
+            .fds
+            .open_unix_fd(
+                None,
+                &path,
+                ascii_to_utf16("\\??\\C:\\iocp.bin"),
+                0,
+                0o644,
+                FILE_READ_DATA,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                0,
+                FdOwner::RegularFile,
+                &mut env.sync,
+            )
+            .unwrap();
+
+        env.fds
+            .set_completion_info(fd1, port_obj, 0xaa, &mut env.store, &env.sync)
+            .unwrap();
+        let refs_after_attach = env.store.get(port_obj).unwrap().ref_count;
+        assert_eq!(refs_after_attach, 2);
+
+        // copy_completion to invalid dst or already-bound dst must not leak a ref.
+        env.fds.copy_completion(fd1, 999, &mut env.store);
+        assert_eq!(env.store.get(port_obj).unwrap().ref_count, refs_after_attach);
+        env.fds.copy_completion(fd1, fd1, &mut env.store);
+        assert_eq!(env.store.get(port_obj).unwrap().ref_count, refs_after_attach);
+
+        // copy_completion to empty fd2 grabs exactly one ref.
+        env.fds.copy_completion(fd1, fd2, &mut env.store);
+        assert_eq!(env.store.get(port_obj).unwrap().ref_count, refs_after_attach + 1);
+        // Second copy_completion onto already-bound fd2 does not grab again.
+        env.fds.copy_completion(fd1, fd2, &mut env.store);
+        assert_eq!(env.store.get(port_obj).unwrap().ref_count, refs_after_attach + 1);
+
+        // Close port handle and fd2; fd1 still holds final ref.
+        let closed = env
+            .procs
+            .get_mut(env.pid)
+            .unwrap()
+            .handles
+            .close(port_handle)
+            .unwrap();
+        assert!(env.store.release_from_handle(closed).is_none());
+        let _ = env.fds.close_fd(
+            fd2,
+            Some(env.pid),
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.completions,
+        );
+        assert_eq!(env.store.get(port_obj).unwrap().ref_count, 1);
+
+        // Post a packet so SelectEngine marks port_obj externally signaled, then close fd1.
+        let _ = env.completions.add_completion_to_obj(
+            port_obj,
+            crate::standalone::completion::CompletionPacket::default(),
+            &env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.threads,
+        );
+        assert!(env.select.is_external_signaled(port_obj));
+
+        let _ = env.fds.close_fd(
+            fd1,
+            Some(env.pid),
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.completions,
+        );
+        assert!(env.store.get(port_obj).is_none());
+        assert!(!env.select.is_external_signaled(port_obj));
+        assert_eq!(
+            env.store.type_info(ObjectTypeId::IoCompletion).obj_count,
+            0
+        );
     }
 }

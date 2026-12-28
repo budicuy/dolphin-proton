@@ -8,8 +8,9 @@ use crate::protocol::{
     D3dkmtObjectUpdateRequest, D3dkmtShareObjectsReply, D3dkmtShareObjectsRequest,
     GENERIC_ALL, GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE, HANDLE_FLAG_INHERIT,
     OBJ_CASE_INSENSITIVE, OBJ_INHERIT, STANDARD_RIGHTS_ALL, STATUS_ABANDONED,
-    STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_NO_MEMORY, STATUS_OBJECT_TYPE_MISMATCH,
-    STATUS_PENDING, STATUS_SUCCESS, SYNCHRONIZE, parse_object_attributes,
+    STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_NO_MEMORY, STATUS_OBJECT_NAME_EXISTS,
+    STATUS_OBJECT_TYPE_MISMATCH, STATUS_PENDING, STATUS_SUCCESS, SYNCHRONIZE,
+    parse_object_attributes,
 };
 use crate::standalone::completion::CompletionEngine;
 use crate::standalone::fd::{FD_TYPE_INVALID, FdCore, FdId, FdOwner};
@@ -144,6 +145,7 @@ pub struct D3dkmtEngine {
     global_table: Vec<Option<GlobalSlot>>,
     next_scan: usize,
     thread_mutexes: HashMap<u32, Vec<usize>>,
+    pending_close_fd_ids: Vec<FdId>,
 }
 
 impl Default for D3dkmtEngine {
@@ -162,7 +164,27 @@ impl D3dkmtEngine {
             global_table: Vec::new(),
             next_scan: 0,
             thread_mutexes: HashMap::new(),
+            pending_close_fd_ids: Vec::new(),
         }
+    }
+
+    pub fn drain_orphaned_fds(&mut self) -> Vec<FdId> {
+        std::mem::take(&mut self.pending_close_fd_ids)
+    }
+
+    pub fn close_orphaned_fds(
+        &mut self,
+        store: &mut ObjectStore,
+        fds: &mut FdCore,
+        sync: &mut SyncEngine,
+        select: &mut SelectEngine,
+        completions: &mut CompletionEngine,
+    ) -> Vec<WaitWakeup> {
+        let mut wakeups = Vec::new();
+        for fd_id in self.drain_orphaned_fds() {
+            wakeups.extend(fds.close_fd(fd_id, None, store, sync, select, completions));
+        }
+        wakeups
     }
 
     fn alloc_global_handle(
@@ -561,6 +583,8 @@ impl D3dkmtEngine {
         ))
     }
 
+    /// Returns `Ok((status, reply))` where `status` is `STATUS_SUCCESS` or
+    /// `STATUS_OBJECT_NAME_EXISTS` (when `OBJ_OPENIF` matched an existing object).
     #[allow(clippy::too_many_arguments)]
     pub fn d3dkmt_share_objects(
         &mut self,
@@ -571,9 +595,9 @@ impl D3dkmtEngine {
         threads: &ThreadTable,
         store: &mut ObjectStore,
         ns: &Namespace,
-    ) -> Result<D3dkmtShareObjectsReply, u32> {
+    ) -> Result<(u32, D3dkmtShareObjectsReply), u32> {
         let cur_pid = threads.get(cur_tid).map(|t| t.pid).ok_or(STATUS_INVALID_HANDLE)?;
-        let (attr, sd, name_bytes, _) = parse_object_attributes(obj_attr_data)?;
+        let (attr, _sd, name_bytes, _) = parse_object_attributes(obj_attr_data)?;
         let name = decode_utf16_bytes(name_bytes);
         let attributes = attr.attributes | OBJ_CASE_INSENSITIVE;
 
@@ -625,10 +649,13 @@ impl D3dkmtEngine {
                         req.access,
                         HANDLE_FLAG_INHERIT,
                     )?;
-                    return Ok(D3dkmtShareObjectsReply {
-                        handle,
-                        ..Default::default()
-                    });
+                    return Ok((
+                        STATUS_OBJECT_NAME_EXISTS,
+                        D3dkmtShareObjectsReply {
+                            handle,
+                            ..Default::default()
+                        },
+                    ));
                 }
                 NamedSlot::New {
                     parent_dir,
@@ -651,7 +678,7 @@ impl D3dkmtEngine {
                         ObjectKind::D3dkmtSharedResource(idx),
                         ObjectTypeId::Type,
                         false,
-                        sd.to_vec(),
+                        Vec::new(),
                     );
                     if let Err(err) = ns.insert_named(store, parent_dir, leaf, obj, case_insensitive)
                     {
@@ -685,7 +712,7 @@ impl D3dkmtEngine {
                         ObjectKind::D3dkmtSharedResource(idx),
                         ObjectTypeId::Type,
                         false,
-                        sd.to_vec(),
+                        Vec::new(),
                     )
                 }
             }
@@ -708,10 +735,13 @@ impl D3dkmtEngine {
                         req.access,
                         HANDLE_FLAG_INHERIT,
                     )?;
-                    return Ok(D3dkmtShareObjectsReply {
-                        handle,
-                        ..Default::default()
-                    });
+                    return Ok((
+                        STATUS_OBJECT_NAME_EXISTS,
+                        D3dkmtShareObjectsReply {
+                            handle,
+                            ..Default::default()
+                        },
+                    ));
                 }
                 NamedSlot::New {
                     parent_dir,
@@ -724,7 +754,7 @@ impl D3dkmtEngine {
                         ObjectKind::D3dkmtSharedSync(idx),
                         ObjectTypeId::Type,
                         false,
-                        sd.to_vec(),
+                        Vec::new(),
                     );
                     if let Err(err) = ns.insert_named(store, parent_dir, leaf, obj, case_insensitive)
                     {
@@ -742,7 +772,7 @@ impl D3dkmtEngine {
                         ObjectKind::D3dkmtSharedSync(idx),
                         ObjectTypeId::Type,
                         false,
-                        sd.to_vec(),
+                        Vec::new(),
                     )
                 }
             }
@@ -769,10 +799,13 @@ impl D3dkmtEngine {
         };
         let _ = store.release(shared_obj);
 
-        Ok(D3dkmtShareObjectsReply {
-            handle,
-            ..Default::default()
-        })
+        Ok((
+            STATUS_SUCCESS,
+            D3dkmtShareObjectsReply {
+                handle,
+                ..Default::default()
+            },
+        ))
     }
 
     fn drop_shared_refs(&mut self, kind: &ObjectKind, store: &mut ObjectStore) {
@@ -989,6 +1022,9 @@ impl D3dkmtEngine {
                 }
             }
             self.free_global_handle(mtx.global);
+            if let Some(fd_id) = mtx.fd_id {
+                self.pending_close_fd_ids.push(fd_id);
+            }
         }
         wakeups
     }
@@ -1515,7 +1551,7 @@ mod tests {
 
         // Share resource + mutex + sync as DxgkSharedResource.
         let res_attr = encode_obj_attr(0, OBJ_CASE_INSENSITIVE, r"\BaseNamedObjects\SharedRes1");
-        let shared_res = h
+        let (st_sres, shared_res) = h
             .d3dkmt
             .d3dkmt_share_objects(
                 &D3dkmtShareObjectsRequest {
@@ -1533,9 +1569,11 @@ mod tests {
                 &h.ns,
             )
             .expect("share resource");
+        assert_eq!(st_sres, STATUS_SUCCESS);
         let (sres_obj, _) =
             resolve_handle(&h.procs, &h.threads, h.tid1, shared_res.handle).unwrap();
         let sres_hdr = h.store.get(sres_obj).unwrap();
+        assert!(sres_hdr.sd.is_empty());
         assert!(matches!(sres_hdr.kind, ObjectKind::D3dkmtSharedResource(_)));
         assert_eq!(
             object_type_descriptor(&sres_hdr.kind, sres_hdr.type_id).0,
@@ -1544,7 +1582,7 @@ mod tests {
 
         // Share sync alone as DxgkSharedSyncObject.
         let sync_attr = encode_obj_attr(0, OBJ_CASE_INSENSITIVE, r"\BaseNamedObjects\SharedSync1");
-        let shared_sync = h
+        let (st_ssync, shared_sync) = h
             .d3dkmt
             .d3dkmt_share_objects(
                 &D3dkmtShareObjectsRequest {
@@ -1562,6 +1600,7 @@ mod tests {
                 &h.ns,
             )
             .expect("share sync");
+        assert_eq!(st_ssync, STATUS_SUCCESS);
         let (ssync_obj, _) =
             resolve_handle(&h.procs, &h.threads, h.tid1, shared_sync.handle).unwrap();
         let ssync_hdr = h.store.get(ssync_obj).unwrap();
@@ -1834,5 +1873,169 @@ mod tests {
             &mut h.select,
         );
         assert_eq!(rel_ab.unwrap_err(), STATUS_ABANDONED);
+    }
+
+    #[test]
+    fn d3dkmt_mutex_last_ref_release_closes_attached_fd_and_share_openif() {
+        let mut h = Harness::new();
+        let mut completions = CompletionEngine::new();
+
+        // 1. Mutex created with attached unix_fd; grab via acquire, close NT handle, then release.
+        let client_fd = 77;
+        h.procs
+            .get_mut(h.pid)
+            .unwrap()
+            .push_pending_fd(client_fd, make_pipe_fd());
+        let mtx = h
+            .d3dkmt
+            .d3dkmt_object_create(
+                &D3dkmtObjectCreateRequest {
+                    r#type: D3DKMT_MUTEX,
+                    fd: client_fd,
+                    value: 0,
+                    ..Default::default()
+                },
+                b"kmtx-fd",
+                h.tid1,
+                &mut h.procs,
+                &h.threads,
+                &mut h.store,
+                &mut h.fds,
+                &mut h.sync,
+            )
+            .expect("create mutex with fd");
+
+        let (mtx_obj, _) = resolve_handle(&h.procs, &h.threads, h.tid1, mtx.handle).unwrap();
+        let mtx_fd_id = match h.store.get(mtx_obj).unwrap().kind {
+            ObjectKind::D3dkmtMutex(idx) => h.d3dkmt.mutexes.get(idx).unwrap().fd_id.unwrap(),
+            _ => unreachable!(),
+        };
+        assert!(h.fds.get_unix_fd(mtx_fd_id).is_some());
+
+        // Acquire holds a kernel ref (`mutex_grab`).
+        let (st_acq, _) = h.d3dkmt.d3dkmt_mutex_acquire(
+            &D3dkmtMutexAcquireRequest {
+                mutex: mtx.global,
+                key_value: 0,
+                wait_handle: 0,
+                wait_status: 0,
+                ..Default::default()
+            },
+            h.tid1,
+            &mut h.procs,
+            &h.threads,
+            &mut h.store,
+            &mut h.sync,
+        );
+        assert_eq!(st_acq, STATUS_SUCCESS);
+
+        // Close handle — mutex stays alive solely because of `mutex_grab`.
+        let closed_obj = h.procs.get_mut(h.pid).unwrap().handles.close(mtx.handle).unwrap();
+        assert!(h.store.release_from_handle(closed_obj).is_none());
+
+        // Release drops the last ref -> queues mtx.fd_id for deferred close in FdCore.
+        let _ = h
+            .d3dkmt
+            .d3dkmt_mutex_release(
+                &D3dkmtMutexReleaseRequest {
+                    mutex: mtx.global,
+                    abandon: 0,
+                    key_value: 0,
+                    fence_value: 0,
+                    ..Default::default()
+                },
+                h.tid1,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+            )
+            .expect("release last ref");
+        assert!(h.fds.get_unix_fd(mtx_fd_id).is_some());
+        let _ = h.d3dkmt.close_orphaned_fds(
+            &mut h.store,
+            &mut h.fds,
+            &mut h.sync,
+            &mut h.select,
+            &mut completions,
+        );
+        assert!(h.fds.get_unix_fd(mtx_fd_id).is_none());
+
+        // 2. d3dkmt_share_objects preserves empty SD and STATUS_OBJECT_NAME_EXISTS on OBJ_OPENIF.
+        let sync_reply = h
+            .d3dkmt
+            .d3dkmt_object_create(
+                &D3dkmtObjectCreateRequest {
+                    r#type: D3DKMT_SYNC,
+                    fd: -1,
+                    value: 0,
+                    ..Default::default()
+                },
+                b"s",
+                h.tid1,
+                &mut h.procs,
+                &h.threads,
+                &mut h.store,
+                &mut h.fds,
+                &mut h.sync,
+            )
+            .expect("create sync");
+
+        const OBJ_OPENIF: u32 = 0x0000_0080;
+        let mut sd_attr = Vec::new();
+        let name_u16 = ascii_to_utf16(r"\BaseNamedObjects\SharedSyncOpenIf");
+        let dummy_sd = [1u8, 0, 4, 128, 0, 0, 0, 0];
+        sd_attr.extend_from_slice(&0u32.to_ne_bytes());
+        sd_attr.extend_from_slice(&(OBJ_CASE_INSENSITIVE | OBJ_OPENIF).to_ne_bytes());
+        sd_attr.extend_from_slice(&(dummy_sd.len() as u32).to_ne_bytes());
+        sd_attr.extend_from_slice(&((name_u16.len() * 2) as u32).to_ne_bytes());
+        sd_attr.extend_from_slice(&dummy_sd);
+        for ch in name_u16 {
+            sd_attr.extend_from_slice(&ch.to_ne_bytes());
+        }
+        while sd_attr.len() % 4 != 0 {
+            sd_attr.push(0);
+        }
+
+        let (st_first, rep_first) = h
+            .d3dkmt
+            .d3dkmt_share_objects(
+                &D3dkmtShareObjectsRequest {
+                    sync: sync_reply.global,
+                    access: 0x001F_0003,
+                    ..Default::default()
+                },
+                &sd_attr,
+                h.tid1,
+                &mut h.procs,
+                &h.threads,
+                &mut h.store,
+                &h.ns,
+            )
+            .expect("create shared sync with dummy sd");
+        assert_eq!(st_first, STATUS_SUCCESS);
+        let (shared_obj, _) =
+            resolve_handle(&h.procs, &h.threads, h.tid1, rep_first.handle).unwrap();
+        assert!(h.store.get(shared_obj).unwrap().sd.is_empty());
+
+        let (st_second, rep_second) = h
+            .d3dkmt
+            .d3dkmt_share_objects(
+                &D3dkmtShareObjectsRequest {
+                    sync: sync_reply.global,
+                    access: 0x001F_0003,
+                    ..Default::default()
+                },
+                &sd_attr,
+                h.tid1,
+                &mut h.procs,
+                &h.threads,
+                &mut h.store,
+                &h.ns,
+            )
+            .expect("open existing shared sync via OBJ_OPENIF");
+        assert_eq!(st_second, STATUS_OBJECT_NAME_EXISTS);
+        let (shared_obj2, _) =
+            resolve_handle(&h.procs, &h.threads, h.tid1, rep_second.handle).unwrap();
+        assert_eq!(shared_obj2, shared_obj);
     }
 }

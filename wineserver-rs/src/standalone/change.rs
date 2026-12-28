@@ -145,6 +145,12 @@ fn c_name_bytes(raw: &[u8]) -> &[u8] {
     }
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum ChangeEpollOp {
+    Add { fd: RawFd },
+    Del { fd: RawFd },
+}
+
 /// Standalone `inotify`-backed directory change notification and client directory cache
 /// broker matching Wine C v932 `server/change.c`.
 ///
@@ -152,6 +158,8 @@ fn c_name_bytes(raw: &[u8]) -> &[u8] {
 /// `ENOSPC`/`EACCES`/`EOPNOTSUPP` (or other OS errors).
 pub struct ChangeEngine {
     inotify_fd: Option<OwnedFd>,
+    pending_epoll_ops: Vec<ChangeEpollOp>,
+    pending_close_fds: Vec<OwnedFd>,
     dirs: HashMap<ObjectId, DirState>,
     watching_dirs: HashSet<ObjectId>,
     inodes: Slab<Inode>,
@@ -170,6 +178,8 @@ impl ChangeEngine {
     pub fn new() -> Self {
         Self {
             inotify_fd: None,
+            pending_epoll_ops: Vec::new(),
+            pending_close_fds: Vec::new(),
             dirs: HashMap::new(),
             watching_dirs: HashSet::new(),
             inodes: Slab::default(),
@@ -183,6 +193,14 @@ impl ChangeEngine {
         self.inotify_fd.as_ref().map(AsRawFd::as_raw_fd)
     }
 
+    pub fn drain_epoll_ops(&mut self) -> Vec<ChangeEpollOp> {
+        std::mem::take(&mut self.pending_epoll_ops)
+    }
+
+    pub fn drain_closed_fds(&mut self) -> Vec<OwnedFd> {
+        std::mem::take(&mut self.pending_close_fds)
+    }
+
     fn init_inotify(&mut self) -> bool {
         if self.inotify_fd.is_some() {
             return true;
@@ -192,6 +210,7 @@ impl ChangeEngine {
             return false;
         }
         self.inotify_fd = Some(unsafe { OwnedFd::from_raw_fd(raw) });
+        self.pending_epoll_ops.push(ChangeEpollOp::Add { fd: raw });
         true
     }
 
@@ -592,9 +611,17 @@ impl ChangeEngine {
             }
             self.free_inode(inode_idx);
         }
-        if self.watching_dirs.is_empty() && self.inotify_fd.is_some() {
-            self.inotify_fd = None;
-            self.inode_by_wd.clear();
+        if self.watching_dirs.is_empty()
+            && let Some(owned) = self.inotify_fd.take()
+        {
+            let raw = owned.as_raw_fd();
+            self.pending_epoll_ops.push(ChangeEpollOp::Del { fd: raw });
+            self.pending_close_fds.push(owned);
+            for (_, inode_idx) in self.inode_by_wd.drain() {
+                if let Some(inode) = self.inodes.get_mut(inode_idx) {
+                    inode.wd = None;
+                }
+            }
         }
         wakeups
     }
@@ -1293,7 +1320,107 @@ mod tests {
         );
         assert_eq!(empty.unwrap_err(), STATUS_NO_DATA_DETECTED);
 
-        // Cleanup closes inotify_fd when last watching dir is unregistered.
+        let ifd_before = change.inotify_raw_fd().expect("inotify_fd active");
+        assert_eq!(
+            change.drain_epoll_ops(),
+            vec![ChangeEpollOp::Add { fd: ifd_before }]
+        );
+
+        // Cache entry release on last handle close (`InUse -> Released`) + reuse via free list.
+        let _ = procs.get_mut(pid2).unwrap().handles.close(h2).unwrap();
+        let _ = store.release_from_handle(dir_obj);
+        assert_eq!(store.get(dir_obj).unwrap().handle_count, 1);
+        change.on_dir_handle_close(dir_obj, &store);
+        let _ = procs.get_mut(pid1).unwrap().handles.close(h1).unwrap();
+        let _ = store.release_from_handle(dir_obj);
+
+        let raw_dir_fd2 = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(raw_dir_fd2 >= 0);
+        let fd_id2 = fds.create_anonymous_fd(
+            unsafe { OwnedFd::from_raw_fd(raw_dir_fd2) },
+            FdOwner::Directory(0),
+            0,
+            true,
+            &mut sync,
+        );
+        fds.set_owner(fd_id2, FdOwner::Directory(fd_id2));
+        let dir_obj2 =
+            store.insert(ObjectKind::Dir(fd_id2), ObjectTypeId::File, false, Vec::new());
+        change.register_dir_obj(dir_obj2, fd_id2, &fds);
+        let h3 = procs
+            .get_mut(pid1)
+            .unwrap()
+            .handles
+            .alloc(dir_obj2, 0x001F_01FF, 0)
+            .unwrap();
+        store.grab_for_handle(dir_obj2);
+        let _ = store.release(dir_obj2);
+
+        let (st_reused, rep_reused, free_bytes) = change.handle_get_directory_cache_entry(
+            &GetDirectoryCacheEntryRequest {
+                handle: h3,
+                ..Default::default()
+            },
+            64,
+            tid1,
+            &procs,
+            &threads,
+            &store,
+        );
+        assert_eq!(st_reused, STATUS_SUCCESS);
+        // The released entry 0 is reported in `free_bytes` (`server/change.c:1147`);
+        // entry 1 is allocated first because `get_free_dir_cache_entries` runs after alloc.
+        assert_eq!(rep_reused.entry, 1);
+        assert_eq!(free_bytes, 0i32.to_ne_bytes().to_vec());
+
+        // Subsequent request for a third dir reuses freed slot 0!
+        let raw_dir_fd3 = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(raw_dir_fd3 >= 0);
+        let fd_id3 = fds.create_anonymous_fd(
+            unsafe { OwnedFd::from_raw_fd(raw_dir_fd3) },
+            FdOwner::Directory(0),
+            0,
+            true,
+            &mut sync,
+        );
+        fds.set_owner(fd_id3, FdOwner::Directory(fd_id3));
+        let dir_obj3 =
+            store.insert(ObjectKind::Dir(fd_id3), ObjectTypeId::File, false, Vec::new());
+        change.register_dir_obj(dir_obj3, fd_id3, &fds);
+        let h4 = procs
+            .get_mut(pid1)
+            .unwrap()
+            .handles
+            .alloc(dir_obj3, 0x001F_01FF, 0)
+            .unwrap();
+        store.grab_for_handle(dir_obj3);
+        let _ = store.release(dir_obj3);
+        let (st_slot0, rep_slot0, free_bytes2) = change.handle_get_directory_cache_entry(
+            &GetDirectoryCacheEntryRequest {
+                handle: h4,
+                ..Default::default()
+            },
+            64,
+            tid1,
+            &procs,
+            &threads,
+            &store,
+        );
+        assert_eq!(st_slot0, STATUS_SUCCESS);
+        assert_eq!(rep_slot0.entry, 0);
+        assert!(free_bytes2.is_empty());
+
+        // Cleanup defers closing inotify_fd until caller executes EPOLL_CTL_DEL and drains.
         let _ = change.unregister_dir_obj(
             dir_obj,
             &mut store,
@@ -1305,5 +1432,64 @@ mod tests {
             &mut asyncs,
         );
         assert!(change.inotify_raw_fd().is_none());
+        assert_eq!(
+            change.drain_epoll_ops(),
+            vec![ChangeEpollOp::Del { fd: ifd_before }]
+        );
+        // Old fd is still open until drain_closed_fds() drops it.
+        assert_eq!(unsafe { libc::fcntl(ifd_before, libc::F_GETFD) }, libc::FD_CLOEXEC);
+        let closed = change.drain_closed_fds();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].as_raw_fd(), ifd_before);
+        drop(closed);
+        assert_eq!(unsafe { libc::fcntl(ifd_before, libc::F_GETFD) }, -1);
+
+        // Verify re-arming creates a clean inotify watch without stale inode.wd.
+        let (st_rearm, _) = change
+            .handle_read_directory_changes(
+                &ReadDirectoryChangesRequest {
+                    filter: FILE_NOTIFY_CHANGE_FILE_NAME,
+                    subtree: 0,
+                    want_data: 1,
+                    r#async: AsyncData {
+                        handle: h3,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                tid1,
+                &mut procs,
+                &mut threads,
+                &mut store,
+                &fds,
+                &mut sync,
+                &mut select,
+                &mut completions,
+                &mut asyncs,
+            )
+            .expect("re-arm read_directory_changes");
+        assert_eq!(st_rearm, STATUS_PENDING);
+        assert!(change.inotify_raw_fd().is_some());
+        let _ = change.unregister_dir_obj(
+            dir_obj2,
+            &mut store,
+            &mut sync,
+            &mut select,
+            &mut completions,
+            &mut procs,
+            &mut threads,
+            &mut asyncs,
+        );
+        let _ = change.unregister_dir_obj(
+            dir_obj3,
+            &mut store,
+            &mut sync,
+            &mut select,
+            &mut completions,
+            &mut procs,
+            &mut threads,
+            &mut asyncs,
+        );
+        let _ = change.drain_closed_fds();
     }
 }

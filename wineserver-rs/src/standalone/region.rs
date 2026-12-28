@@ -111,7 +111,7 @@ fn band_end(rects: &[Rectangle], start: usize) -> usize {
     end
 }
 
-fn coalesce_region(rects: &mut Vec<Rectangle>, prev_start: usize, mut cur_start: usize) -> usize {
+fn coalesce_region(rects: &mut Vec<Rectangle>, prev_start: usize, cur_start: usize) -> usize {
     let prev_num = cur_start - prev_start;
     let band_top = rects[cur_start].top;
     let mut cur_num = 0usize;
@@ -119,13 +119,14 @@ fn coalesce_region(rects: &mut Vec<Rectangle>, prev_start: usize, mut cur_start:
         cur_num += 1;
     }
 
+    let mut ret_start = cur_start;
     if cur_start + cur_num < rects.len() {
         let last_top = rects[rects.len() - 1].top;
         let mut last_start = rects.len() - 1;
         while last_start > 0 && rects[last_start - 1].top == last_top {
             last_start -= 1;
         }
-        cur_start = last_start;
+        ret_start = last_start;
     }
 
     if cur_num == prev_num && cur_num != 0 && rects[prev_start].bottom == rects[cur_start].top {
@@ -149,9 +150,10 @@ fn coalesce_region(rects: &mut Vec<Rectangle>, prev_start: usize, mut cur_start:
                 return prev_start;
             }
             rects.drain(cur_start..tail_start);
+            return ret_start - cur_num;
         }
     }
-    cur_start
+    ret_start
 }
 
 type OverlapFn = fn(&mut Vec<Rectangle>, &[Rectangle], &[Rectangle], i32, i32);
@@ -817,6 +819,54 @@ mod tests {
             Region::from_req_data(&encode_rects(&[rect(0, 0, 10, 15), rect(0, 10, 10, 20)]))
                 .unwrap_err(),
             STATUS_INVALID_PARAMETER
+        );
+    }
+
+    #[test]
+    fn coalesce_merges_first_of_multiple_trailing_bands() {
+        let r1 = Region::from_req_data(&encode_rects(&[
+            rect(0, 0, 10, 10),
+            rect(0, 10, 5, 15),
+            rect(0, 15, 10, 20),
+            rect(20, 20, 30, 30),
+        ]))
+        .expect("valid r1");
+        let r2 = Region::from_rect(rect(5, 10, 10, 15));
+        let expected =
+            Region::from_req_data(&encode_rects(&[rect(0, 0, 10, 20), rect(20, 20, 30, 30)]))
+                .expect("valid expected");
+
+        let merged = r1.union(&r2);
+        assert!(
+            merged.is_equal(&expected),
+            "expected {:?}, got {:?}",
+            expected.rects(),
+            merged.rects()
+        );
+
+        // Multi-rect band variant (prev_num == cur_num == 2) with a trailing band after it.
+        let r1_multi = Region::from_req_data(&encode_rects(&[
+            rect(0, 0, 10, 10),
+            rect(20, 0, 30, 10),
+            rect(0, 10, 5, 15),
+            rect(20, 10, 30, 15),
+            rect(0, 15, 10, 20),
+            rect(20, 15, 30, 20),
+            rect(40, 20, 50, 30),
+        ]))
+        .expect("valid r1_multi");
+        let expected_multi = Region::from_req_data(&encode_rects(&[
+            rect(0, 0, 10, 20),
+            rect(20, 0, 30, 20),
+            rect(40, 20, 50, 30),
+        ]))
+        .expect("valid expected_multi");
+        let merged_multi = r1_multi.union(&r2);
+        assert!(
+            merged_multi.is_equal(&expected_multi),
+            "expected {:?}, got {:?}",
+            expected_multi.rects(),
+            merged_multi.rects()
         );
     }
 }

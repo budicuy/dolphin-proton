@@ -101,7 +101,7 @@ struct NamedPipe {
 }
 
 struct PendingWrite {
-    async_id: AsyncId,
+    async_id: Option<AsyncId>,
     data: Vec<u8>,
     offset: usize,
 }
@@ -120,7 +120,7 @@ struct PipeEnd {
     client_token: Option<ObjectId>,
     options: u32,
     partial_msg: Option<(Vec<u8>, usize)>,
-    pending_msg_lens: VecDeque<usize>,
+    pending_zero_msgs: usize,
     read_q: VecDeque<(AsyncId, usize)>,
     write_q: VecDeque<PendingWrite>,
     listen_q: VecDeque<AsyncId>,
@@ -251,35 +251,53 @@ fn sock_recv_nonblock(raw_fd: RawFd, buf: &mut [u8], flags: i32) -> Result<usize
     }
 }
 
-fn sock_probe_next_len(raw_fd: RawFd, message_mode: bool) -> Result<Option<usize>, i32> {
-    if message_mode {
-        match sock_recv_nonblock(raw_fd, &mut [], libc::MSG_PEEK | libc::MSG_TRUNC) {
-            Ok(n) if n > 0 => Ok(Some(n)),
-            Ok(_) => {
-                // Distinguish EOF from idle/0-byte packet via POLLHUP.
-                let mut pfd = libc::pollfd {
-                    fd: raw_fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let pr = unsafe { libc::poll(&mut pfd, 1, 0) };
-                if pr > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
-                    Ok(Some(0))
-                } else {
-                    Ok(None)
-                }
-            }
-            Err(err) => Err(err),
-        }
+enum SockProbe {
+    Packet(usize),
+    Empty,
+    Eof,
+    Error,
+}
+
+fn write_sock_err_to_ntstatus(err: i32) -> u32 {
+    match err {
+        libc::EPIPE | libc::ECONNRESET => STATUS_PIPE_CLOSING,
+        libc::EMSGSIZE => STATUS_INVALID_PARAMETER,
+        other => crate::protocol::errno_to_ntstatus(other),
+    }
+}
+
+fn sock_fionread(raw_fd: RawFd) -> Result<usize, i32> {
+    let mut avail: libc::c_int = 0;
+    if unsafe { libc::ioctl(raw_fd, libc::FIONREAD, &mut avail) } == 0 {
+        Ok(avail.max(0) as usize)
     } else {
-        let mut avail: libc::c_int = 0;
-        if unsafe { libc::ioctl(raw_fd, libc::FIONREAD, &mut avail) } == 0 {
-            Ok((avail > 0).then_some(avail as usize))
-        } else {
-            Err(std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO))
+        Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO))
+    }
+}
+
+fn sock_probe_seqpacket(raw_fd: RawFd, pending_zero_msgs: usize) -> SockProbe {
+    match sock_recv_nonblock(raw_fd, &mut [], libc::MSG_PEEK | libc::MSG_TRUNC) {
+        Ok(n) if n > 0 => SockProbe::Packet(n),
+        Ok(_) => {
+            if pending_zero_msgs > 0 {
+                return SockProbe::Packet(0);
+            }
+            let mut pfd = libc::pollfd {
+                fd: raw_fd,
+                events: libc::POLLIN | libc::POLLHUP | libc::POLLRDHUP,
+                revents: 0,
+            };
+            let pr = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if pr > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLRDHUP | libc::POLLERR)) != 0 {
+                SockProbe::Eof
+            } else {
+                SockProbe::Packet(0)
+            }
         }
+        Err(libc::EAGAIN) => SockProbe::Empty,
+        Err(_) => SockProbe::Error,
     }
 }
 
@@ -312,8 +330,26 @@ fn release_token_obj(
     }
 }
 
+fn impersonation_level_for_token(
+    tok_obj: ObjectId,
+    store: &ObjectStore,
+    tokens: &TokenStore,
+) -> Result<i32, u32> {
+    let hdr = store.get(tok_obj).ok_or(STATUS_INVALID_HANDLE)?;
+    let ObjectKind::Token(idx) = hdr.kind else {
+        return Err(STATUS_OBJECT_TYPE_MISMATCH);
+    };
+    let tok = tokens.get(idx).ok_or(STATUS_INVALID_HANDLE)?;
+    if tok.primary {
+        Ok(SECURITY_IMPERSONATION)
+    } else {
+        Ok(tok.impersonation_level.clamp(0, SECURITY_IMPERSONATION))
+    }
+}
+
 fn duplicate_impersonation_token(
     src_tok_obj: ObjectId,
+    impersonation_level: i32,
     store: &mut ObjectStore,
     tokens: &mut TokenStore,
 ) -> Result<ObjectId, u32> {
@@ -325,7 +361,7 @@ fn duplicate_impersonation_token(
         handle: src_h,
         access: 0,
         primary: 0,
-        impersonation_level: SECURITY_IMPERSONATION,
+        impersonation_level,
         ..Default::default()
     };
     let mut raw_req = RawRequest::zeroed();
@@ -605,6 +641,22 @@ impl NamedPipeEngine {
         wakeups
     }
 
+    pub fn prune_waiters(&mut self, async_io: &AsyncEngine) {
+        for &pipe_id in &self.active_pipes {
+            if let Some(pipe) = self.pipes.get_mut(pipe_id) {
+                pipe.waiters
+                    .retain(|&wid| async_io.get(wid).is_some_and(|op| !op.terminated && !op.canceled));
+            }
+        }
+    }
+
+    fn prune_pipe_waiters(&mut self, pipe_id: PipeId, async_io: &AsyncEngine) {
+        if let Some(pipe) = self.pipes.get_mut(pipe_id) {
+            pipe.waiters
+                .retain(|&wid| async_io.get(wid).is_some_and(|op| !op.terminated && !op.canceled));
+        }
+    }
+
     fn avail_bytes(&self, end_id: PipeEndId, fds: &FdCore) -> usize {
         let Some(end) = self.ends.get(end_id) else {
             return 0;
@@ -613,31 +665,38 @@ impl NamedPipeEngine {
             .partial_msg
             .as_ref()
             .map_or(0, |(buf, pos)| buf.len().saturating_sub(*pos));
-        let queued: usize = end.pending_msg_lens.iter().copied().sum();
-        let total = partial.saturating_add(queued);
-        if total > 0 {
-            return total;
-        }
         let Some(raw_fd) = fds.get_unix_fd(end.fd_id) else {
-            return 0;
+            return partial;
         };
-        sock_probe_next_len(raw_fd, end.message_mode)
-            .ok()
-            .flatten()
-            .unwrap_or(0)
+        let sock_bytes = if end.message_mode {
+            match sock_probe_seqpacket(raw_fd, end.pending_zero_msgs) {
+                SockProbe::Packet(n) => n,
+                _ => 0,
+            }
+        } else {
+            sock_fionread(raw_fd).unwrap_or(0)
+        };
+        partial.saturating_add(sock_bytes)
     }
 
     fn has_readable_data(&self, end_id: PipeEndId, fds: &FdCore) -> bool {
         let Some(end) = self.ends.get(end_id) else {
             return false;
         };
-        if end.partial_msg.is_some() || !end.pending_msg_lens.is_empty() {
+        if end.partial_msg.is_some() {
             return true;
         }
         let Some(raw_fd) = fds.get_unix_fd(end.fd_id) else {
             return false;
         };
-        matches!(sock_probe_next_len(raw_fd, end.message_mode), Ok(Some(n)) if n > 0)
+        if end.message_mode {
+            matches!(
+                sock_probe_seqpacket(raw_fd, end.pending_zero_msgs),
+                SockProbe::Packet(_)
+            )
+        } else {
+            sock_fionread(raw_fd).is_ok_and(|n| n > 0)
+        }
     }
 
     fn try_read_now(&mut self, end_id: PipeEndId, max_len: usize, fds: &FdCore) -> ReadNow {
@@ -670,28 +729,24 @@ impl NamedPipeEngine {
                 return ReadNow::Broken;
             };
 
-            let head_len = if let Some(&len) = end.pending_msg_lens.front() {
-                Some(len)
-            } else {
-                match sock_probe_next_len(raw_fd, message_mode) {
-                    Ok(Some(0)) => return ReadNow::Broken,
-                    Ok(Some(n)) => Some(n),
-                    Ok(None) => return ReadNow::WouldBlock,
-                    Err(libc::EAGAIN) => return ReadNow::WouldBlock,
-                    Err(_) => return ReadNow::Broken,
-                }
-            };
-
-            let Some(head_len) = head_len else {
-                return ReadNow::WouldBlock;
+            let head_len = match sock_probe_seqpacket(raw_fd, end.pending_zero_msgs) {
+                SockProbe::Packet(n) => n,
+                SockProbe::Empty => return ReadNow::WouldBlock,
+                SockProbe::Eof | SockProbe::Error => return ReadNow::Broken,
             };
 
             if max_len >= head_len {
                 let mut buf = vec![0u8; head_len];
                 match sock_recv_nonblock(raw_fd, &mut buf, 0) {
                     Ok(n) => {
-                        let _ = end.pending_msg_lens.pop_front();
-                        if n == 0 && head_len > 0 {
+                        if head_len == 0 {
+                            end.pending_zero_msgs = end.pending_zero_msgs.saturating_sub(1);
+                            return ReadNow::Data {
+                                status: STATUS_SUCCESS,
+                                bytes: Vec::new(),
+                            };
+                        }
+                        if n == 0 {
                             return ReadNow::Broken;
                         }
                         buf.truncate(n);
@@ -708,8 +763,7 @@ impl NamedPipeEngine {
             let mut full = vec![0u8; head_len];
             match sock_recv_nonblock(raw_fd, &mut full, 0) {
                 Ok(n) => {
-                    let _ = end.pending_msg_lens.pop_front();
-                    if n == 0 && head_len > 0 {
+                    if n == 0 {
                         return ReadNow::Broken;
                     }
                     full.truncate(n);
@@ -755,48 +809,44 @@ impl NamedPipeEngine {
             if message_mode {
                 while out.len() < max_len {
                     let space = max_len - out.len();
-                    let head_len = if let Some(&len) = end.pending_msg_lens.front() {
-                        len
-                    } else {
-                        match sock_probe_next_len(raw_fd, true) {
-                            Ok(Some(0)) => {
-                                return if !out.is_empty() {
-                                    ReadNow::Data {
-                                        status: STATUS_SUCCESS,
-                                        bytes: out,
-                                    }
-                                } else {
-                                    ReadNow::Broken
-                                };
-                            }
-                            Ok(Some(n)) => n,
-                            Ok(None) | Err(libc::EAGAIN) => break,
-                            Err(_) => {
-                                return if !out.is_empty() {
-                                    ReadNow::Data {
-                                        status: STATUS_SUCCESS,
-                                        bytes: out,
-                                    }
-                                } else {
-                                    ReadNow::Broken
-                                };
-                            }
+                    let head_len = match sock_probe_seqpacket(raw_fd, end.pending_zero_msgs) {
+                        SockProbe::Packet(n) => n,
+                        SockProbe::Empty => break,
+                        SockProbe::Eof | SockProbe::Error => {
+                            return if !out.is_empty() {
+                                ReadNow::Data {
+                                    status: STATUS_SUCCESS,
+                                    bytes: out,
+                                }
+                            } else {
+                                ReadNow::Broken
+                            };
                         }
                     };
+                    if head_len == 0 {
+                        if !out.is_empty() {
+                            break;
+                        }
+                        let _ = sock_recv_nonblock(raw_fd, &mut [], 0);
+                        end.pending_zero_msgs = end.pending_zero_msgs.saturating_sub(1);
+                        return ReadNow::Data {
+                            status: STATUS_SUCCESS,
+                            bytes: Vec::new(),
+                        };
+                    }
                     let mut full = vec![0u8; head_len];
                     match sock_recv_nonblock(raw_fd, &mut full, 0) {
+                        Ok(0) => {
+                            return if !out.is_empty() {
+                                ReadNow::Data {
+                                    status: STATUS_SUCCESS,
+                                    bytes: out,
+                                }
+                            } else {
+                                ReadNow::Broken
+                            };
+                        }
                         Ok(n) => {
-                            let _ = end.pending_msg_lens.pop_front();
-                            if n == 0 && head_len > 0 {
-                                return if !out.is_empty() {
-                                    ReadNow::Data {
-                                        status: STATUS_SUCCESS,
-                                        bytes: out,
-                                    }
-                                } else {
-                                    ReadNow::Broken
-                                };
-                            }
                             full.truncate(n);
                             let take = space.min(full.len());
                             out.extend_from_slice(&full[..take]);
@@ -847,19 +897,6 @@ impl NamedPipeEngine {
                         }
                     }
                     Ok(n) => {
-                        let mut left = n;
-                        while left > 0 {
-                            let Some(front) = end.pending_msg_lens.front_mut() else {
-                                break;
-                            };
-                            if *front <= left {
-                                left -= *front;
-                                let _ = end.pending_msg_lens.pop_front();
-                            } else {
-                                *front -= left;
-                                left = 0;
-                            }
-                        }
                         out.extend_from_slice(&tmp[..n]);
                         ReadNow::Data {
                             status: STATUS_SUCCESS,
@@ -1017,9 +1054,10 @@ impl NamedPipeEngine {
         let mut wakeups = Vec::new();
         let mut touched_peer = None;
         while let Some(mut pw) = self.ends.get_mut(end_id).and_then(|e| e.write_q.pop_front()) {
-            if !async_io
-                .get(pw.async_id)
-                .is_some_and(|op| !op.terminated && !op.canceled)
+            if let Some(aid) = pw.async_id
+                && !async_io
+                    .get(aid)
+                    .is_some_and(|op| !op.terminated && !op.canceled)
             {
                 continue;
             }
@@ -1028,63 +1066,72 @@ impl NamedPipeEngine {
                 None => break,
             };
             if state != FILE_PIPE_CONNECTED_STATE {
-                let err = match state {
-                    FILE_PIPE_DISCONNECTED_STATE => STATUS_PIPE_DISCONNECTED,
-                    FILE_PIPE_LISTENING_STATE => STATUS_PIPE_LISTENING,
-                    _ => STATUS_PIPE_CLOSING,
-                };
-                wakeups.extend(async_io.terminate_async(
-                    pw.async_id,
-                    err,
-                    0,
-                    None,
-                    store,
-                    sync,
-                    select,
-                    completions,
-                    procs,
-                    threads,
-                ));
+                if let Some(aid) = pw.async_id {
+                    let err = match state {
+                        FILE_PIPE_DISCONNECTED_STATE => STATUS_PIPE_DISCONNECTED,
+                        FILE_PIPE_LISTENING_STATE => STATUS_PIPE_LISTENING,
+                        _ => STATUS_PIPE_CLOSING,
+                    };
+                    wakeups.extend(async_io.terminate_async(
+                        aid,
+                        err,
+                        0,
+                        None,
+                        store,
+                        sync,
+                        select,
+                        completions,
+                        procs,
+                        threads,
+                    ));
+                }
                 continue;
             }
             let Some(raw_fd) = fds.get_unix_fd(fd_id) else {
-                wakeups.extend(async_io.terminate_async(
-                    pw.async_id,
-                    STATUS_PIPE_BROKEN,
-                    0,
-                    None,
-                    store,
-                    sync,
-                    select,
-                    completions,
-                    procs,
-                    threads,
-                ));
+                if let Some(aid) = pw.async_id {
+                    wakeups.extend(async_io.terminate_async(
+                        aid,
+                        STATUS_PIPE_BROKEN,
+                        0,
+                        None,
+                        store,
+                        sync,
+                        select,
+                        completions,
+                        procs,
+                        threads,
+                    ));
+                }
                 continue;
             };
             let slice = &pw.data[pw.offset..];
             match sock_send_nonblock(raw_fd, slice) {
                 Ok(n) => {
-                    if let Some(pid) = peer_id
-                        && let Some(peer) = self.ends.get_mut(pid)
-                    {
-                        peer.pending_msg_lens.push_back(n);
+                    if let Some(pid) = peer_id {
+                        if message_mode
+                            && n == 0
+                            && let Some(peer) = self.ends.get_mut(pid)
+                        {
+                            peer.pending_zero_msgs += 1;
+                        }
                         touched_peer = Some(pid);
                     }
                     pw.offset += n;
                     if pw.offset >= pw.data.len() || message_mode {
-                        wakeups.extend(async_io.terminate_async(
-                            pw.async_id,
-                            STATUS_SUCCESS,
-                            pw.offset as u32,
-                            None,
-                            store,
-                            sync,
-                            select,
-                            completions,
-                            procs,
-                            threads,
-                        ));
+                        if let Some(aid) = pw.async_id {
+                            wakeups.extend(async_io.terminate_async(
+                                aid,
+                                STATUS_SUCCESS,
+                                pw.offset as u32,
+                                None,
+                                store,
+                                sync,
+                                select,
+                                completions,
+                                procs,
+                                threads,
+                            ));
+                        }
                     } else {
                         if let Some(e) = self.ends.get_mut(end_id) {
                             e.write_q.push_front(pw);
@@ -1098,19 +1145,21 @@ impl NamedPipeEngine {
                     }
                     break;
                 }
-                Err(_) => {
-                    wakeups.extend(async_io.terminate_async(
-                        pw.async_id,
-                        STATUS_PIPE_CLOSING,
-                        0,
-                        None,
-                        store,
-                        sync,
-                        select,
-                        completions,
-                        procs,
-                        threads,
-                    ));
+                Err(err) => {
+                    if let Some(aid) = pw.async_id {
+                        wakeups.extend(async_io.terminate_async(
+                            aid,
+                            write_sock_err_to_ntstatus(err),
+                            0,
+                            None,
+                            store,
+                            sync,
+                            select,
+                            completions,
+                            procs,
+                            threads,
+                        ));
+                    }
                 }
             }
         }
@@ -1167,12 +1216,12 @@ impl NamedPipeEngine {
             };
             if drop_buffers {
                 end.partial_msg = None;
-                end.pending_msg_lens.clear();
+                end.pending_zero_msgs = 0;
             }
             let tok = end.client_token.take();
             let old_pipe = if clear_pipe { end.pipe_id.take() } else { None };
             let rq: Vec<AsyncId> = end.read_q.drain(..).map(|(a, _)| a).collect();
-            let wq: Vec<AsyncId> = end.write_q.drain(..).map(|p| p.async_id).collect();
+            let wq: Vec<AsyncId> = end.write_q.drain(..).filter_map(|p| p.async_id).collect();
             let waitq: Vec<AsyncId> = end.wait_q.drain(..).collect();
             (
                 end.is_server,
@@ -1406,7 +1455,7 @@ impl NamedPipeEngine {
             client_token: None,
             options,
             partial_msg: None,
-            pending_msg_lens: VecDeque::new(),
+            pending_zero_msgs: 0,
             read_q: VecDeque::new(),
             write_q: VecDeque::new(),
             listen_q: VecDeque::new(),
@@ -1715,7 +1764,7 @@ impl NamedPipeEngine {
             client_token: None,
             options,
             partial_msg: None,
-            pending_msg_lens: VecDeque::new(),
+            pending_zero_msgs: 0,
             read_q: VecDeque::new(),
             write_q: VecDeque::new(),
             listen_q: VecDeque::new(),
@@ -1797,30 +1846,30 @@ impl NamedPipeEngine {
             .partial_msg
             .as_ref()
             .map_or(0, |(buf, pos)| buf.len().saturating_sub(*pos));
-        let queued_sum: usize = end.pending_msg_lens.iter().copied().sum();
-        let mut avail = partial_rem.saturating_add(queued_sum);
-        let mut num_messages = usize::from(end.partial_msg.is_some()) + end.pending_msg_lens.len();
-        let mut msg_len = if end.message_mode {
-            if let Some((buf, pos)) = end.partial_msg.as_ref() {
-                buf.len().saturating_sub(*pos)
+        let (avail, num_messages, msg_len) = if end.message_mode {
+            let sock_probe = fds
+                .get_unix_fd(end.fd_id)
+                .map_or(SockProbe::Empty, |raw| {
+                    sock_probe_seqpacket(raw, end.pending_zero_msgs)
+                });
+            let (sock_len, has_sock_pkt) = match sock_probe {
+                SockProbe::Packet(n) => (n, true),
+                _ => (0, false),
+            };
+            let head_len = if partial_rem > 0 {
+                partial_rem
             } else {
-                end.pending_msg_lens.front().copied().unwrap_or(0)
-            }
+                sock_len
+            };
+            let msgs = usize::from(end.partial_msg.is_some()) + usize::from(has_sock_pkt);
+            (partial_rem.saturating_add(sock_len), msgs, head_len)
         } else {
-            0
+            let stream_bytes = fds
+                .get_unix_fd(end.fd_id)
+                .and_then(|raw| sock_fionread(raw).ok())
+                .unwrap_or(0);
+            (partial_rem.saturating_add(stream_bytes), 0, 0)
         };
-
-        if avail == 0
-            && let Some(raw_fd) = fds.get_unix_fd(end.fd_id)
-            && let Ok(Some(n)) = sock_probe_next_len(raw_fd, end.message_mode)
-            && n > 0
-        {
-            avail = n;
-            num_messages = 1;
-            if end.message_mode {
-                msg_len = n;
-            }
-        }
 
         let mut copy_len = max_data.min(avail);
         if avail > 0 && end.message_mode {
@@ -1883,9 +1932,8 @@ impl NamedPipeEngine {
                     Err(STATUS_ILLEGAL_FUNCTION)
                 }
                 FSCTL_PIPE_DISCONNECT | FSCTL_PIPE_TRANSCEIVE => Err(STATUS_PIPE_DISCONNECTED),
-                FSCTL_PIPE_QUERY_CLIENT_PROCESS | FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE => {
-                    Err(STATUS_INVALID_PARAMETER)
-                }
+                FSCTL_PIPE_QUERY_CLIENT_PROCESS => Err(STATUS_INVALID_PARAMETER),
+                FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE => Err(STATUS_INVALID_DEVICE_REQUEST),
                 _ => Err(STATUS_INVALID_DEVICE_REQUEST),
             },
             PipeTarget::Dir => match code {
@@ -1913,6 +1961,7 @@ impl NamedPipeEngine {
                     let pipe_id = self
                         .find_pipe_by_name(&name)
                         .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+                    self.prune_pipe_waiters(pipe_id, async_io);
                     let pipe = self
                         .pipes
                         .get_mut(pipe_id)
@@ -1934,9 +1983,8 @@ impl NamedPipeEngine {
                 }
                 FSCTL_PIPE_LISTEN | FSCTL_PIPE_IMPERSONATE => Err(STATUS_ILLEGAL_FUNCTION),
                 FSCTL_PIPE_DISCONNECT | FSCTL_PIPE_TRANSCEIVE => Err(STATUS_PIPE_DISCONNECTED),
-                FSCTL_PIPE_QUERY_CLIENT_PROCESS | FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE => {
-                    Err(STATUS_INVALID_PARAMETER)
-                }
+                FSCTL_PIPE_QUERY_CLIENT_PROCESS => Err(STATUS_INVALID_PARAMETER),
+                FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE => Err(STATUS_INVALID_DEVICE_REQUEST),
                 _ => Err(STATUS_INVALID_DEVICE_REQUEST),
             },
             PipeTarget::Server(end_id) | PipeTarget::Client(end_id) => {
@@ -1969,11 +2017,6 @@ impl NamedPipeEngine {
                         if (flags & NAMED_PIPE_NONBLOCKING_MODE) != 0 {
                             return Err(STATUS_PIPE_LISTENING);
                         }
-                        if let Some(aid) = async_id
-                            && let Some(e) = self.ends.get_mut(end_id)
-                        {
-                            e.listen_q.push_back(aid);
-                        }
                         let wakeups = if let Some(pid) = pipe_id {
                             self.wake_pipe_waiters(
                                 pid,
@@ -1989,7 +2032,14 @@ impl NamedPipeEngine {
                         } else {
                             Vec::new()
                         };
-                        Ok((STATUS_PENDING, Vec::new(), wakeups))
+                        if let Some(aid) = async_id
+                            && let Some(e) = self.ends.get_mut(end_id)
+                        {
+                            e.listen_q.push_back(aid);
+                            Ok((STATUS_PENDING, Vec::new(), wakeups))
+                        } else {
+                            Ok((STATUS_PIPE_LISTENING, Vec::new(), wakeups))
+                        }
                     }
                     FSCTL_PIPE_DISCONNECT => {
                         if !is_server {
@@ -2047,10 +2097,18 @@ impl NamedPipeEngine {
                         Ok((status, out, Vec::new()))
                     }
                     FSCTL_PIPE_TRANSCEIVE => {
-                        let (peer_id, pipe_id, flags, fd_id) = match self.ends.get(end_id) {
-                            Some(e) => (e.connection, e.pipe_id, e.flags, e.fd_id),
-                            None => return Err(STATUS_INVALID_HANDLE),
-                        };
+                        let (peer_id, pipe_id, flags, message_mode, fd_id, has_pending_writes) =
+                            match self.ends.get(end_id) {
+                                Some(e) => (
+                                    e.connection,
+                                    e.pipe_id,
+                                    e.flags,
+                                    e.message_mode,
+                                    e.fd_id,
+                                    !e.write_q.is_empty(),
+                                ),
+                                None => return Err(STATUS_INVALID_HANDLE),
+                            };
                         let Some(peer_id) = peer_id else {
                             return Err(if pipe_id.is_some() {
                                 STATUS_INVALID_PIPE_STATE
@@ -2065,25 +2123,59 @@ impl NamedPipeEngine {
                             return Err(STATUS_PIPE_BUSY);
                         }
                         let raw_fd = fds.get_unix_fd(fd_id).ok_or(STATUS_PIPE_DISCONNECTED)?;
-                        let n = match sock_send_nonblock(raw_fd, in_data) {
-                            Ok(n) => n,
-                            Err(libc::EAGAIN) => return Err(STATUS_SHARING_VIOLATION),
-                            Err(_) => return Err(STATUS_PIPE_CLOSING),
-                        };
-                        if let Some(peer) = self.ends.get_mut(peer_id) {
-                            peer.pending_msg_lens.push_back(n);
+                        let mut wakeups = Vec::new();
+                        if has_pending_writes {
+                            let Some(aid) = async_id else {
+                                return Err(STATUS_PIPE_BUSY);
+                            };
+                            if let Some(e) = self.ends.get_mut(end_id) {
+                                e.write_q.push_back(PendingWrite {
+                                    async_id: None,
+                                    data: in_data.to_vec(),
+                                    offset: 0,
+                                });
+                                e.read_q.push_back((aid, max_out));
+                            }
+                            fds.set_poll_events(fd_id, (libc::POLLIN | libc::POLLOUT) as i32);
+                            return Ok((STATUS_PENDING, Vec::new(), wakeups));
                         }
-                        let mut wakeups = self.drain_read_queue(
-                            peer_id,
-                            fds,
-                            async_io,
-                            store,
-                            sync,
-                            select,
-                            completions,
-                            procs,
-                            threads,
-                        );
+                        match sock_send_nonblock(raw_fd, in_data) {
+                            Ok(n) => {
+                                if message_mode
+                                    && n == 0
+                                    && let Some(peer) = self.ends.get_mut(peer_id)
+                                {
+                                    peer.pending_zero_msgs += 1;
+                                }
+                                wakeups.extend(self.drain_read_queue(
+                                    peer_id,
+                                    fds,
+                                    async_io,
+                                    store,
+                                    sync,
+                                    select,
+                                    completions,
+                                    procs,
+                                    threads,
+                                ));
+                            }
+                            Err(libc::EAGAIN) => {
+                                let Some(aid) = async_id else {
+                                    return Err(STATUS_PIPE_BUSY);
+                                };
+                                if let Some(e) = self.ends.get_mut(end_id) {
+                                    e.write_q.push_back(PendingWrite {
+                                        async_id: None,
+                                        data: in_data.to_vec(),
+                                        offset: 0,
+                                    });
+                                    e.read_q.push_back((aid, max_out));
+                                }
+                                fds.set_poll_events(fd_id, (libc::POLLIN | libc::POLLOUT) as i32);
+                                return Ok((STATUS_PENDING, Vec::new(), wakeups));
+                            }
+                            Err(err) => return Err(write_sock_err_to_ntstatus(err)),
+                        }
                         match self.try_read_now(end_id, max_out, fds) {
                             ReadNow::Data { status, bytes } => {
                                 wakeups.extend(self.maybe_wake_peer_flush(
@@ -2106,28 +2198,35 @@ impl NamedPipeEngine {
                                     e.read_q.push_back((aid, max_out));
                                     Ok((STATUS_PENDING, Vec::new(), wakeups))
                                 } else {
-                                    Err(STATUS_PIPE_EMPTY)
+                                    Ok((STATUS_PIPE_EMPTY, Vec::new(), wakeups))
                                 }
                             }
-                            ReadNow::Broken => Err(STATUS_PIPE_BROKEN),
+                            ReadNow::Broken => Ok((STATUS_PIPE_BROKEN, Vec::new(), wakeups)),
                         }
                     }
                     FSCTL_PIPE_IMPERSONATE => {
                         if !is_server {
                             return Err(STATUS_INVALID_DEVICE_REQUEST);
                         }
+                        let (state, client_token) = match self.ends.get(end_id) {
+                            Some(e) => (e.state, e.client_token),
+                            None => return Err(STATUS_INVALID_HANDLE),
+                        };
+                        if state != FILE_PIPE_CONNECTED_STATE {
+                            return Err(STATUS_INVALID_PIPE_STATE);
+                        }
                         let cur_pid = threads
                             .get(cur_tid)
                             .map(|t| t.pid)
                             .ok_or(STATUS_INVALID_HANDLE)?;
-                        let src_tok = self
-                            .ends
-                            .get(end_id)
-                            .and_then(|e| e.client_token)
+                        let src_tok = client_token
                             .or_else(|| procs.get(cur_pid).and_then(|p| p.token));
                         if let Some(src_tok) = src_tok {
-                            let dup_obj = duplicate_impersonation_token(src_tok, store, tokens)?;
-                            let old_tok = threads.get_mut(cur_tid).and_then(|t| t.token.replace(dup_obj));
+                            let level = impersonation_level_for_token(src_tok, store, tokens)?;
+                            let dup_obj =
+                                duplicate_impersonation_token(src_tok, level, store, tokens)?;
+                            let old_tok =
+                                threads.get_mut(cur_tid).and_then(|t| t.token.replace(dup_obj));
                             if let Some(old) = old_tok {
                                 release_token_obj(old, store, tokens);
                             }
@@ -2288,23 +2387,25 @@ impl NamedPipeEngine {
                 && let Some(e) = self.ends.get_mut(end_id)
             {
                 e.write_q.push_back(PendingWrite {
-                    async_id: aid,
+                    async_id: Some(aid),
                     data: data.to_vec(),
                     offset: 0,
                 });
                 fds.set_poll_events(fd_id, (libc::POLLIN | libc::POLLOUT) as i32);
                 return Ok((STATUS_PENDING, 0, Vec::new()));
             }
-            return Err(STATUS_SHARING_VIOLATION);
+            return Err(STATUS_PIPE_BUSY);
         }
 
         let raw_fd = fds.get_unix_fd(fd_id).ok_or(STATUS_PIPE_DISCONNECTED)?;
         match sock_send_nonblock(raw_fd, data) {
             Ok(n) => {
-                if let Some(pid) = peer_id
+                if message_mode
+                    && n == 0
+                    && let Some(pid) = peer_id
                     && let Some(peer) = self.ends.get_mut(pid)
                 {
-                    peer.pending_msg_lens.push_back(n);
+                    peer.pending_zero_msgs += 1;
                 }
                 let wakeups = if let Some(pid) = peer_id {
                     self.drain_read_queue(
@@ -2328,7 +2429,7 @@ impl NamedPipeEngine {
                     && let Some(e) = self.ends.get_mut(end_id)
                 {
                     e.write_q.push_back(PendingWrite {
-                        async_id: aid,
+                        async_id: Some(aid),
                         data: data.to_vec(),
                         offset: n,
                     });
@@ -2345,17 +2446,17 @@ impl NamedPipeEngine {
                     && let Some(e) = self.ends.get_mut(end_id)
                 {
                     e.write_q.push_back(PendingWrite {
-                        async_id: aid,
+                        async_id: Some(aid),
                         data: data.to_vec(),
                         offset: 0,
                     });
                     fds.set_poll_events(fd_id, (libc::POLLIN | libc::POLLOUT) as i32);
                     Ok((STATUS_PENDING, 0, Vec::new()))
                 } else {
-                    Err(STATUS_SHARING_VIOLATION)
+                    Err(STATUS_PIPE_BUSY)
                 }
             }
-            Err(_) => Err(STATUS_PIPE_CLOSING),
+            Err(err) => Err(write_sock_err_to_ntstatus(err)),
         }
     }
 
@@ -2636,7 +2737,7 @@ impl NamedPipeEngine {
                 }
                 let listen_q: Vec<AsyncId> = end.listen_q.into_iter().collect();
                 let read_q: Vec<AsyncId> = end.read_q.into_iter().map(|(a, _)| a).collect();
-                let write_q: Vec<AsyncId> = end.write_q.into_iter().map(|p| p.async_id).collect();
+                let write_q: Vec<AsyncId> = end.write_q.into_iter().filter_map(|p| p.async_id).collect();
                 let wait_q: Vec<AsyncId> = end.wait_q.into_iter().collect();
                 wakeups.extend(Self::terminate_async_queue(
                     listen_q,
@@ -4098,5 +4199,829 @@ mod tests {
                 .unwrap_err(),
             STATUS_PIPE_BROKEN
         );
+    }
+
+    #[test]
+    fn fix_round_1_interleaved_raw_write_and_zero_byte_seqpacket() {
+        let mut h = Harness::new();
+        let rw_access =
+            FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
+
+        let attr = Harness::build_obj_attr(0, OBJ_CASE_INSENSITIVE, r"\Device\NamedPipe\seqraw");
+        let srv_h = h
+            .pipes
+            .handle_create_named_pipe(
+                h.srv_tid,
+                rw_access,
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_CREATE,
+                1,
+                4096,
+                4096,
+                0,
+                NAMED_PIPE_MESSAGE_STREAM_WRITE | NAMED_PIPE_MESSAGE_STREAM_READ,
+                &attr,
+                &mut h.store,
+                &h.ns,
+                &mut h.fds,
+                &mut h.async_io,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+            )
+            .unwrap();
+        let srv_obj = h.procs.get(h.srv_pid).unwrap().handles.get(srv_h).unwrap().obj;
+        let (cli_obj, _) = h
+            .pipes
+            .open_pipe_client(
+                &ascii_to_utf16("seqraw"),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                0,
+                h.cli_tid,
+                &mut h.store,
+                &mut h.fds,
+                &mut h.async_io,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+            )
+            .unwrap();
+        let cli_fd = h.pipes.fd_id_for_obj(&h.store, cli_obj).unwrap();
+        let cli_raw = h.fds.get_unix_fd(cli_fd).unwrap();
+
+        // Interleave raw longer packet before tracked shorter packet -> never truncates.
+        assert_eq!(sock_send_nonblock(cli_raw, b"raw-longer-msg"), Ok(14));
+        h.pipes
+            .handle_pipe_write(
+                cli_obj,
+                None,
+                b"hi",
+                &mut h.fds,
+                &mut h.async_io,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+            )
+            .unwrap();
+        let (pst, peek, _) = h
+            .pipes
+            .handle_pipe_ioctl(
+                srv_obj,
+                FSCTL_PIPE_PEEK,
+                None,
+                &[],
+                PEEK_HEADER_SIZE + 64,
+                h.srv_tid,
+                &mut h.store,
+                &mut h.fds,
+                &mut h.async_io,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+                &mut h.tokens,
+            )
+            .unwrap();
+        assert_eq!(pst, STATUS_SUCCESS);
+        assert_eq!(u32::from_le_bytes(peek[12..16].try_into().unwrap()), 14);
+        assert_eq!(&peek[16..], b"raw-longer-msg");
+        let (_, r1, _) = h
+            .pipes
+            .handle_pipe_read(
+                srv_obj,
+                None,
+                64,
+                &h.fds,
+                &mut h.async_io,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+            )
+            .unwrap();
+        assert_eq!(r1, b"raw-longer-msg");
+        let (_, r2, _) = h
+            .pipes
+            .handle_pipe_read(
+                srv_obj,
+                None,
+                64,
+                &h.fds,
+                &mut h.async_io,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+            )
+            .unwrap();
+        assert_eq!(r2, b"hi");
+
+        // Oversized SOCK_SEQPACKET write (EMSGSIZE) must not report STATUS_PIPE_CLOSING.
+        let huge = vec![0xABu8; 4 * 1024 * 1024];
+        let huge_err = h
+            .pipes
+            .handle_pipe_write(
+                cli_obj,
+                None,
+                &huge,
+                &mut h.fds,
+                &mut h.async_io,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+            )
+            .unwrap_err();
+        assert_ne!(huge_err, STATUS_PIPE_CLOSING);
+        assert_eq!(huge_err, STATUS_INVALID_PARAMETER);
+
+        // Switch server to byte-stream read mode, send 0-byte SOCK_SEQPACKET + shutdown(SHUT_WR).
+        h.pipes
+            .handle_set_named_pipe_info(
+                h.srv_tid,
+                srv_h,
+                0,
+                &h.store,
+                &h.procs,
+                &h.threads,
+            )
+            .unwrap();
+        h.pipes
+            .handle_pipe_write(
+                cli_obj,
+                None,
+                &[],
+                &mut h.fds,
+                &mut h.async_io,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+            )
+            .unwrap();
+        unsafe {
+            assert_eq!(libc::shutdown(cli_raw, libc::SHUT_WR), 0);
+        }
+        let (zst, zdata, _) = h
+            .pipes
+            .handle_pipe_read(
+                srv_obj,
+                None,
+                64,
+                &h.fds,
+                &mut h.async_io,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+            )
+            .unwrap();
+        assert_eq!(zst, STATUS_SUCCESS);
+        assert!(zdata.is_empty());
+        assert_eq!(
+            h.pipes
+                .handle_pipe_read(
+                    srv_obj,
+                    None,
+                    64,
+                    &h.fds,
+                    &mut h.async_io,
+                    &mut h.store,
+                    &mut h.sync,
+                    &mut h.select,
+                    &mut h.completions,
+                    &mut h.procs,
+                    &mut h.threads,
+                )
+                .unwrap_err(),
+            STATUS_PIPE_BROKEN
+        );
+
+        // Byte-mode (SOCK_STREAM) always reflects live FIONREAD on raw writes.
+        let battr = Harness::build_obj_attr(0, OBJ_CASE_INSENSITIVE, r"\Device\NamedPipe\streamraw");
+        let bsrv_h = h
+            .pipes
+            .handle_create_named_pipe(
+                h.srv_tid,
+                rw_access,
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_CREATE,
+                1,
+                1024,
+                1024,
+                0,
+                0,
+                &battr,
+                &mut h.store,
+                &h.ns,
+                &mut h.fds,
+                &mut h.async_io,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+            )
+            .unwrap();
+        let bsrv_obj = h.procs.get(h.srv_pid).unwrap().handles.get(bsrv_h).unwrap().obj;
+        let (bcli_obj, _) = h
+            .pipes
+            .open_pipe_client(
+                &ascii_to_utf16("streamraw"),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                0,
+                h.cli_tid,
+                &mut h.store,
+                &mut h.fds,
+                &mut h.async_io,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+            )
+            .unwrap();
+        let bcli_raw = h
+            .fds
+            .get_unix_fd(h.pipes.fd_id_for_obj(&h.store, bcli_obj).unwrap())
+            .unwrap();
+        assert_eq!(sock_send_nonblock(bcli_raw, b"stream-raw"), Ok(10));
+        let (_, bpeek, _) = h
+            .pipes
+            .handle_pipe_ioctl(
+                bsrv_obj,
+                FSCTL_PIPE_PEEK,
+                None,
+                &[],
+                PEEK_HEADER_SIZE + 32,
+                h.srv_tid,
+                &mut h.store,
+                &mut h.fds,
+                &mut h.async_io,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+                &mut h.tokens,
+            )
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(bpeek[4..8].try_into().unwrap()), 10);
+        assert_eq!(u32::from_le_bytes(bpeek[8..12].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(bpeek[12..16].try_into().unwrap()), 0);
+        assert_eq!(&bpeek[16..], b"stream-raw");
+        let (_, blocal) = h
+            .pipes
+            .handle_pipe_get_file_info(
+                bsrv_obj,
+                rw_access,
+                FILE_PIPE_LOCAL_INFORMATION_CLASS,
+                40,
+                &h.store,
+                &h.fds,
+            )
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(blocal[20..24].try_into().unwrap()), 10);
+    }
+
+    #[test]
+    fn fix_round_1_transceive_wakeups_impersonate_listen_waiters_and_attr() {
+        use crate::protocol::{SelectOp, SelectOpWait, SelectOpcode, STATUS_WAIT_0};
+        use crate::standalone::token::SECURITY_IDENTIFICATION;
+
+        let mut h = Harness::new();
+        let rw_access =
+            FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
+
+        // FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE on Device and Dir returns STATUS_INVALID_DEVICE_REQUEST.
+        let (dir_obj, _) = h.open_dir_handle(h.srv_pid, DIRECTORY_QUERY);
+        for target_obj in [h.dev_obj, dir_obj] {
+            assert_eq!(
+                h.pipes
+                    .handle_pipe_ioctl(
+                        target_obj,
+                        FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE,
+                        None,
+                        b"ClientProcessId\0",
+                        4,
+                        h.srv_tid,
+                        &mut h.store,
+                        &mut h.fds,
+                        &mut h.async_io,
+                        &mut h.sync,
+                        &mut h.select,
+                        &mut h.completions,
+                        &mut h.procs,
+                        &mut h.threads,
+                        &mut h.tokens,
+                    )
+                    .unwrap_err(),
+                STATUS_INVALID_DEVICE_REQUEST
+            );
+        }
+
+        // Create message-mode pipe; verify IMPERSONATE fails in LISTENING state.
+        let attr = Harness::build_obj_attr(0, OBJ_CASE_INSENSITIVE, r"\Device\NamedPipe\fixpipe");
+        let srv_h = h
+            .pipes
+            .handle_create_named_pipe(
+                h.srv_tid,
+                rw_access,
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_CREATE,
+                1,
+                4096,
+                4096,
+                -50_000_000,
+                NAMED_PIPE_MESSAGE_STREAM_WRITE | NAMED_PIPE_MESSAGE_STREAM_READ,
+                &attr,
+                &mut h.store,
+                &h.ns,
+                &mut h.fds,
+                &mut h.async_io,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+            )
+            .unwrap();
+        let srv_obj = h.procs.get(h.srv_pid).unwrap().handles.get(srv_h).unwrap().obj;
+        assert_eq!(
+            h.pipes
+                .handle_pipe_ioctl(
+                    srv_obj,
+                    FSCTL_PIPE_IMPERSONATE,
+                    None,
+                    &[],
+                    0,
+                    h.srv_tid,
+                    &mut h.store,
+                    &mut h.fds,
+                    &mut h.async_io,
+                    &mut h.sync,
+                    &mut h.select,
+                    &mut h.completions,
+                    &mut h.procs,
+                    &mut h.threads,
+                    &mut h.tokens,
+                )
+                .unwrap_err(),
+            STATUS_INVALID_PIPE_STATE
+        );
+
+        // FSCTL_PIPE_LISTEN with async_id == None returns STATUS_PIPE_LISTENING (never PENDING).
+        let (lst, _, _) = h
+            .pipes
+            .handle_pipe_ioctl(
+                srv_obj,
+                FSCTL_PIPE_LISTEN,
+                None,
+                &[],
+                0,
+                h.srv_tid,
+                &mut h.store,
+                &mut h.fds,
+                &mut h.async_io,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+                &mut h.tokens,
+            )
+            .unwrap();
+        assert_eq!(lst, STATUS_PIPE_LISTENING);
+
+        // Assign SECURITY_IDENTIFICATION impersonation token to client thread.
+        let cli_primary = h.procs.get(h.cli_pid).unwrap().token.unwrap();
+        let ident_tok = duplicate_impersonation_token(
+            cli_primary,
+            SECURITY_IDENTIFICATION,
+            &mut h.store,
+            &mut h.tokens,
+        )
+        .unwrap();
+        h.threads.get_mut(h.cli_tid).unwrap().token = Some(ident_tok);
+
+        let (cli_obj, _) = h
+            .pipes
+            .open_pipe_client(
+                &ascii_to_utf16("fixpipe"),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                0,
+                h.cli_tid,
+                &mut h.store,
+                &mut h.fds,
+                &mut h.async_io,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+            )
+            .unwrap();
+        let cli_h = h.alloc_handle(h.cli_pid, cli_obj, rw_access);
+        let _ = h.store.release(cli_obj);
+        h.pipes
+            .handle_set_named_pipe_info(
+                h.cli_tid,
+                cli_h,
+                NAMED_PIPE_MESSAGE_STREAM_READ,
+                &h.store,
+                &h.procs,
+                &h.threads,
+            )
+            .unwrap();
+
+        // FSCTL_PIPE_IMPERSONATE clamps to client's Identification level.
+        let (imp_st, _, _) = h
+            .pipes
+            .handle_pipe_ioctl(
+                srv_obj,
+                FSCTL_PIPE_IMPERSONATE,
+                None,
+                &[],
+                0,
+                h.srv_tid,
+                &mut h.store,
+                &mut h.fds,
+                &mut h.async_io,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+                &mut h.tokens,
+            )
+            .unwrap();
+        assert_eq!(imp_st, STATUS_SUCCESS);
+        let srv_tok_obj = h.threads.get(h.srv_tid).unwrap().token.unwrap();
+        let srv_tok = match h.store.get(srv_tok_obj).unwrap().kind {
+            ObjectKind::Token(idx) => h.tokens.get(idx).unwrap(),
+            _ => unreachable!(),
+        };
+        assert!(!srv_tok.primary);
+        assert_eq!(srv_tok.impersonation_level, SECURITY_IDENTIFICATION);
+
+        // FSCTL_PIPE_TRANSCEIVE with async_id: None preserves peer WaitWakeup on WouldBlock.
+        let srv_fd = h.pipes.fd_id_for_obj(&h.store, srv_obj).unwrap();
+        let ev = h
+            .sync
+            .create_event(
+                &mut h.store,
+                &h.ns,
+                &mut h.procs.get_mut(h.srv_pid).unwrap().handles,
+                0x001F_0003,
+                true,
+                false,
+                &[],
+            )
+            .unwrap();
+        let srv_rd_aid = h.new_async(h.srv_tid, srv_fd, AsyncQueueType::Read);
+        h.async_io
+            .set_async_event(srv_rd_aid, ev.obj, &mut h.store, &mut h.sync);
+        let mut wait = SelectOpWait {
+            op: SelectOpcode::Wait as i32,
+            handles: [0; crate::protocol::MAXIMUM_WAIT_OBJECTS],
+            __pad: 0,
+        };
+        wait.handles[0] = ev.handle;
+        assert_eq!(
+            h.select
+                .select_op(
+                    h.srv_pid,
+                    h.srv_tid,
+                    777,
+                    0,
+                    TIMEOUT_INFINITE,
+                    &SelectOp { wait },
+                    8,
+                    0,
+                    Default::default(),
+                    &mut h.store,
+                    &mut h.procs.get_mut(h.srv_pid).unwrap().handles,
+                    &mut h.sync,
+                    100,
+                    100,
+                )
+                .status,
+            STATUS_PENDING
+        );
+        let (pr_st, _, _) = h
+            .pipes
+            .handle_pipe_read(
+                srv_obj,
+                Some(srv_rd_aid),
+                64,
+                &h.fds,
+                &mut h.async_io,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+            )
+            .unwrap();
+        assert_eq!(pr_st, STATUS_PENDING);
+        let (tx_st, tx_out, tx_wakeups) = h
+            .pipes
+            .handle_pipe_ioctl(
+                cli_obj,
+                FSCTL_PIPE_TRANSCEIVE,
+                None,
+                b"hello",
+                64,
+                h.cli_tid,
+                &mut h.store,
+                &mut h.fds,
+                &mut h.async_io,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+                &mut h.tokens,
+            )
+            .unwrap();
+        assert_eq!(tx_st, STATUS_PIPE_EMPTY);
+        assert!(tx_out.is_empty());
+        assert_eq!(h.async_status(srv_rd_aid), (STATUS_SUCCESS, 5, b"hello".to_vec()));
+        assert!(tx_wakeups.iter().any(|w| {
+            w.tid == h.srv_tid && w.reply.cookie == 777 && w.reply.signaled == STATUS_WAIT_0 as i32
+        }));
+
+        // Fill client socket send buffer to trigger EAGAIN on FSCTL_PIPE_TRANSCEIVE.
+        let cli_fd = h.pipes.fd_id_for_obj(&h.store, cli_obj).unwrap();
+        let cli_raw = h.fds.get_unix_fd(cli_fd).unwrap();
+        let filler = vec![0x55u8; 4096];
+        let mut sent_count = 0usize;
+        while sock_send_nonblock(cli_raw, &filler).is_ok() {
+            sent_count += 1;
+        }
+        assert!(sent_count > 0);
+        assert_eq!(
+            h.pipes
+                .handle_pipe_ioctl(
+                    cli_obj,
+                    FSCTL_PIPE_TRANSCEIVE,
+                    None,
+                    b"blocked",
+                    64,
+                    h.cli_tid,
+                    &mut h.store,
+                    &mut h.fds,
+                    &mut h.async_io,
+                    &mut h.sync,
+                    &mut h.select,
+                    &mut h.completions,
+                    &mut h.procs,
+                    &mut h.threads,
+                    &mut h.tokens,
+                )
+                .unwrap_err(),
+            STATUS_PIPE_BUSY
+        );
+        let tx_buf_aid = h.new_async(h.cli_tid, cli_fd, AsyncQueueType::Read);
+        let (tx_buf_st, _, _) = h
+            .pipes
+            .handle_pipe_ioctl(
+                cli_obj,
+                FSCTL_PIPE_TRANSCEIVE,
+                Some(tx_buf_aid),
+                b"queued-tx",
+                64,
+                h.cli_tid,
+                &mut h.store,
+                &mut h.fds,
+                &mut h.async_io,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+                &mut h.tokens,
+            )
+            .unwrap();
+        assert_eq!(tx_buf_st, STATUS_PENDING);
+        // Drain filler messages on server, fire POLLOUT to flush buffered transceive write.
+        for _ in 0..sent_count {
+            let _ = h.pipes.handle_pipe_read(
+                srv_obj,
+                None,
+                4096,
+                &h.fds,
+                &mut h.async_io,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+            );
+        }
+        h.pipes.on_poll_event(
+            cli_fd,
+            libc::POLLOUT as u32,
+            &mut h.fds,
+            &mut h.async_io,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.completions,
+            &mut h.procs,
+            &mut h.threads,
+        );
+        assert_eq!(h.async_status(tx_buf_aid).0, STATUS_PENDING);
+        let (_, rx_tx, _) = h
+            .pipes
+            .handle_pipe_read(
+                srv_obj,
+                None,
+                64,
+                &h.fds,
+                &mut h.async_io,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+            )
+            .unwrap();
+        assert_eq!(rx_tx, b"queued-tx");
+        h.pipes
+            .handle_pipe_write(
+                srv_obj,
+                None,
+                b"reply-tx",
+                &mut h.fds,
+                &mut h.async_io,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+            )
+            .unwrap();
+        assert_eq!(
+            h.async_status(tx_buf_aid),
+            (STATUS_SUCCESS, 8, b"reply-tx".to_vec())
+        );
+
+        // FSCTL_PIPE_WAIT prunes terminated/timed-out AsyncIds on subsequent wait calls.
+        let dir_fd = h.pipes.fd_id_for_obj(&h.store, dir_obj).unwrap();
+        let w1 = h.new_async(h.cli_tid, dir_fd, AsyncQueueType::Wait);
+        let w2 = h.new_async(h.cli_tid, dir_fd, AsyncQueueType::Wait);
+        let wbuf = Harness::build_wait_buf("fixpipe", true, 0);
+        assert_eq!(
+            h.pipes
+                .handle_pipe_ioctl(
+                    dir_obj,
+                    FSCTL_PIPE_WAIT,
+                    Some(w1),
+                    &wbuf,
+                    0,
+                    h.cli_tid,
+                    &mut h.store,
+                    &mut h.fds,
+                    &mut h.async_io,
+                    &mut h.sync,
+                    &mut h.select,
+                    &mut h.completions,
+                    &mut h.procs,
+                    &mut h.threads,
+                    &mut h.tokens,
+                )
+                .unwrap()
+                .0,
+            STATUS_PENDING
+        );
+        let _ = h.async_io.expire_timeouts(
+            clock_monotonic_ns().saturating_add(1),
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.completions,
+            &mut h.procs,
+            &mut h.threads,
+        );
+        assert_eq!(h.async_status(w1).0, STATUS_IO_TIMEOUT);
+        assert_eq!(
+            h.pipes
+                .handle_pipe_ioctl(
+                    dir_obj,
+                    FSCTL_PIPE_WAIT,
+                    Some(w2),
+                    &Harness::build_wait_buf("fixpipe", true, -100_000_000),
+                    0,
+                    h.cli_tid,
+                    &mut h.store,
+                    &mut h.fds,
+                    &mut h.async_io,
+                    &mut h.sync,
+                    &mut h.select,
+                    &mut h.completions,
+                    &mut h.procs,
+                    &mut h.threads,
+                    &mut h.tokens,
+                )
+                .unwrap()
+                .0,
+            STATUS_PENDING
+        );
+        let pipe_id = h.pipes.find_pipe_by_name(&ascii_to_utf16("fixpipe")).unwrap();
+        assert_eq!(h.pipes.pipes.get(pipe_id).unwrap().waiters, vec![w2]);
+
+        // DISCONNECT -> IMPERSONATE fails -> LISTEN (async_id: None) returns STATUS_PIPE_LISTENING and wakes w2.
+        h.pipes
+            .handle_pipe_ioctl(
+                srv_obj,
+                FSCTL_PIPE_DISCONNECT,
+                None,
+                &[],
+                0,
+                h.srv_tid,
+                &mut h.store,
+                &mut h.fds,
+                &mut h.async_io,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+                &mut h.tokens,
+            )
+            .unwrap();
+        assert_eq!(
+            h.pipes
+                .handle_pipe_ioctl(
+                    srv_obj,
+                    FSCTL_PIPE_IMPERSONATE,
+                    None,
+                    &[],
+                    0,
+                    h.srv_tid,
+                    &mut h.store,
+                    &mut h.fds,
+                    &mut h.async_io,
+                    &mut h.sync,
+                    &mut h.select,
+                    &mut h.completions,
+                    &mut h.procs,
+                    &mut h.threads,
+                    &mut h.tokens,
+                )
+                .unwrap_err(),
+            STATUS_INVALID_PIPE_STATE
+        );
+        let (relisten_st, _, _) = h
+            .pipes
+            .handle_pipe_ioctl(
+                srv_obj,
+                FSCTL_PIPE_LISTEN,
+                None,
+                &[],
+                0,
+                h.srv_tid,
+                &mut h.store,
+                &mut h.fds,
+                &mut h.async_io,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+                &mut h.tokens,
+            )
+            .unwrap();
+        assert_eq!(relisten_st, STATUS_PIPE_LISTENING);
+        assert_eq!(h.async_status(w2).0, STATUS_SUCCESS);
     }
 }

@@ -32,7 +32,8 @@ use wineserver_rs::protocol::{
     HANDLE_FLAG_PROTECT_FROM_CLOSE, InitFirstThreadReply, InitFirstThreadRequest,
     InitThreadReply, InitThreadRequest, KEY_ALL_ACCESS, KEY_BASIC_INFO, KEY_QUERY_VALUE,
     KEY_VALUE_PARTIAL_INFO, NewProcessReply, NewProcessRequest, NewThreadReply, NewThreadRequest,
-    OBJ_CASE_INSENSITIVE, OBJ_OPENLINK, OpenDirectoryReply, OpenDirectoryRequest, OpenKeyReply,
+    OBJ_CASE_INSENSITIVE, OBJ_OPENLINK, OpenDirectoryReply, OpenDirectoryRequest,
+    OpenFileObjectReply, OpenFileObjectRequest, OpenKeyReply,
     OpenKeyRequest, OpenSymlinkReply, OpenSymlinkRequest, OpenTokenReply, OpenTokenRequest,
     QueryEventReply, QueryEventRequest, QueryMutexReply, QueryMutexRequest, QuerySemaphoreReply,
     QuerySemaphoreRequest, QuerySymlinkReply, QuerySymlinkRequest, QueueApcReply, QueueApcRequest,
@@ -42,16 +43,47 @@ use wineserver_rs::protocol::{
     STATUS_HANDLE_NOT_CLOSABLE,
     STATUS_INVALID_HANDLE, STATUS_PENDING, STATUS_SUCCESS, STATUS_USER_APC,
     SelectOp, SelectOpKeyedEvent, SelectOpSignalAndWait, SelectOpWait, SelectOpcode, SelectReply,
-    SelectRequest, SetHandleInfoReply, SetHandleInfoRequest, SetJobCompletionPortRequest,
-    SetKeyValueRequest, SetRegistryNotificationRequest, SetTimerReply, SetTimerRequest,
-    TOKEN_DUPLICATE, TOKEN_QUERY, UserApc, WakeUpReply, decode_req,
+    SelectRequest, SetFdDispInfoRequest, SetHandleInfoReply, SetHandleInfoRequest,
+    SetIrpResultRequest, SetJobCompletionPortRequest, SetKeyValueRequest,
+    SetNamedPipeInfoRequest, SetRegistryNotificationRequest, SetTimerReply, SetTimerRequest,
+    TOKEN_DUPLICATE, TOKEN_QUERY, UserApc, WakeUpReply,
+    AFD_POLL_READ, AddCompletionRequest, CreateCompletionReply, CreateCompletionRequest,
+    CreateDeviceManagerReply, CreateDeviceManagerRequest, CreateDeviceReply, CreateDeviceRequest,
+    CreateFileReply, CreateFileRequest, CreateMappingReply, CreateMappingRequest,
+    CreateNamedPipeReply, CreateNamedPipeRequest, D3DKMT_MUTEX, D3DKMT_RESOURCE, D3DKMT_SYNC,
+    D3dkmtMutexAcquireReply, D3dkmtMutexAcquireRequest, D3dkmtMutexReleaseRequest,
+    D3dkmtObjectCreateReply, D3dkmtObjectCreateRequest, D3dkmtObjectOpenReply,
+    D3dkmtObjectOpenRequest, D3dkmtObjectQueryReply, D3dkmtObjectQueryRequest,
+    D3dkmtShareObjectsReply, D3dkmtShareObjectsRequest, FILE_DIRECTORY_FILE,
+    FILE_NON_DIRECTORY_FILE, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_OPEN, FILE_OPEN_IF,
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FSCTL_PIPE_LISTEN, GetDirectoryCacheEntryReply,
+    GetDirectoryCacheEntryRequest, GetHandleFdReply, GetHandleFdRequest, GetHandleUnixNameReply,
+    GetHandleUnixNameRequest, GetMappingInfoReply, GetMappingInfoRequest,
+    GetNextDeviceRequestReply, GetNextDeviceRequestRequest, GetObjectTypesReply,
+    GetObjectTypesRequest, GetTcpConnectionsReply, GetTcpConnectionsRequest,
+    GetThreadCompletionReply, GetThreadCompletionRequest, IOCTL_AFD_BIND, IOCTL_AFD_GETSOCKNAME,
+    IOCTL_AFD_LISTEN, IOCTL_AFD_POLL, IOCTL_AFD_WINE_ACCEPT, IOCTL_AFD_WINE_CONNECT,
+    IOCTL_AFD_WINE_CREATE, IoctlRequest, IsSameMappingRequest, LoadRegistryRequest,
+    LockFileReply, LockFileRequest, MapViewRequest, OpenMappingReply, OpenMappingRequest,
+    QueryCompletionReply, QueryCompletionRequest, QueryDirectoryFileReply,
+    QueryDirectoryFileRequest, ReadChangeRequest, ReadDirectoryChangesRequest, ReadRequest,
+    RemoveCompletionReply, RemoveCompletionRequest, SEC_COMMIT, STATUS_FILE_LOCK_CONFLICT,
+    STATUS_PRIVILEGE_NOT_HELD, SendSocketReply, SendSocketRequest, UnlockFileRequest,
+    UnmapViewRequest, WriteRequest, AsyncData, decode_req,
 };
 use wineserver_rs::registry::{ascii_to_utf16, bytes_to_utf16, utf16_to_bytes};
 use wineserver_rs::server_dir::{
     SERVER_LOCK_NAME, SERVER_SOCKET_NAME, is_lock_held, server_dir_for_prefix,
 };
+use wineserver_rs::standalone::completion::IO_COMPLETION_ALL_ACCESS;
 use wineserver_rs::standalone::handle::PSEUDO_CURRENT_PROCESS;
+use wineserver_rs::standalone::mapping::{SECTION_ALL_ACCESS, SECTION_MAP_READ};
+use wineserver_rs::standalone::named_pipe::{
+    FILE_PIPE_BYTE_STREAM_MODE, FILE_PIPE_QUEUE_OPERATION,
+};
 use wineserver_rs::standalone::select::clock_monotonic_ns;
+use wineserver_rs::standalone::sock::{WS_AF_INET, WS_IPPROTO_TCP, WS_SOCK_STREAM};
 use wineserver_rs::wire::{
     create_pipe_cloexec, create_unix_socketpair, read_exact_fd, read_raw_reply, recv_fd_msg,
     recv_server_fd_from_server, send_client_fd_to_server, write_raw_request,
@@ -105,6 +137,37 @@ fn cleanup_fsync_shm(prefix_ino: u64) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncTierMode {
+    Auto,
+    Fsync,
+    ServerOnly,
+}
+
+impl SyncTierMode {
+    fn name(self) -> &'static str {
+        match self {
+            SyncTierMode::Auto => "tier1-auto",
+            SyncTierMode::Fsync => "tier2-fsync",
+            SyncTierMode::ServerOnly => "tier3-server-only",
+        }
+    }
+
+    fn apply(self, cmd: &mut Command) {
+        match self {
+            SyncTierMode::Auto => {
+                cmd.env_remove("PROTON_NO_NTSYNC").env_remove("WINEFSYNC");
+            }
+            SyncTierMode::Fsync => {
+                cmd.env("PROTON_NO_NTSYNC", "1").env("WINEFSYNC", "1");
+            }
+            SyncTierMode::ServerOnly => {
+                cmd.env("PROTON_NO_NTSYNC", "1").env("WINEFSYNC", "0");
+            }
+        }
+    }
+}
+
 struct ServerGuard {
     label: &'static str,
     child: Child,
@@ -119,7 +182,14 @@ impl ServerGuard {
         self.decoy.id() as i32
     }
 
-    fn spawn(label: &'static str, bin: &Path, args: &[&str], prefix: &Path, envs: &[(&str, &str)]) -> Self {
+    fn spawn_with_tier(
+        label: &'static str,
+        bin: &Path,
+        args: &[&str],
+        prefix: &Path,
+        tier: SyncTierMode,
+        envs: &[(&str, &str)],
+    ) -> Self {
         let prefix_ino = fs::metadata(prefix).expect("prefix metadata").ino();
         let server_dir = server_dir_for_prefix(prefix).expect("server_dir_for_prefix");
         let lock_path = server_dir.join(SERVER_LOCK_NAME);
@@ -137,11 +207,10 @@ impl ServerGuard {
             cmd.arg(arg);
         }
         cmd.env("WINEPREFIX", prefix)
-            .env_remove("PROTON_NO_NTSYNC")
-            .env_remove("WINEFSYNC")
             .env_remove("WINEARCH")
             .env_remove("WINEDEBUG")
             .env_remove("DOLPHIN_WINESERVER_STATS");
+        tier.apply(&mut cmd);
         for &(k, v) in envs {
             cmd.env(k, v);
         }
@@ -218,22 +287,30 @@ impl Drop for ServerGuard {
     }
 }
 
-fn spawn_pair(envs: &[(&str, &str)]) -> Option<(tempfile::TempDir, tempfile::TempDir, ServerGuard, ServerGuard)> {
+fn spawn_pair_tier(
+    tier: SyncTierMode,
+    envs: &[(&str, &str)],
+) -> Option<(tempfile::TempDir, tempfile::TempDir, ServerGuard, ServerGuard)> {
     let Some(c_bin) = find_c_wineserver() else {
         eprintln!("skipping differential_oracle: C wineserver not found");
         return None;
     };
     let rs_prefix = tempfile::tempdir().expect("rs tempdir");
     let c_prefix = tempfile::tempdir().expect("c tempdir");
-    let rs_srv = ServerGuard::spawn(
+    let rs_srv = ServerGuard::spawn_with_tier(
         "rust",
         Path::new(env!("CARGO_BIN_EXE_dolphin-wineserver")),
         &["--standalone", "-f"],
         rs_prefix.path(),
+        tier,
         envs,
     );
-    let c_srv = ServerGuard::spawn("c-oracle", &c_bin, &["-f"], c_prefix.path(), envs);
+    let c_srv = ServerGuard::spawn_with_tier("c-oracle", &c_bin, &["-f"], c_prefix.path(), tier, envs);
     Some((rs_prefix, c_prefix, rs_srv, c_srv))
+}
+
+fn spawn_pair(envs: &[(&str, &str)]) -> Option<(tempfile::TempDir, tempfile::TempDir, ServerGuard, ServerGuard)> {
+    spawn_pair_tier(SyncTierMode::Auto, envs)
 }
 
 fn connect_unix(path: &Path) -> OwnedFd {
@@ -1530,6 +1607,688 @@ fn oracle_apc_job_atom_registry_and_token() {
     drop(cthr);
     drop(rchild);
     drop(cchild);
+    drop(rs);
+    drop(c);
+    rs_srv.wait_exit();
+    c_srv.wait_exit();
+}
+
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+const PAGE_READWRITE: u32 = 0x0004;
+const FILE_PIPE_BYTE_STREAM_TYPE: u32 = 0x0000_0000;
+
+fn oracle_read_u32_ne(buf: &[u8], off: usize) -> u32 {
+    u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap())
+}
+
+fn oracle_make_async(handle: u32, event: u32) -> AsyncData {
+    AsyncData {
+        handle,
+        event,
+        apc: 0,
+        apc_context: 0,
+        iosb: 0,
+        user: 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn oracle_create_file(
+    client: &WineClient,
+    nt_name: &str,
+    unix_path: &[u8],
+    access: u32,
+    sharing: u32,
+    create_disp: i32,
+    options: u32,
+    attrs: u32,
+) -> RawReply {
+    client.call(&make_req(
+        RequestCode::CreateFile,
+        &CreateFileRequest {
+            access,
+            sharing,
+            create: create_disp,
+            options,
+            attrs: 0x80,
+            ..Default::default()
+        },
+        encode_obj_attr(0, attrs, nt_name, unix_path),
+        0,
+    ))
+}
+
+fn oracle_open_file_object(
+    client: &WineClient,
+    nt_name: &str,
+    access: u32,
+    sharing: u32,
+    options: u32,
+    attrs: u32,
+) -> RawReply {
+    client.call(&make_req(
+        RequestCode::OpenFileObject,
+        &OpenFileObjectRequest {
+            access,
+            attributes: attrs,
+            rootdir: 0,
+            sharing,
+            options,
+            ..Default::default()
+        },
+        utf16_to_bytes(&ascii_to_utf16(nt_name)),
+        0,
+    ))
+}
+
+fn oracle_afd_create_tcp() -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[0..4].copy_from_slice(&WS_AF_INET.to_ne_bytes());
+    b[4..8].copy_from_slice(&WS_SOCK_STREAM.to_ne_bytes());
+    b[8..12].copy_from_slice(&WS_IPPROTO_TCP.to_ne_bytes());
+    b
+}
+
+fn oracle_sockaddr_in(ip: [u8; 4], port: u16) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[0..2].copy_from_slice(&(WS_AF_INET as i16).to_ne_bytes());
+    b[2..4].copy_from_slice(&port.to_be_bytes());
+    b[4..8].copy_from_slice(&ip);
+    b
+}
+
+fn parse_object_type_names(data: &[u8], count: u32) -> Vec<String> {
+    let mut out = Vec::with_capacity(count as usize);
+    let mut off = 0usize;
+    for _ in 0..count {
+        if off + 44 > data.len() {
+            break;
+        }
+        let name_len = oracle_read_u32_ne(data, off) as usize;
+        if off + 44 + name_len > data.len() {
+            break;
+        }
+        let name_u16 = bytes_to_utf16(&data[off + 44..off + 44 + name_len]);
+        out.push(String::from_utf16_lossy(&name_u16));
+        off += (44 + name_len + 3) & !3;
+    }
+    out
+}
+
+fn parse_single_object_type_name(data: &[u8]) -> String {
+    let name_len = oracle_read_u32_ne(data, 0) as usize;
+    String::from_utf16_lossy(&bytes_to_utf16(&data[44..44 + name_len]))
+}
+
+#[test]
+fn oracle_wave3b_files_mappings_pipes_sockets_iocp() {
+    let mut tiers = Vec::new();
+    if Path::new("/dev/ntsync").exists() {
+        tiers.push(SyncTierMode::Auto);
+    }
+    tiers.push(SyncTierMode::Fsync);
+    tiers.push(SyncTierMode::ServerOnly);
+
+    for tier in tiers {
+        let Some((rs_prefix, c_prefix, mut rs_srv, mut c_srv)) = spawn_pair_tier(tier, &[]) else {
+            return;
+        };
+        let tname = tier.name();
+        let mut rs = WineClient::connect("rust", &rs_srv);
+        let mut c = WineClient::connect("c-oracle", &c_srv);
+        rs.init_first_thread();
+        c.init_first_thread();
+        match tier {
+            SyncTierMode::Auto => {
+                assert_ne!(rs.inproc_device, 0, "{tname} rs ntsync");
+                assert_ne!(c.inproc_device, 0, "{tname} c ntsync");
+                assert_ne!(rs.inproc_device, FSYNC_USED_BY_SERVER);
+                assert_ne!(c.inproc_device, FSYNC_USED_BY_SERVER);
+            }
+            SyncTierMode::Fsync => {
+                assert_eq!(rs.inproc_device, FSYNC_USED_BY_SERVER, "{tname} rs fsync");
+                assert_eq!(c.inproc_device, FSYNC_USED_BY_SERVER, "{tname} c fsync");
+            }
+            SyncTierMode::ServerOnly => {
+                assert_eq!(rs.inproc_device, 0, "{tname} rs server-only");
+                assert_eq!(c.inproc_device, 0, "{tname} c server-only");
+            }
+        }
+
+        // 1. Files + get_handle_fd + get_handle_unix_name + lock/unlock + set_fd_disp_info.
+        let rs_file = rs_prefix.path().join("oracle_w3b.bin");
+        let c_file = c_prefix.path().join("oracle_w3b.bin");
+        let rf_r = oracle_create_file(
+            &rs,
+            "",
+            rs_file.as_os_str().as_bytes(),
+            FILE_ALL_ACCESS | DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN_IF,
+            FILE_NON_DIRECTORY_FILE,
+            0,
+        );
+        let cf_r = oracle_create_file(
+            &c,
+            "",
+            c_file.as_os_str().as_bytes(),
+            FILE_ALL_ACCESS | DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN_IF,
+            FILE_NON_DIRECTORY_FILE,
+            0,
+        );
+        assert_eq!(rf_r.error(), cf_r.error(), "{tname} create_file");
+        let rfh1 = decode_reply::<CreateFileReply>(&rf_r).handle;
+        let cfh1 = decode_reply::<CreateFileReply>(&cf_r).handle;
+
+        let rfd_r = rs.call(&make_req(RequestCode::GetHandleFd, &GetHandleFdRequest { handle: rfh1, ..Default::default() }, Vec::new(), 0));
+        let cfd_r = c.call(&make_req(RequestCode::GetHandleFd, &GetHandleFdRequest { handle: cfh1, ..Default::default() }, Vec::new(), 0));
+        assert_eq!(rfd_r.error(), cfd_r.error(), "{tname} get_handle_fd");
+        let rfd_rep: GetHandleFdReply = decode_reply(&rfd_r);
+        let cfd_rep: GetHandleFdReply = decode_reply(&cfd_r);
+        assert_eq!(
+            (rfd_rep.r#type, rfd_rep.cacheable, rfd_rep.access, rfd_rep.options),
+            (cfd_rep.r#type, cfd_rep.cacheable, cfd_rep.access, cfd_rep.options),
+            "{tname} get_handle_fd header"
+        );
+        let (rtok, rs_fd) = rs.recv_server_fd_timeout(2000).expect("rs get_handle_fd scm_rights");
+        let (ctok, c_fd) = c.recv_server_fd_timeout(2000).expect("c get_handle_fd scm_rights");
+        assert_eq!(rtok, rfh1);
+        assert_eq!(ctok, cfh1);
+        unsafe {
+            assert_eq!(libc::write(rs_fd.as_raw_fd(), b"0123456789abcdef".as_ptr() as *const _, 16), 16);
+            assert_eq!(libc::write(c_fd.as_raw_fd(), b"0123456789abcdef".as_ptr() as *const _, 16), 16);
+        }
+        drop(rs_fd);
+        drop(c_fd);
+
+        let ru_r = rs.call(&make_req(RequestCode::GetHandleUnixName, &GetHandleUnixNameRequest { handle: rfh1, ..Default::default() }, Vec::new(), 512));
+        let cu_r = c.call(&make_req(RequestCode::GetHandleUnixName, &GetHandleUnixNameRequest { handle: cfh1, ..Default::default() }, Vec::new(), 512));
+        assert_eq!(ru_r.error(), cu_r.error(), "{tname} get_handle_unix_name");
+        assert_eq!(
+            &ru_r.data[..decode_reply::<GetHandleUnixNameReply>(&ru_r).name_len as usize],
+            rs_file.as_os_str().as_bytes()
+        );
+        assert_eq!(
+            &cu_r.data[..decode_reply::<GetHandleUnixNameReply>(&cu_r).name_len as usize],
+            c_file.as_os_str().as_bytes()
+        );
+
+        let rfh2 = decode_reply::<CreateFileReply>(&oracle_create_file(
+            &rs, "", rs_file.as_os_str().as_bytes(),
+            FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, FILE_NON_DIRECTORY_FILE, 0,
+        )).handle;
+        let cfh2 = decode_reply::<CreateFileReply>(&oracle_create_file(
+            &c, "", c_file.as_os_str().as_bytes(),
+            FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, FILE_NON_DIRECTORY_FILE, 0,
+        )).handle;
+
+        let rl1 = rs.call(&make_req(RequestCode::LockFile, &LockFileRequest { handle: rfh1, offset: 0, count: 8, shared: 0, wait: 0, ..Default::default() }, Vec::new(), 0));
+        let cl1 = c.call(&make_req(RequestCode::LockFile, &LockFileRequest { handle: cfh1, offset: 0, count: 8, shared: 0, wait: 0, ..Default::default() }, Vec::new(), 0));
+        assert_eq!(rl1.error(), cl1.error(), "{tname} lock_file ok");
+        assert_eq!(decode_reply::<LockFileReply>(&rl1).handle, decode_reply::<LockFileReply>(&cl1).handle);
+        let rl2 = rs.call(&make_req(RequestCode::LockFile, &LockFileRequest { handle: rfh2, offset: 4, count: 8, shared: 0, wait: 0, ..Default::default() }, Vec::new(), 0));
+        let cl2 = c.call(&make_req(RequestCode::LockFile, &LockFileRequest { handle: cfh2, offset: 4, count: 8, shared: 0, wait: 0, ..Default::default() }, Vec::new(), 0));
+        assert_eq!(rl2.error(), cl2.error(), "{tname} lock_file conflict");
+        assert_eq!(rl2.error(), STATUS_FILE_LOCK_CONFLICT);
+        assert_eq!(
+            rs.call(&make_req(RequestCode::UnlockFile, &UnlockFileRequest { handle: rfh1, offset: 0, count: 8, ..Default::default() }, Vec::new(), 0)).error(),
+            c.call(&make_req(RequestCode::UnlockFile, &UnlockFileRequest { handle: cfh1, offset: 0, count: 8, ..Default::default() }, Vec::new(), 0)).error()
+        );
+
+        // 2. Mapping + __wine_user_shared_data.
+        let rmap = rs.call(&make_req(
+            RequestCode::CreateMapping,
+            &CreateMappingRequest { access: SECTION_ALL_ACCESS, size: 4096, file_access: FILE_READ_DATA | FILE_WRITE_DATA, flags: SEC_COMMIT | PAGE_READWRITE, file_handle: rfh1, ..Default::default() },
+            encode_obj_attr(0, OBJ_CASE_INSENSITIVE, r"\BaseNamedObjects\OracleW3bMap", &[]),
+            0,
+        ));
+        let cmap = c.call(&make_req(
+            RequestCode::CreateMapping,
+            &CreateMappingRequest { access: SECTION_ALL_ACCESS, size: 4096, file_access: FILE_READ_DATA | FILE_WRITE_DATA, flags: SEC_COMMIT | PAGE_READWRITE, file_handle: cfh1, ..Default::default() },
+            encode_obj_attr(0, OBJ_CASE_INSENSITIVE, r"\BaseNamedObjects\OracleW3bMap", &[]),
+            0,
+        ));
+        assert_eq!(rmap.error(), cmap.error(), "{tname} create_mapping");
+        let rmh = decode_reply::<CreateMappingReply>(&rmap).handle;
+        let cmh = decode_reply::<CreateMappingReply>(&cmap).handle;
+        let rgmi = rs.call(&make_req(RequestCode::GetMappingInfo, &GetMappingInfoRequest { handle: rmh, access: SECTION_MAP_READ, ..Default::default() }, Vec::new(), 256));
+        let cgmi = c.call(&make_req(RequestCode::GetMappingInfo, &GetMappingInfoRequest { handle: cmh, access: SECTION_MAP_READ, ..Default::default() }, Vec::new(), 256));
+        assert_eq!(rgmi.error(), cgmi.error(), "{tname} get_mapping_info");
+        assert_eq!(decode_reply::<GetMappingInfoReply>(&rgmi).size, decode_reply::<GetMappingInfoReply>(&cgmi).size);
+
+        let base = 0x0000_0001_3000_0000u64;
+        assert_eq!(
+            rs.call(&make_req(RequestCode::MapView, &MapViewRequest { mapping: rmh, access: SECTION_MAP_READ, base, size: 4096, start: 0, ..Default::default() }, Vec::new(), 0)).error(),
+            c.call(&make_req(RequestCode::MapView, &MapViewRequest { mapping: cmh, access: SECTION_MAP_READ, base, size: 4096, start: 0, ..Default::default() }, Vec::new(), 0)).error(),
+            "{tname} map_view"
+        );
+        assert_eq!(
+            rs.call(&make_req(RequestCode::IsSameMapping, &IsSameMappingRequest { base1: base, base2: base, ..Default::default() }, Vec::new(), 0)).error(),
+            c.call(&make_req(RequestCode::IsSameMapping, &IsSameMappingRequest { base1: base, base2: base, ..Default::default() }, Vec::new(), 0)).error(),
+            "{tname} is_same_mapping"
+        );
+        assert_eq!(
+            rs.call(&make_req(RequestCode::UnmapView, &UnmapViewRequest { base, ..Default::default() }, Vec::new(), 0)).error(),
+            c.call(&make_req(RequestCode::UnmapView, &UnmapViewRequest { base, ..Default::default() }, Vec::new(), 0)).error(),
+            "{tname} unmap_view"
+        );
+
+        let r_usd = rs.call(&make_req(RequestCode::OpenMapping, &OpenMappingRequest { access: SECTION_MAP_READ, attributes: OBJ_CASE_INSENSITIVE, ..Default::default() }, utf16_to_bytes(&ascii_to_utf16(r"\KernelObjects\__wine_user_shared_data")), 0));
+        let c_usd = c.call(&make_req(RequestCode::OpenMapping, &OpenMappingRequest { access: SECTION_MAP_READ, attributes: OBJ_CASE_INSENSITIVE, ..Default::default() }, utf16_to_bytes(&ascii_to_utf16(r"\KernelObjects\__wine_user_shared_data")), 0));
+        assert_eq!(r_usd.error(), c_usd.error(), "{tname} open __wine_user_shared_data");
+        rs.close_handle(decode_reply::<OpenMappingReply>(&r_usd).handle);
+        c.close_handle(decode_reply::<OpenMappingReply>(&c_usd).handle);
+        rs.close_handle(rmh);
+        c.close_handle(cmh);
+
+        // Delete-on-close parity.
+        assert_eq!(
+            rs.call(&make_req(RequestCode::SetFdDispInfo, &SetFdDispInfoRequest { handle: rfh1, flags: 1, ..Default::default() }, Vec::new(), 0)).error(),
+            c.call(&make_req(RequestCode::SetFdDispInfo, &SetFdDispInfoRequest { handle: cfh1, flags: 1, ..Default::default() }, Vec::new(), 0)).error(),
+            "{tname} set_fd_disp_info"
+        );
+        rs.close_handle(rfh2);
+        c.close_handle(cfh2);
+        rs.close_handle(rfh1);
+        c.close_handle(cfh1);
+        assert_eq!(rs_file.exists(), c_file.exists(), "{tname} delete-on-close existence");
+
+        // 3. NamedPipe create/listen/connect/rw/query_directory_file.
+        let ppath = r"\Device\NamedPipe\OracleW3bPipe";
+        let np_req = CreateNamedPipeRequest {
+            access: GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
+            sharing: FILE_SHARE_READ | FILE_SHARE_WRITE,
+            disposition: FILE_OPEN_IF as u32,
+            maxinstances: 2,
+            outsize: 4096,
+            insize: 4096,
+            timeout: -50_000_000,
+            flags: FILE_PIPE_BYTE_STREAM_TYPE | FILE_PIPE_BYTE_STREAM_MODE | FILE_PIPE_QUEUE_OPERATION,
+            ..Default::default()
+        };
+        let rnp = rs.call(&make_req(RequestCode::CreateNamedPipe, &np_req, encode_obj_attr(0, OBJ_CASE_INSENSITIVE, ppath, &[]), 0));
+        let cnp = c.call(&make_req(RequestCode::CreateNamedPipe, &np_req, encode_obj_attr(0, OBJ_CASE_INSENSITIVE, ppath, &[]), 0));
+        assert_eq!(rnp.error(), cnp.error(), "{tname} create_named_pipe");
+        let rps = decode_reply::<CreateNamedPipeReply>(&rnp).handle;
+        let cps = decode_reply::<CreateNamedPipeReply>(&cnp).handle;
+        assert_eq!(
+            rs.call(&make_req(RequestCode::Ioctl, &IoctlRequest { code: FSCTL_PIPE_LISTEN, r#async: oracle_make_async(rps, 0), ..Default::default() }, Vec::new(), 0)).error(),
+            c.call(&make_req(RequestCode::Ioctl, &IoctlRequest { code: FSCTL_PIPE_LISTEN, r#async: oracle_make_async(cps, 0), ..Default::default() }, Vec::new(), 0)).error(),
+            "{tname} FSCTL_PIPE_LISTEN"
+        );
+        let rpc_r = oracle_open_file_object(&rs, ppath, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OBJ_CASE_INSENSITIVE);
+        let cpc_r = oracle_open_file_object(&c, ppath, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OBJ_CASE_INSENSITIVE);
+        assert_eq!(rpc_r.error(), cpc_r.error(), "{tname} open named pipe client");
+        let rpc = decode_reply::<OpenFileObjectReply>(&rpc_r).handle;
+        let cpc = decode_reply::<OpenFileObjectReply>(&cpc_r).handle;
+        assert_eq!(
+            rs.call(&make_req(RequestCode::SetNamedPipeInfo, &SetNamedPipeInfoRequest { handle: rpc, flags: FILE_PIPE_BYTE_STREAM_MODE | FILE_PIPE_QUEUE_OPERATION, ..Default::default() }, Vec::new(), 0)).error(),
+            c.call(&make_req(RequestCode::SetNamedPipeInfo, &SetNamedPipeInfoRequest { handle: cpc, flags: FILE_PIPE_BYTE_STREAM_MODE | FILE_PIPE_QUEUE_OPERATION, ..Default::default() }, Vec::new(), 0)).error(),
+            "{tname} set_named_pipe_info"
+        );
+        assert_eq!(
+            rs.call(&make_req(RequestCode::Write, &WriteRequest { r#async: oracle_make_async(rpc, 0), ..Default::default() }, b"oracle!".to_vec(), 0)).error(),
+            c.call(&make_req(RequestCode::Write, &WriteRequest { r#async: oracle_make_async(cpc, 0), ..Default::default() }, b"oracle!".to_vec(), 0)).error(),
+            "{tname} pipe write"
+        );
+        let rrd = rs.call(&make_req(RequestCode::Read, &ReadRequest { r#async: oracle_make_async(rps, 0), ..Default::default() }, Vec::new(), 32));
+        let crd = c.call(&make_req(RequestCode::Read, &ReadRequest { r#async: oracle_make_async(cps, 0), ..Default::default() }, Vec::new(), 32));
+        assert_eq!(rrd.error(), crd.error(), "{tname} pipe read");
+        assert_eq!(rrd.data, crd.data, "{tname} pipe read data");
+
+        let rpd = decode_reply::<OpenFileObjectReply>(&oracle_open_file_object(&rs, r"\Device\NamedPipe\", FILE_READ_DATA | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, OBJ_CASE_INSENSITIVE)).handle;
+        let cpd = decode_reply::<OpenFileObjectReply>(&oracle_open_file_object(&c, r"\Device\NamedPipe\", FILE_READ_DATA | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_DIRECTORY_FILE, OBJ_CASE_INSENSITIVE)).handle;
+        let rqdf = rs.call(&make_req(RequestCode::QueryDirectoryFile, &QueryDirectoryFileRequest { handle: rpd, restart_scan: 1, ..Default::default() }, utf16_to_bytes(&ascii_to_utf16("*OracleW3b*")), 4096));
+        let cqdf = c.call(&make_req(RequestCode::QueryDirectoryFile, &QueryDirectoryFileRequest { handle: cpd, restart_scan: 1, ..Default::default() }, utf16_to_bytes(&ascii_to_utf16("*OracleW3b*")), 4096));
+        assert_eq!(rqdf.error(), cqdf.error(), "{tname} query_directory_file");
+        assert_eq!(decode_reply::<QueryDirectoryFileReply>(&rqdf).total_len, decode_reply::<QueryDirectoryFileReply>(&cqdf).total_len);
+        rs.close_handle(rpd);
+        c.close_handle(cpd);
+        rs.close_handle(rpc);
+        c.close_handle(cpc);
+        rs.close_handle(rps);
+        c.close_handle(cps);
+
+        // 4. AFD socket loopback parity.
+        let rls = decode_reply::<OpenFileObjectReply>(&oracle_open_file_object(&rs, r"\Device\Afd\Endpoint", GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OBJ_CASE_INSENSITIVE)).handle;
+        let cls = decode_reply::<OpenFileObjectReply>(&oracle_open_file_object(&c, r"\Device\Afd\Endpoint", GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OBJ_CASE_INSENSITIVE)).handle;
+        let rcs = decode_reply::<OpenFileObjectReply>(&oracle_open_file_object(&rs, r"\Device\Afd\Endpoint", GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OBJ_CASE_INSENSITIVE)).handle;
+        let ccs = decode_reply::<OpenFileObjectReply>(&oracle_open_file_object(&c, r"\Device\Afd\Endpoint", GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OBJ_CASE_INSENSITIVE)).handle;
+        let tcp_params = oracle_afd_create_tcp().to_vec();
+        for (lbl, rh, ch) in [("listen", rls, cls), ("client", rcs, ccs)] {
+            assert_eq!(
+                rs.call(&make_req(RequestCode::Ioctl, &IoctlRequest { code: IOCTL_AFD_WINE_CREATE, r#async: oracle_make_async(rh, 0), ..Default::default() }, tcp_params.clone(), 0)).error(),
+                c.call(&make_req(RequestCode::Ioctl, &IoctlRequest { code: IOCTL_AFD_WINE_CREATE, r#async: oracle_make_async(ch, 0), ..Default::default() }, tcp_params.clone(), 0)).error(),
+                "{tname} AFD CREATE {lbl}"
+            );
+        }
+        let mut bind_in = Vec::with_capacity(36);
+        bind_in.extend_from_slice(&0i32.to_ne_bytes());
+        bind_in.extend_from_slice(&oracle_sockaddr_in([127, 0, 0, 1], 0));
+        bind_in.extend_from_slice(&[0u8; 16]);
+        let rbind = rs.call(&make_req(RequestCode::Ioctl, &IoctlRequest { code: IOCTL_AFD_BIND, r#async: oracle_make_async(rls, 0), ..Default::default() }, bind_in.clone(), 16));
+        let cbind = c.call(&make_req(RequestCode::Ioctl, &IoctlRequest { code: IOCTL_AFD_BIND, r#async: oracle_make_async(cls, 0), ..Default::default() }, bind_in, 16));
+        assert_eq!(rbind.error(), cbind.error(), "{tname} AFD BIND");
+        let rgsn = rs.call(&make_req(RequestCode::Ioctl, &IoctlRequest { code: IOCTL_AFD_GETSOCKNAME, r#async: oracle_make_async(rls, 0), ..Default::default() }, Vec::new(), 16));
+        let cgsn = c.call(&make_req(RequestCode::Ioctl, &IoctlRequest { code: IOCTL_AFD_GETSOCKNAME, r#async: oracle_make_async(cls, 0), ..Default::default() }, Vec::new(), 16));
+        assert_eq!(rgsn.error(), cgsn.error(), "{tname} AFD GETSOCKNAME");
+        let rport = u16::from_be_bytes([rgsn.data[2], rgsn.data[3]]);
+        let cport = u16::from_be_bytes([cgsn.data[2], cgsn.data[3]]);
+        let mut lparams = [0u8; 12];
+        lparams[4..8].copy_from_slice(&4i32.to_ne_bytes());
+        assert_eq!(
+            rs.call(&make_req(RequestCode::Ioctl, &IoctlRequest { code: IOCTL_AFD_LISTEN, r#async: oracle_make_async(rls, 0), ..Default::default() }, lparams.to_vec(), 0)).error(),
+            c.call(&make_req(RequestCode::Ioctl, &IoctlRequest { code: IOCTL_AFD_LISTEN, r#async: oracle_make_async(cls, 0), ..Default::default() }, lparams.to_vec(), 0)).error(),
+            "{tname} AFD LISTEN"
+        );
+        let mk_conn = |port: u16| {
+            let mut v = Vec::with_capacity(24);
+            v.extend_from_slice(&16i32.to_ne_bytes());
+            v.extend_from_slice(&1i32.to_ne_bytes());
+            v.extend_from_slice(&oracle_sockaddr_in([127, 0, 0, 1], port));
+            v
+        };
+        let rconn = rs.call(&make_req(RequestCode::Ioctl, &IoctlRequest { code: IOCTL_AFD_WINE_CONNECT, r#async: oracle_make_async(rcs, 0), ..Default::default() }, mk_conn(rport), 0));
+        let cconn = c.call(&make_req(RequestCode::Ioctl, &IoctlRequest { code: IOCTL_AFD_WINE_CONNECT, r#async: oracle_make_async(ccs, 0), ..Default::default() }, mk_conn(cport), 0));
+        assert!(rconn.error() == STATUS_SUCCESS || rconn.error() == STATUS_PENDING);
+        assert!(cconn.error() == STATUS_SUCCESS || cconn.error() == STATUS_PENDING);
+        let mut racc_h = 0u32;
+        let mut cacc_h = 0u32;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && (racc_h == 0 || cacc_h == 0) {
+            if racc_h == 0 {
+                let r = rs.call(&make_req(RequestCode::Ioctl, &IoctlRequest { code: IOCTL_AFD_WINE_ACCEPT, r#async: oracle_make_async(rls, 0), ..Default::default() }, Vec::new(), 4));
+                if r.error() == STATUS_SUCCESS && r.data.len() == 4 {
+                    racc_h = oracle_read_u32_ne(&r.data, 0);
+                }
+            }
+            if cacc_h == 0 {
+                let r = c.call(&make_req(RequestCode::Ioctl, &IoctlRequest { code: IOCTL_AFD_WINE_ACCEPT, r#async: oracle_make_async(cls, 0), ..Default::default() }, Vec::new(), 4));
+                if r.error() == STATUS_SUCCESS && r.data.len() == 4 {
+                    cacc_h = oracle_read_u32_ne(&r.data, 0);
+                }
+            }
+            if racc_h == 0 || cacc_h == 0 {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_ne!(racc_h, 0, "{tname} rs AFD ACCEPT");
+        assert_ne!(cacc_h, 0, "{tname} c AFD ACCEPT");
+
+        let rsnd = rs.call(&make_req(RequestCode::SendSocket, &SendSocketRequest { flags: 0, r#async: oracle_make_async(rcs, 0), ..Default::default() }, Vec::new(), 0));
+        let csnd = c.call(&make_req(RequestCode::SendSocket, &SendSocketRequest { flags: 0, r#async: oracle_make_async(ccs, 0), ..Default::default() }, Vec::new(), 0));
+        assert_eq!(rsnd.error(), csnd.error(), "{tname} send_socket status");
+        assert_eq!(
+            decode_reply::<SendSocketReply>(&rsnd).wait != 0,
+            decode_reply::<SendSocketReply>(&csnd).wait != 0,
+            "{tname} send_socket wait handle presence"
+        );
+
+        let rpoll_in = {
+            let mut v = Vec::with_capacity(32);
+            v.extend_from_slice(&0i64.to_ne_bytes());
+            v.extend_from_slice(&1u32.to_ne_bytes());
+            v.extend_from_slice(&0u32.to_ne_bytes());
+            v.extend_from_slice(&(racc_h as u64).to_ne_bytes());
+            v.extend_from_slice(&AFD_POLL_READ.to_ne_bytes());
+            v.extend_from_slice(&0u32.to_ne_bytes());
+            v
+        };
+        let cpoll_in = {
+            let mut v = rpoll_in.clone();
+            v[16..24].copy_from_slice(&(cacc_h as u64).to_ne_bytes());
+            v
+        };
+        let rpoll_r = rs.call(&make_req(RequestCode::Ioctl, &IoctlRequest { code: IOCTL_AFD_POLL, r#async: oracle_make_async(racc_h, 0), ..Default::default() }, rpoll_in.clone(), rpoll_in.len() as u32));
+        let cpoll_r = c.call(&make_req(RequestCode::Ioctl, &IoctlRequest { code: IOCTL_AFD_POLL, r#async: oracle_make_async(cacc_h, 0), ..Default::default() }, cpoll_in.clone(), cpoll_in.len() as u32));
+        assert_eq!(rpoll_r.error(), cpoll_r.error(), "{tname} IOCTL_AFD_POLL status");
+        let r_tcp = rs.call(&make_req(RequestCode::GetTcpConnections, &GetTcpConnectionsRequest { state_filter: 0, ..Default::default() }, Vec::new(), 65536));
+        let c_tcp = c.call(&make_req(RequestCode::GetTcpConnections, &GetTcpConnectionsRequest { state_filter: 0, ..Default::default() }, Vec::new(), 65536));
+        assert_eq!(r_tcp.error(), c_tcp.error(), "{tname} get_tcp_connections");
+        assert!(decode_reply::<GetTcpConnectionsReply>(&r_tcp).count >= 1);
+        assert!(decode_reply::<GetTcpConnectionsReply>(&c_tcp).count >= 1);
+
+        rs.close_handle(racc_h);
+        c.close_handle(cacc_h);
+        rs.close_handle(rcs);
+        c.close_handle(ccs);
+        rs.close_handle(rls);
+        c.close_handle(cls);
+
+        // 5. IOCP CRUD + job binding parity.
+        let riocp = decode_reply::<CreateCompletionReply>(&rs.call(&make_req(RequestCode::CreateCompletion, &CreateCompletionRequest { access: IO_COMPLETION_ALL_ACCESS, concurrent: 1, ..Default::default() }, Vec::new(), 0))).handle;
+        let ciocp = decode_reply::<CreateCompletionReply>(&c.call(&make_req(RequestCode::CreateCompletion, &CreateCompletionRequest { access: IO_COMPLETION_ALL_ACCESS, concurrent: 1, ..Default::default() }, Vec::new(), 0))).handle;
+        assert_eq!(
+            decode_reply::<QueryCompletionReply>(&rs.call(&make_req(RequestCode::QueryCompletion, &QueryCompletionRequest { handle: riocp, ..Default::default() }, Vec::new(), 0))).depth,
+            decode_reply::<QueryCompletionReply>(&c.call(&make_req(RequestCode::QueryCompletion, &QueryCompletionRequest { handle: ciocp, ..Default::default() }, Vec::new(), 0))).depth
+        );
+        assert_eq!(
+            rs.call(&make_req(RequestCode::AddCompletion, &AddCompletionRequest { handle: riocp, ckey: 0x11, cvalue: 0x22, information: 33, status: STATUS_SUCCESS, ..Default::default() }, Vec::new(), 0)).error(),
+            c.call(&make_req(RequestCode::AddCompletion, &AddCompletionRequest { handle: ciocp, ckey: 0x11, cvalue: 0x22, information: 33, status: STATUS_SUCCESS, ..Default::default() }, Vec::new(), 0)).error()
+        );
+        let rrm = rs.call(&make_req(RequestCode::RemoveCompletion, &RemoveCompletionRequest { handle: riocp, ..Default::default() }, Vec::new(), 0));
+        let crm = c.call(&make_req(RequestCode::RemoveCompletion, &RemoveCompletionRequest { handle: ciocp, ..Default::default() }, Vec::new(), 0));
+        assert_eq!(rrm.error(), crm.error(), "{tname} remove_completion");
+        let rrmb: RemoveCompletionReply = decode_reply(&rrm);
+        let crmb: RemoveCompletionReply = decode_reply(&crm);
+        assert_eq!((rrmb.ckey, rrmb.cvalue, rrmb.information, rrmb.status), (crmb.ckey, crmb.cvalue, crmb.information, crmb.status));
+        let rgtc = rs.call(&make_req(RequestCode::GetThreadCompletion, &GetThreadCompletionRequest::default(), Vec::new(), 0));
+        let cgtc = c.call(&make_req(RequestCode::GetThreadCompletion, &GetThreadCompletionRequest::default(), Vec::new(), 0));
+        assert_eq!(rgtc.error(), cgtc.error(), "{tname} get_thread_completion");
+        assert_eq!(decode_reply::<GetThreadCompletionReply>(&rgtc).ckey, decode_reply::<GetThreadCompletionReply>(&cgtc).ckey);
+
+        let rjob = decode_reply::<CreateJobReply>(&rs.call(&make_req(RequestCode::CreateJob, &CreateJobRequest { access: JOB_OBJECT_ALL_ACCESS, ..Default::default() }, Vec::new(), 0))).handle;
+        let cjob = decode_reply::<CreateJobReply>(&c.call(&make_req(RequestCode::CreateJob, &CreateJobRequest { access: JOB_OBJECT_ALL_ACCESS, ..Default::default() }, Vec::new(), 0))).handle;
+        assert_eq!(
+            rs.call(&make_req(RequestCode::SetJobCompletionPort, &SetJobCompletionPortRequest { job: rjob, port: riocp, key: 0x55, ..Default::default() }, Vec::new(), 0)).error(),
+            c.call(&make_req(RequestCode::SetJobCompletionPort, &SetJobCompletionPortRequest { job: cjob, port: ciocp, key: 0x55, ..Default::default() }, Vec::new(), 0)).error(),
+            "{tname} set_job_completion_port valid"
+        );
+        rs.close_handle(rjob);
+        c.close_handle(cjob);
+        rs.close_handle(riocp);
+        c.close_handle(ciocp);
+
+        drop(rs);
+        drop(c);
+        rs_srv.wait_exit();
+        c_srv.wait_exit();
+    }
+}
+
+#[test]
+fn oracle_wave3b_device_d3dkmt_change_and_object_types() {
+    let Some((rs_prefix, c_prefix, mut rs_srv, mut c_srv)) = spawn_pair_tier(SyncTierMode::Auto, &[]) else {
+        return;
+    };
+    let mut rs = WineClient::connect("rust", &rs_srv);
+    let mut c = WineClient::connect("c-oracle", &c_srv);
+    rs.init_first_thread();
+    c.init_first_thread();
+
+    // 1. Exact 22-entry get_object_types parity vs C wineserver.
+    let rot = rs.call(&make_req(RequestCode::GetObjectTypes, &GetObjectTypesRequest::default(), Vec::new(), 4096));
+    let cot = c.call(&make_req(RequestCode::GetObjectTypes, &GetObjectTypesRequest::default(), Vec::new(), 4096));
+    assert_eq!(rot.error(), cot.error(), "get_object_types status");
+    let rot_rep: GetObjectTypesReply = decode_reply(&rot);
+    let cot_rep: GetObjectTypesReply = decode_reply(&cot);
+    assert_eq!(rot_rep.count, cot_rep.count, "get_object_types count");
+    assert_eq!(rot_rep.count, 22, "expected exact 22 object types");
+    let r_types = parse_object_type_names(&rot.data, rot_rep.count as u32);
+    let c_types = parse_object_type_names(&cot.data, cot_rep.count as u32);
+    assert_eq!(r_types, c_types, "get_object_types names/order mismatch vs C wineserver");
+
+    // 2. Device manager + create_device + open + get_next_device_request + set_irp_result.
+    let rdm = decode_reply::<CreateDeviceManagerReply>(&rs.call(&make_req(RequestCode::CreateDeviceManager, &CreateDeviceManagerRequest { access: GENERIC_ALL, ..Default::default() }, Vec::new(), 0))).handle;
+    let cdm = decode_reply::<CreateDeviceManagerReply>(&c.call(&make_req(RequestCode::CreateDeviceManager, &CreateDeviceManagerRequest { access: GENERIC_ALL, ..Default::default() }, Vec::new(), 0))).handle;
+    let dev_name = r"\Device\OracleW3bDev";
+    let rcd = rs.call(&make_req(RequestCode::CreateDevice, &CreateDeviceRequest { manager: rdm, user_ptr: 0x1111, ..Default::default() }, utf16_to_bytes(&ascii_to_utf16(dev_name)), 0));
+    let ccd = c.call(&make_req(RequestCode::CreateDevice, &CreateDeviceRequest { manager: cdm, user_ptr: 0x1111, ..Default::default() }, utf16_to_bytes(&ascii_to_utf16(dev_name)), 0));
+    assert_eq!(rcd.error(), ccd.error(), "create_device");
+    let _: CreateDeviceReply = decode_reply(&rcd);
+    let rdf_r = oracle_open_file_object(&rs, dev_name, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OBJ_CASE_INSENSITIVE);
+    let cdf_r = oracle_open_file_object(&c, dev_name, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OBJ_CASE_INSENSITIVE);
+    assert_eq!(rdf_r.error(), cdf_r.error(), "open device");
+    let rdf = decode_reply::<OpenFileObjectReply>(&rdf_r).handle;
+    let cdf = decode_reply::<OpenFileObjectReply>(&cdf_r).handle;
+    let rgn = rs.call(&make_req(RequestCode::GetNextDeviceRequest, &GetNextDeviceRequestRequest { manager: rdm, prev: 0, status: STATUS_SUCCESS, ..Default::default() }, Vec::new(), 512));
+    let cgn = c.call(&make_req(RequestCode::GetNextDeviceRequest, &GetNextDeviceRequestRequest { manager: cdm, prev: 0, status: STATUS_SUCCESS, ..Default::default() }, Vec::new(), 512));
+    assert_eq!(rgn.error(), cgn.error(), "get_next_device_request");
+    let rgnb: GetNextDeviceRequestReply = decode_reply(&rgn);
+    let cgnb: GetNextDeviceRequestReply = decode_reply(&cgn);
+    assert_eq!(unsafe { rgnb.params.r#type }, unsafe { cgnb.params.r#type }, "IRP type");
+    assert_eq!(
+        rs.call(&make_req(RequestCode::SetIrpResult, &SetIrpResultRequest { handle: rgnb.next, status: STATUS_SUCCESS, ..Default::default() }, Vec::new(), 0)).error(),
+        c.call(&make_req(RequestCode::SetIrpResult, &SetIrpResultRequest { handle: cgnb.next, status: STATUS_SUCCESS, ..Default::default() }, Vec::new(), 0)).error(),
+        "set_irp_result"
+    );
+    rs.close_handle(rdf);
+    c.close_handle(cdf);
+    rs.close_handle(rdm);
+    c.close_handle(cdm);
+
+    // 3. D3DKMT object create/query/open/share/mutex + DxgkSharedResource / DxgkSharedSyncObject names.
+    let mk_d3d = |cl: &WineClient, ty: u32, val: u32, meta: &[u8]| {
+        let r = cl.call(&make_req(RequestCode::D3dkmtObjectCreate, &D3dkmtObjectCreateRequest { r#type: ty, fd: -1, value: val, ..Default::default() }, meta.to_vec(), 0));
+        (r.error(), decode_reply::<D3dkmtObjectCreateReply>(&r))
+    };
+    let (r_st, r_res) = mk_d3d(&rs, D3DKMT_RESOURCE, 0, b"res!");
+    let (c_st, c_res) = mk_d3d(&c, D3DKMT_RESOURCE, 0, b"res!");
+    assert_eq!(r_st, c_st, "d3dkmt create resource");
+    let (_, r_sync) = mk_d3d(&rs, D3DKMT_SYNC, 5, b"sync");
+    let (_, c_sync) = mk_d3d(&c, D3DKMT_SYNC, 5, b"sync");
+    let (_, r_mtx) = mk_d3d(&rs, D3DKMT_MUTEX, 0, b"mtx!");
+    let (_, c_mtx) = mk_d3d(&c, D3DKMT_MUTEX, 0, b"mtx!");
+
+    let r_dq = rs.call(&make_req(RequestCode::D3dkmtObjectQuery, &D3dkmtObjectQueryRequest { global: r_res.global, r#type: D3DKMT_RESOURCE, ..Default::default() }, Vec::new(), 0));
+    let c_dq = c.call(&make_req(RequestCode::D3dkmtObjectQuery, &D3dkmtObjectQueryRequest { global: c_res.global, r#type: D3DKMT_RESOURCE, ..Default::default() }, Vec::new(), 0));
+    assert_eq!(r_dq.error(), c_dq.error(), "d3dkmt_object_query");
+    let r_dqb: D3dkmtObjectQueryReply = decode_reply(&r_dq);
+    let c_dqb: D3dkmtObjectQueryReply = decode_reply(&c_dq);
+    assert_eq!(r_dqb.runtime_size, c_dqb.runtime_size, "d3dkmt_object_query runtime_size");
+
+    let r_do = rs.call(&make_req(RequestCode::D3dkmtObjectOpen, &D3dkmtObjectOpenRequest { global: r_res.global, r#type: D3DKMT_RESOURCE, ..Default::default() }, Vec::new(), 64));
+    let c_do = c.call(&make_req(RequestCode::D3dkmtObjectOpen, &D3dkmtObjectOpenRequest { global: c_res.global, r#type: D3DKMT_RESOURCE, ..Default::default() }, Vec::new(), 64));
+    assert_eq!(r_do.error(), c_do.error(), "d3dkmt_object_open");
+    assert_eq!(decode_reply::<D3dkmtObjectOpenReply>(&r_do).runtime_size, decode_reply::<D3dkmtObjectOpenReply>(&c_do).runtime_size);
+    assert_eq!(r_do.data, c_do.data);
+
+    let r_sr = rs.call(&make_req(
+        RequestCode::D3dkmtShareObjects,
+        &D3dkmtShareObjectsRequest { resource: r_res.global, mutex: r_mtx.global, sync: r_sync.global, access: 0x001F_0001, ..Default::default() },
+        encode_obj_attr(0, OBJ_CASE_INSENSITIVE, r"\BaseNamedObjects\OracleSharedRes", &[]),
+        0,
+    ));
+    let c_sr = c.call(&make_req(
+        RequestCode::D3dkmtShareObjects,
+        &D3dkmtShareObjectsRequest { resource: c_res.global, mutex: c_mtx.global, sync: c_sync.global, access: 0x001F_0001, ..Default::default() },
+        encode_obj_attr(0, OBJ_CASE_INSENSITIVE, r"\BaseNamedObjects\OracleSharedRes", &[]),
+        0,
+    ));
+    assert_eq!(r_sr.error(), c_sr.error(), "d3dkmt_share_objects resource");
+    let r_srh = decode_reply::<D3dkmtShareObjectsReply>(&r_sr).handle;
+    let c_srh = decode_reply::<D3dkmtShareObjectsReply>(&c_sr).handle;
+    let r_srt = rs.call(&make_req(RequestCode::GetObjectType, &GetObjectTypeRequest { handle: r_srh, ..Default::default() }, Vec::new(), 256));
+    let c_srt = c.call(&make_req(RequestCode::GetObjectType, &GetObjectTypeRequest { handle: c_srh, ..Default::default() }, Vec::new(), 256));
+    assert_eq!(parse_single_object_type_name(&r_srt.data), parse_single_object_type_name(&c_srt.data));
+    assert_eq!(parse_single_object_type_name(&r_srt.data), "DxgkSharedResource");
+
+    let r_ss = rs.call(&make_req(
+        RequestCode::D3dkmtShareObjects,
+        &D3dkmtShareObjectsRequest { resource: 0, mutex: 0, sync: r_sync.global, access: 0x001F_0003, ..Default::default() },
+        encode_obj_attr(0, OBJ_CASE_INSENSITIVE, r"\BaseNamedObjects\OracleSharedSync", &[]),
+        0,
+    ));
+    let c_ss = c.call(&make_req(
+        RequestCode::D3dkmtShareObjects,
+        &D3dkmtShareObjectsRequest { resource: 0, mutex: 0, sync: c_sync.global, access: 0x001F_0003, ..Default::default() },
+        encode_obj_attr(0, OBJ_CASE_INSENSITIVE, r"\BaseNamedObjects\OracleSharedSync", &[]),
+        0,
+    ));
+    assert_eq!(r_ss.error(), c_ss.error(), "d3dkmt_share_objects sync");
+    let r_ssh = decode_reply::<D3dkmtShareObjectsReply>(&r_ss).handle;
+    let c_ssh = decode_reply::<D3dkmtShareObjectsReply>(&c_ss).handle;
+    let r_sst = rs.call(&make_req(RequestCode::GetObjectType, &GetObjectTypeRequest { handle: r_ssh, ..Default::default() }, Vec::new(), 256));
+    let c_sst = c.call(&make_req(RequestCode::GetObjectType, &GetObjectTypeRequest { handle: c_ssh, ..Default::default() }, Vec::new(), 256));
+    assert_eq!(parse_single_object_type_name(&r_sst.data), parse_single_object_type_name(&c_sst.data));
+    assert_eq!(parse_single_object_type_name(&r_sst.data), "DxgkSharedSyncObject");
+
+    let r_ma = rs.call(&make_req(RequestCode::D3dkmtMutexAcquire, &D3dkmtMutexAcquireRequest { mutex: r_mtx.global, key_value: 0, ..Default::default() }, Vec::new(), 0));
+    let c_ma = c.call(&make_req(RequestCode::D3dkmtMutexAcquire, &D3dkmtMutexAcquireRequest { mutex: c_mtx.global, key_value: 0, ..Default::default() }, Vec::new(), 0));
+    assert_eq!(r_ma.error(), c_ma.error(), "d3dkmt_mutex_acquire");
+    assert_eq!(decode_reply::<D3dkmtMutexAcquireReply>(&r_ma).fence_value, decode_reply::<D3dkmtMutexAcquireReply>(&c_ma).fence_value);
+    assert_eq!(
+        rs.call(&make_req(RequestCode::D3dkmtMutexRelease, &D3dkmtMutexReleaseRequest { mutex: r_mtx.global, key_value: 1, fence_value: 7, ..Default::default() }, Vec::new(), 0)).error(),
+        c.call(&make_req(RequestCode::D3dkmtMutexRelease, &D3dkmtMutexReleaseRequest { mutex: c_mtx.global, key_value: 1, fence_value: 7, ..Default::default() }, Vec::new(), 0)).error(),
+        "d3dkmt_mutex_release"
+    );
+    rs.close_handle(r_ssh);
+    c.close_handle(c_ssh);
+    rs.close_handle(r_srh);
+    c.close_handle(c_srh);
+
+    // 4. Directory change + cache entry parity.
+    let r_dir = rs_prefix.path().join("chg");
+    let c_dir = c_prefix.path().join("chg");
+    fs::create_dir(&r_dir).unwrap();
+    fs::create_dir(&c_dir).unwrap();
+    let rdh = decode_reply::<CreateFileReply>(&oracle_create_file(&rs, "", r_dir.as_os_str().as_bytes(), FILE_READ_DATA | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, FILE_DIRECTORY_FILE, 0)).handle;
+    let cdh = decode_reply::<CreateFileReply>(&oracle_create_file(&c, "", c_dir.as_os_str().as_bytes(), FILE_READ_DATA | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, FILE_DIRECTORY_FILE, 0)).handle;
+    let rdc_r = rs.call(&make_req(RequestCode::ReadDirectoryChanges, &ReadDirectoryChangesRequest { filter: FILE_NOTIFY_CHANGE_FILE_NAME, subtree: 0, want_data: 1, r#async: oracle_make_async(rdh, 0), ..Default::default() }, Vec::new(), 0));
+    let cdc_r = c.call(&make_req(RequestCode::ReadDirectoryChanges, &ReadDirectoryChangesRequest { filter: FILE_NOTIFY_CHANGE_FILE_NAME, subtree: 0, want_data: 1, r#async: oracle_make_async(cdh, 0), ..Default::default() }, Vec::new(), 0));
+    assert_eq!(rdc_r.error(), cdc_r.error(), "read_directory_changes");
+    fs::write(r_dir.join("a.txt"), b"x").unwrap();
+    fs::write(c_dir.join("a.txt"), b"x").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut r_chg_data = Vec::new();
+    let mut c_chg_data = Vec::new();
+    while Instant::now() < deadline && (r_chg_data.is_empty() || c_chg_data.is_empty()) {
+        if r_chg_data.is_empty() {
+            let r = rs.call(&make_req(RequestCode::ReadChange, &ReadChangeRequest { handle: rdh, ..Default::default() }, Vec::new(), 4096));
+            if r.error() == STATUS_SUCCESS && !r.data.is_empty() {
+                r_chg_data = r.data;
+            }
+        }
+        if c_chg_data.is_empty() {
+            let r = c.call(&make_req(RequestCode::ReadChange, &ReadChangeRequest { handle: cdh, ..Default::default() }, Vec::new(), 4096));
+            if r.error() == STATUS_SUCCESS && !r.data.is_empty() {
+                c_chg_data = r.data;
+            }
+        }
+        if r_chg_data.is_empty() || c_chg_data.is_empty() {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert_eq!(r_chg_data, c_chg_data, "read_change bytes mismatch vs C wineserver");
+
+    let rgce = rs.call(&make_req(RequestCode::GetDirectoryCacheEntry, &GetDirectoryCacheEntryRequest { handle: rdh, ..Default::default() }, Vec::new(), 128));
+    let cgce = c.call(&make_req(RequestCode::GetDirectoryCacheEntry, &GetDirectoryCacheEntryRequest { handle: cdh, ..Default::default() }, Vec::new(), 128));
+    assert_eq!(rgce.error(), cgce.error(), "get_directory_cache_entry");
+    assert_eq!(decode_reply::<GetDirectoryCacheEntryReply>(&rgce).entry, decode_reply::<GetDirectoryCacheEntryReply>(&cgce).entry);
+    rs.close_handle(rdh);
+    c.close_handle(cdh);
+
+    // 5. load_registry without SeRestorePrivilege parity (must return STATUS_PRIVILEGE_NOT_HELD).
+    let rhive = rs_prefix.path().join("h.reg");
+    let chive = c_prefix.path().join("h.reg");
+    fs::write(&rhive, "WINE REGISTRY Version 2\n").unwrap();
+    fs::write(&chive, "WINE REGISTRY Version 2\n").unwrap();
+    let rhfh = decode_reply::<CreateFileReply>(&oracle_create_file(&rs, "", rhive.as_os_str().as_bytes(), FILE_READ_DATA | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN, FILE_NON_DIRECTORY_FILE, 0)).handle;
+    let chfh = decode_reply::<CreateFileReply>(&oracle_create_file(&c, "", chive.as_os_str().as_bytes(), FILE_READ_DATA | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN, FILE_NON_DIRECTORY_FILE, 0)).handle;
+    let rlr = rs.call(&make_req(RequestCode::LoadRegistry, &LoadRegistryRequest { file: rhfh, ..Default::default() }, encode_obj_attr(0, OBJ_CASE_INSENSITIVE, r"\REGISTRY\Machine\Software\OraclePrivCheck", &[]), 0));
+    let clr = c.call(&make_req(RequestCode::LoadRegistry, &LoadRegistryRequest { file: chfh, ..Default::default() }, encode_obj_attr(0, OBJ_CASE_INSENSITIVE, r"\REGISTRY\Machine\Software\OraclePrivCheck", &[]), 0));
+    assert_eq!(rlr.error(), clr.error(), "load_registry without SeRestorePrivilege");
+    assert_eq!(rlr.error(), STATUS_PRIVILEGE_NOT_HELD);
+    rs.close_handle(rhfh);
+    c.close_handle(chfh);
+
     drop(rs);
     drop(c);
     rs_srv.wait_exit();

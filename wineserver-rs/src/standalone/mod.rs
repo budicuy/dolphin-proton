@@ -2061,6 +2061,10 @@ impl StandaloneServer {
         if let Some(dl) = self.persist_deadline_ns {
             consider(dl);
         }
+        // Wine C server/fd.c:356,905: wake at least every 16ms to tick KUSER_SHARED_DATA.
+        if self.user_shared_data.is_some() {
+            consider(now_mono_ns.saturating_add(16_000_000));
+        }
         let Some(dl) = earliest else {
             return -1;
         };

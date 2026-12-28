@@ -758,6 +758,16 @@ impl ChangeEngine {
         if completion.and_then(|c| c.port_obj).is_some() && req.r#async.apc != 0 {
             return Err(STATUS_INVALID_PARAMETER);
         }
+        let event_obj = if req.r#async.event != 0 {
+            let (ev_obj, _access) = resolve_handle(procs, threads, cur_tid, req.r#async.event)?;
+            match store.get(ev_obj).map(|h| &h.kind) {
+                Some(ObjectKind::Event(_)) => Some(ev_obj),
+                Some(_) => return Err(STATUS_OBJECT_TYPE_MISMATCH),
+                None => return Err(STATUS_INVALID_HANDLE),
+            }
+        } else {
+            None
+        };
 
         let (async_id, async_obj) = async_io.create_async(
             store,
@@ -772,6 +782,9 @@ impl ChangeEngine {
             None,
         );
         async_io.set_async_pid(async_id, cur_pid);
+        if let Some(ev_obj) = event_obj {
+            async_io.set_async_event(async_id, ev_obj, store, sync);
+        }
 
         let (first_arm, has_queued_records) = {
             let Some(dir) = self.dirs.get_mut(&dir_obj) else {

@@ -1635,6 +1635,23 @@ fn cleanup_request_async(
     server.release_obj_ref_wave3b(async_obj);
 }
 
+fn thread_has_privilege(server: &StandaloneServer, tid: u32, luid: crate::protocol::Luid) -> bool {
+    let Some((_, ctx)) = pseudo_ctx(&server.procs, &server.threads, tid) else {
+        return false;
+    };
+    let Some(obj) = ctx.effective_token else {
+        return false;
+    };
+    let Some(ObjectKind::Token(tok_id)) = server.store.get(obj).map(|h| &h.kind) else {
+        return false;
+    };
+    let Some(tok) = server.tokens.get(*tok_id) else {
+        return false;
+    };
+    tok.check_privileges(true, &[crate::protocol::LuidAttr { luid, attrs: 0 }])
+        .0
+}
+
 fn handle_get_handle_fd_dispatch(
     server: &mut StandaloneServer,
     tid: u32,
@@ -2067,6 +2084,57 @@ fn handle_open_file_object_dispatch(
         None
     };
     let ci = (body.attributes & OBJ_CASE_INSENSITIVE) != 0;
+    if let Some(robj) = root_obj
+        && matches!(
+            server.store.get(robj).map(|h| &h.kind),
+            Some(ObjectKind::ConsoleServer(_) | ObjectKind::Console(_))
+        )
+    {
+        let trimmed = name
+            .strip_prefix(&[b'\\' as u16])
+            .unwrap_or(&name);
+        let subpath = if trimmed.is_empty() {
+            None
+        } else {
+            ConsoleEngine::lookup_condrv_subpath(trimmed)
+        };
+        match server.consoles.open_console_object(
+            robj,
+            subpath,
+            body.access,
+            &mut server.store,
+            &mut server.fds,
+            &mut server.sync,
+            &mut server.select,
+            &mut server.procs,
+            pid,
+        ) {
+            Ok((con_obj, wakeups)) => {
+                server.flush_wakeups(wakeups);
+                match alloc_and_consume_obj_handle(
+                    server,
+                    pid,
+                    con_obj,
+                    body.access,
+                    body.attributes,
+                ) {
+                    Ok(handle) => {
+                        encode_reply_into(
+                            reply,
+                            &OpenFileObjectReply {
+                                handle,
+                                ..Default::default()
+                            },
+                        );
+                        reply.set_error(STATUS_SUCCESS);
+                    }
+                    Err(err) => write_err(reply, err),
+                }
+            }
+            Err(err) => write_err(reply, err),
+        }
+        return;
+    }
     if let Ok(resolved) = server.ns.resolve_path(&server.store, root_obj, &name, ci, false) {
         let kind_opt = server.store.get(resolved.object).map(|h| h.kind.clone());
         // Task 7 hint: check consoles.is_connection(obj) before matching ConsoleDevice.
@@ -2827,6 +2895,35 @@ fn handle_ioctl_dispatch(
                 Ok((status, data, wakeups)) => {
                     server.flush_wakeups(wakeups);
                     server.sync_server_fd_epoll();
+                    // Wine C server/async.c:457-494: if the handler already completed the async
+                    // synchronously (e.g. IOCTL_AFD_POLL with timeout=0 or signaled), return
+                    // iosb->status and move iosb->out_data directly into the reply while keeping wait_h.
+                    let (final_status, final_data) = if status == STATUS_PENDING {
+                        let iosb_info = server
+                            .async_io
+                            .get(async_id)
+                            .filter(|op| op.terminated)
+                            .and_then(|op| {
+                                let iosb = server.async_io.get_iosb(op.iosb_id)?;
+                                if iosb.status != STATUS_PENDING {
+                                    Some((op.iosb_id, iosb.status))
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some((iosb_id, iosb_status)) = iosb_info {
+                            let moved = server
+                                .async_io
+                                .get_iosb_mut(iosb_id)
+                                .map(|i| core::mem::take(&mut i.out_data))
+                                .unwrap_or_default();
+                            (iosb_status, moved)
+                        } else {
+                            (status, data)
+                        }
+                    } else {
+                        (status, data)
+                    };
                     let wait = if status == STATUS_PENDING {
                         // Socket queue grabbed its own ref to async_obj.
                         server.release_obj_ref_wave3b(async_obj);
@@ -2837,13 +2934,13 @@ fn handle_ioctl_dispatch(
                     };
                     write_u32_reply_with_data(
                         reply,
-                        status,
+                        final_status,
                         &IoctlReply {
                             wait,
                             options,
                             ..Default::default()
                         },
-                        data,
+                        final_data,
                     );
                 }
                 Err(err) => {
@@ -4629,6 +4726,10 @@ pub fn dispatch_request(
         RequestCode::UnloadRegistry => {
             server.stats.record_rust(code);
             let body: UnloadRegistryRequest = decode_req(req);
+            if !thread_has_privilege(server, tid, crate::standalone::token::SE_RESTORE_PRIVILEGE) {
+                write_err(reply, crate::protocol::STATUS_PRIVILEGE_NOT_HELD);
+                return;
+            }
             let Ok(pid) = current_pid(server, tid) else {
                 write_err(reply, STATUS_INVALID_HANDLE);
                 return;
@@ -5718,6 +5819,11 @@ pub fn dispatch_request(
                     return;
                 }
             };
+            // Wine C server/registry.c:2479-2483: load_registry requires SeRestorePrivilege.
+            if !thread_has_privilege(server, tid, crate::standalone::token::SE_RESTORE_PRIVILEGE) {
+                write_err(reply, crate::protocol::STATUS_PRIVILEGE_NOT_HELD);
+                return;
+            }
             let parent_key = if attr.rootdir != 0 {
                 match resolve_key_handle(server, tid, attr.rootdir, 0) {
                     Ok(k) => Some(k),
@@ -7867,7 +7973,8 @@ mod tests {
             32,
         );
         dispatch_request(&mut server, tid, &poll_req, &mut reply);
-        assert_eq!(reply.error(), STATUS_PENDING);
+        // Wine C server/async.c:457-494: immediate IOCTL_AFD_POLL (timeout=0) returns STATUS_SUCCESS with wait_h.
+        assert_eq!(reply.error(), STATUS_SUCCESS);
         let poll_wait = decode_req::<IoctlReply>(&RawRequest {
             fixed: reply.fixed,
             data: Vec::new(),

@@ -506,6 +506,10 @@ impl Registry {
         }
     }
 
+    pub fn key_handle_count(&self, key_id: KeyId) -> u32 {
+        self.nodes.get(key_id).map_or(0, |n| n.handle_count)
+    }
+
     pub fn set_key_flag_raw(&mut self, id: KeyId, flag: u32) {
         self.nodes[id].flags |= flag;
     }

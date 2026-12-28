@@ -627,7 +627,7 @@ impl<T> Slab<T> {
     }
 }
 
-enum NamedSlot {
+pub(crate) enum NamedSlot {
     Unnamed,
     Existing(ObjectId),
     New {
@@ -654,7 +654,7 @@ fn names_match(a: &[u16], b: &[u16], case_insensitive: bool) -> bool {
     }
 }
 
-fn resolve_root_dir(handles: &HandleTable, rootdir: u32) -> Result<Option<ObjectId>, u32> {
+pub(crate) fn resolve_root_dir(handles: &HandleTable, rootdir: u32) -> Result<Option<ObjectId>, u32> {
     if rootdir == 0 {
         return Ok(None);
     }
@@ -664,7 +664,7 @@ fn resolve_root_dir(handles: &HandleTable, rootdir: u32) -> Result<Option<Object
         .ok_or(STATUS_INVALID_HANDLE)
 }
 
-fn prepare_named_slot(
+pub(crate) fn prepare_named_slot(
     store: &ObjectStore,
     ns: &Namespace,
     handles: &HandleTable,

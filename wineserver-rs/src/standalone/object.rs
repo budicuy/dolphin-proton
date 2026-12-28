@@ -209,6 +209,83 @@ pub enum ObjectKind {
     Key(KeyId),
     StartupInfo(usize),
     ThreadApc(usize),
+    // Wave 3B object kinds
+    File(usize),
+    Dir(usize),
+    Mapping(usize),
+    IoCompletion(usize),
+    NamedPipeDevice,
+    PipeServer(usize),
+    PipeEnd(usize),
+    MailslotDevice,
+    SocketDevice,
+    Socket(usize),
+    ConsoleDevice,
+    Console(usize),
+    ConsoleServer(usize),
+    ScreenBuffer(usize),
+    ConsoleInput(usize),
+    ConsoleOutput(usize),
+    DeviceManager(usize),
+    Device(usize),
+    DeviceFile(usize),
+    IrpCall(usize),
+    D3dkmtObject(usize),
+    D3dkmtMutex(usize),
+    D3dkmtSharedSync(usize),
+    D3dkmtSharedResource(usize),
+    ThreadContext(usize),
+    Async(usize),
+    Iosb(usize),
+}
+
+const STANDARD_RIGHTS_REQUIRED: u32 = 0x000F_0000;
+const DXGK_SHARED_SYNC_QUERY_STATE: u32 = 0x0001;
+const DXGK_SHARED_SYNC_MODIFY_STATE: u32 = 0x0002;
+const DXGK_SHARED_SYNC_ALL_ACCESS: u32 =
+    STANDARD_RIGHTS_REQUIRED | crate::protocol::SYNCHRONIZE | 0x3;
+const DXGK_SHARED_RESOURCE_MODIFY_STATE: u32 = 0x0001;
+const DXGK_SHARED_RESOURCE_ALL_ACCESS: u32 =
+    STANDARD_RIGHTS_REQUIRED | crate::protocol::SYNCHRONIZE | 0x1;
+
+/// Returns `(name, index, valid_access, generic_map)` for `get_object_type`.
+/// Preserves exact `DxgkSharedSyncObject`/`DxgkSharedResource` descriptors from
+/// Wine C `server/d3dkmt.c:145-245` while keeping `ObjectTypeId::ALL.len() == 22`
+/// for `get_object_types`.
+pub fn object_type_descriptor(
+    kind: &ObjectKind,
+    type_id: ObjectTypeId,
+) -> (&'static str, u32, u32, GenericMap) {
+    match kind {
+        ObjectKind::D3dkmtSharedSync(_) => (
+            "DxgkSharedSyncObject",
+            0,
+            DXGK_SHARED_SYNC_ALL_ACCESS,
+            GenericMap {
+                read: crate::protocol::READ_CONTROL | DXGK_SHARED_SYNC_QUERY_STATE,
+                write: crate::protocol::READ_CONTROL | DXGK_SHARED_SYNC_MODIFY_STATE,
+                exec: crate::protocol::READ_CONTROL | crate::protocol::SYNCHRONIZE,
+                all: DXGK_SHARED_SYNC_ALL_ACCESS,
+            },
+        ),
+        ObjectKind::D3dkmtSharedResource(_) => (
+            "DxgkSharedResource",
+            0,
+            DXGK_SHARED_RESOURCE_ALL_ACCESS,
+            GenericMap {
+                read: crate::protocol::READ_CONTROL,
+                write: crate::protocol::READ_CONTROL | DXGK_SHARED_RESOURCE_MODIFY_STATE,
+                exec: crate::protocol::READ_CONTROL,
+                all: STANDARD_RIGHTS_REQUIRED | DXGK_SHARED_RESOURCE_MODIFY_STATE,
+            },
+        ),
+        _ => (
+            type_id.name(),
+            type_id.index(),
+            type_id.valid_access(),
+            type_id.generic_mapping(),
+        ),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -527,5 +604,49 @@ mod tests {
                 | ACCESS_SYSTEM_SECURITY
         );
         assert_eq!(mapped & (MAXIMUM_ALLOWED | GENERIC_ALL), 0);
+    }
+
+    #[test]
+    fn dxgk_custom_type_descriptors_preserve_22_global_types() {
+        let store = ObjectStore::new();
+        assert_eq!(ObjectTypeId::ALL.len(), 22);
+        assert_eq!(store.all_types().len(), 22);
+
+        let (sync_name, sync_idx, sync_valid, sync_map) =
+            object_type_descriptor(&ObjectKind::D3dkmtSharedSync(0), ObjectTypeId::Type);
+        assert_eq!(sync_name, "DxgkSharedSyncObject");
+        assert_eq!(sync_idx, 0);
+        assert_eq!(sync_valid, 0x001F_0003);
+        assert_eq!(
+            sync_map,
+            GenericMap {
+                read: 0x0002_0001,
+                write: 0x0002_0002,
+                exec: 0x0012_0000,
+                all: 0x001F_0003,
+            }
+        );
+
+        let (res_name, res_idx, res_valid, res_map) =
+            object_type_descriptor(&ObjectKind::D3dkmtSharedResource(0), ObjectTypeId::Type);
+        assert_eq!(res_name, "DxgkSharedResource");
+        assert_eq!(res_idx, 0);
+        assert_eq!(res_valid, 0x001F_0001);
+        assert_eq!(
+            res_map,
+            GenericMap {
+                read: 0x0002_0000,
+                write: 0x0002_0001,
+                exec: 0x0002_0000,
+                all: 0x000F_0001,
+            }
+        );
+
+        let (ev_name, ev_idx, ev_valid, ev_map) =
+            object_type_descriptor(&ObjectKind::Event(0), ObjectTypeId::Event);
+        assert_eq!(ev_name, "Event");
+        assert_eq!(ev_idx, ObjectTypeId::Event.index());
+        assert_eq!(ev_valid, ObjectTypeId::Event.valid_access());
+        assert_eq!(ev_map, ObjectTypeId::Event.generic_mapping());
     }
 }

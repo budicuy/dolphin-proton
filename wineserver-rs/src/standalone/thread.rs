@@ -418,7 +418,13 @@ fn destroy_removed_object(
         }
         ObjectKind::Process(pid) => {
             select.clear_object_signaled(obj);
-            for dep in procs.destroy_process_object(pid, sync) {
+            let (handle_deps, other_deps) = procs.destroy_process_object(pid, sync);
+            for dep in handle_deps {
+                let _ = release_object_from_handle(
+                    dep, store, procs, threads, sync, select, tokens,
+                );
+            }
+            for dep in other_deps {
                 release_object_ref(dep, store, procs, threads, sync, select, tokens);
             }
         }
@@ -431,7 +437,35 @@ fn destroy_removed_object(
         ObjectKind::ObjectType(_)
         | ObjectKind::Directory(_)
         | ObjectKind::Symlink(_)
-        | ObjectKind::Key(_) => {}
+        | ObjectKind::Key(_)
+        // Wave 3B object kinds (teardown wired in Tasks 2-10)
+        | ObjectKind::File(_)
+        | ObjectKind::Dir(_)
+        | ObjectKind::Mapping(_)
+        | ObjectKind::IoCompletion(_)
+        | ObjectKind::NamedPipeDevice
+        | ObjectKind::PipeServer(_)
+        | ObjectKind::PipeEnd(_)
+        | ObjectKind::MailslotDevice
+        | ObjectKind::SocketDevice
+        | ObjectKind::Socket(_)
+        | ObjectKind::ConsoleDevice
+        | ObjectKind::Console(_)
+        | ObjectKind::ConsoleServer(_)
+        | ObjectKind::ScreenBuffer(_)
+        | ObjectKind::ConsoleInput(_)
+        | ObjectKind::ConsoleOutput(_)
+        | ObjectKind::DeviceManager(_)
+        | ObjectKind::Device(_)
+        | ObjectKind::DeviceFile(_)
+        | ObjectKind::IrpCall(_)
+        | ObjectKind::D3dkmtObject(_)
+        | ObjectKind::D3dkmtMutex(_)
+        | ObjectKind::D3dkmtSharedSync(_)
+        | ObjectKind::D3dkmtSharedResource(_)
+        | ObjectKind::ThreadContext(_)
+        | ObjectKind::Async(_)
+        | ObjectKind::Iosb(_) => {}
     }
 }
 
@@ -463,6 +497,15 @@ pub fn release_object_from_handle(
     let wakeups = on_job_handle_close(obj, procs, threads, store, sync, select, tokens);
     if let Some(removed) = store.release_from_handle(obj) {
         destroy_removed_object(obj, removed.kind, store, procs, threads, sync, select, tokens);
+    } else if let Some(hdr) = store.get(obj)
+        && hdr.handle_count == 0
+        && let ObjectKind::StartupInfo(si_idx) = hdr.kind
+        && let Some(si) = procs.startup_infos.get_mut(si_idx)
+        && let Some(proc_obj) = si.process_obj.take()
+    {
+        // Break the StartupInfo <-> Process cycle once no handle can query StartupInfo anymore.
+        si.process_pid = None;
+        release_object_ref(proc_obj, store, procs, threads, sync, select, tokens);
     }
     wakeups
 }

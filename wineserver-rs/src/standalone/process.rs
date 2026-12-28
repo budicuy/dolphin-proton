@@ -15,15 +15,14 @@ use crate::protocol::{
     IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386, InitProcessDoneReply,
     InitProcessDoneRequest, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, ListProcessesReply,
     ListProcessesRequest, MakeProcessSystemReply, MakeProcessSystemRequest, NewProcessReply,
-    NewProcessRequest, OBJ_CASE_INSENSITIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_PERMANENT, OpenJobReply,
+    NewProcessRequest, OBJ_CASE_INSENSITIVE, OBJ_INHERIT, OBJ_PERMANENT, OpenJobReply,
     OpenJobRequest, OpenProcessReply, OpenProcessRequest, PROCESS_QUERY_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, ProcessInJobReply,
     ProcessInJobRequest, RawReply, RawRequest, ResumeProcessReply, ResumeProcessRequest,
     SET_PROCESS_INFO_AFFINITY, SET_PROCESS_INFO_BASE_PRIORITY, SET_PROCESS_INFO_DISABLE_BOOST,
     SET_PROCESS_INFO_PRIORITY, SET_PROCESS_INFO_TOKEN, STATUS_ACCESS_DENIED,
     STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
-    STATUS_NO_MORE_ENTRIES, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_EXISTS,
-    STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+    STATUS_NO_MORE_ENTRIES, STATUS_OBJECT_NAME_EXISTS, STATUS_OBJECT_NAME_NOT_FOUND,
     STATUS_OBJECT_TYPE_MISMATCH, STATUS_PROCESS_IS_TERMINATING, STATUS_SUCCESS,
     STATUS_SUSPEND_COUNT_EXCEEDED, SYNCHRONIZE,
     SetJobCompletionPortReply, SetJobCompletionPortRequest, SetJobLimitsReply,
@@ -32,14 +31,16 @@ use crate::protocol::{
     TerminateJobReply, TerminateJobRequest, TerminateProcessReply, TerminateProcessRequest,
     decode_req, encode_reply, parse_object_attributes,
 };
-use crate::registry::{PrefixType, cmp_utf16_ci};
+use crate::registry::PrefixType;
 use crate::standalone::handle::{
     HandleTable, PseudoHandleContext, is_pseudo_handle, resolve_pseudo_handle,
 };
 use crate::standalone::namespace::Namespace;
 use crate::standalone::object::{ObjectId, ObjectKind, ObjectStore, ObjectTypeId};
 use crate::standalone::select::{MAXIMUM_SUSPEND_COUNT, SelectEngine, WaitWakeup};
-use crate::standalone::sync::{InprocSyncHandle, SyncEngine};
+use crate::standalone::sync::{
+    InprocSyncHandle, NamedSlot, SyncEngine, prepare_named_slot, resolve_root_dir,
+};
 use crate::standalone::thread::{
     ThreadTable, cleanup_exiting_thread, release_object_from_handle, release_object_ref,
 };
@@ -568,31 +569,34 @@ impl ProcessTable {
         (pid, proc_obj)
     }
 
-    pub fn destroy_process_object(&mut self, pid: u32, sync: &mut SyncEngine) -> Vec<ObjectId> {
+    pub fn destroy_process_object(
+        &mut self,
+        pid: u32,
+        sync: &mut SyncEngine,
+    ) -> (Vec<ObjectId>, Vec<ObjectId>) {
         self.process_order.retain(|&p| p != pid);
-        let mut to_release = Vec::new();
+        let mut handle_deps = Vec::new();
+        let mut other_deps = Vec::new();
         if let Some(mut proc) = self.processes.remove(&pid) {
             if let Some(h) = proc.sync.take() {
                 sync.destroy_inproc_sync(h);
             }
             if let Some(tok) = proc.token.take() {
-                to_release.push(tok);
+                other_deps.push(tok);
             }
             if let Some(ev) = proc.idle_event.take() {
-                to_release.push(ev);
+                other_deps.push(ev);
             }
             if let Some(si) = proc.startup_info.take() {
-                to_release.push(si);
+                other_deps.push(si);
             }
             if let Some(job) = proc.job.take() {
-                to_release.push(job);
+                other_deps.push(job);
             }
-            for obj in proc.handles.drain_all() {
-                to_release.push(obj);
-            }
+            handle_deps.extend(proc.handles.drain_all());
         }
         self.ptids.free(pid);
-        to_release
+        (handle_deps, other_deps)
     }
 
     pub fn destroy_job_object(&mut self, idx: usize, sync: &mut SyncEngine) -> Option<ObjectId> {
@@ -755,126 +759,6 @@ fn encode_utf16_bytes(s: &[u16]) -> Vec<u8> {
         out.extend_from_slice(&ch.to_ne_bytes());
     }
     out
-}
-
-fn names_match(a: &[u16], b: &[u16], case_insensitive: bool) -> bool {
-    if case_insensitive {
-        cmp_utf16_ci(a, b) == std::cmp::Ordering::Equal
-    } else {
-        a == b
-    }
-}
-
-fn resolve_root_dir(handles: &HandleTable, rootdir: u32) -> Result<Option<ObjectId>, u32> {
-    if rootdir == 0 {
-        return Ok(None);
-    }
-    handles
-        .get(rootdir)
-        .map(|e| Some(e.obj))
-        .ok_or(STATUS_INVALID_HANDLE)
-}
-
-enum NamedSlot {
-    Unnamed,
-    Existing(ObjectId),
-    New {
-        parent_dir: ObjectId,
-        leaf: Vec<u16>,
-        case_insensitive: bool,
-    },
-}
-
-fn prepare_named_slot(
-    store: &ObjectStore,
-    ns: &Namespace,
-    handles: &HandleTable,
-    rootdir: u32,
-    attributes: u32,
-    name_utf16: &[u16],
-    expected_type: ObjectTypeId,
-) -> Result<NamedSlot, u32> {
-    if name_utf16.is_empty() {
-        return Ok(NamedSlot::Unnamed);
-    }
-    let root_obj = resolve_root_dir(handles, rootdir)?;
-    let case_insensitive = (attributes & OBJ_CASE_INSENSITIVE) != 0;
-
-    let (parent_dir, leaf) = if let Some(dir) = root_obj {
-        if name_utf16.first().copied() == Some(BACKSLASH) {
-            return Err(STATUS_OBJECT_NAME_INVALID);
-        }
-        if let Some(pos) = name_utf16.iter().rposition(|&ch| ch == BACKSLASH) {
-            let res = ns
-                .resolve_path(store, Some(dir), &name_utf16[..pos], case_insensitive, false)
-                .map_err(|e| {
-                    if e == STATUS_OBJECT_NAME_NOT_FOUND {
-                        STATUS_OBJECT_PATH_NOT_FOUND
-                    } else {
-                        e
-                    }
-                })?;
-            if !res.remaining.is_empty() {
-                return Err(STATUS_OBJECT_TYPE_MISMATCH);
-            }
-            (res.object, &name_utf16[pos + 1..])
-        } else {
-            (dir, name_utf16)
-        }
-    } else {
-        if name_utf16.first().copied() != Some(BACKSLASH) {
-            return Err(STATUS_OBJECT_NAME_INVALID);
-        }
-        let pos = name_utf16
-            .iter()
-            .rposition(|&ch| ch == BACKSLASH)
-            .expect("leading backslash exists");
-        let parent_dir = if pos == 0 {
-            ns.root
-        } else {
-            let res = ns
-                .resolve_path(store, None, &name_utf16[..pos], case_insensitive, false)
-                .map_err(|e| {
-                    if e == STATUS_OBJECT_NAME_NOT_FOUND {
-                        STATUS_OBJECT_PATH_NOT_FOUND
-                    } else {
-                        e
-                    }
-                })?;
-            if !res.remaining.is_empty() {
-                return Err(STATUS_OBJECT_TYPE_MISMATCH);
-            }
-            res.object
-        };
-        (parent_dir, &name_utf16[pos + 1..])
-    };
-
-    if leaf.is_empty() {
-        return Err(STATUS_OBJECT_NAME_INVALID);
-    }
-    let dir_hdr = store.get(parent_dir).ok_or(STATUS_OBJECT_PATH_NOT_FOUND)?;
-    let ObjectKind::Directory(dir_data) = &dir_hdr.kind else {
-        return Err(STATUS_OBJECT_TYPE_MISMATCH);
-    };
-    if let Some((_, existing_id)) = dir_data
-        .entries
-        .iter()
-        .find(|(n, _)| names_match(n, leaf, case_insensitive))
-    {
-        if (attributes & OBJ_OPENIF) == 0 {
-            return Err(STATUS_OBJECT_NAME_COLLISION);
-        }
-        let existing_hdr = store.get(*existing_id).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
-        if existing_hdr.type_id != expected_type {
-            return Err(STATUS_OBJECT_TYPE_MISMATCH);
-        }
-        return Ok(NamedSlot::Existing(*existing_id));
-    }
-    Ok(NamedSlot::New {
-        parent_dir,
-        leaf: leaf.to_vec(),
-        case_insensitive,
-    })
 }
 
 #[allow(clippy::too_many_arguments)]

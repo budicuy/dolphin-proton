@@ -112,6 +112,9 @@ fn release_handle_obj(server: &mut StandaloneServer, obj: ObjectId) {
             server.key_objects.remove(&kid);
         }
     }
+    if server.store.get(obj).is_none() {
+        server.cancel_timer_schedule(obj);
+    }
     server.flush_wakeups(wakeups);
     server.reconcile_exited_processes(&before_keys, &before_pids);
 }
@@ -3927,5 +3930,118 @@ mod tests {
         );
         dispatch_request(&mut server, tid, &ok_predef, &mut reply);
         assert_eq!(reply.error(), STATUS_PREDEFINED_HANDLE);
+    }
+
+    #[test]
+    fn aborted_new_process_does_not_leak_key_handle_counts() {
+        use crate::protocol::{
+            CREATE_KEY_REPLY_HKEY_OFF, KEY_ALL_ACCESS, NewProcessRequest, REG_OPTION_VOLATILE,
+        };
+        let mut server = StandaloneServer::new_for_test();
+        let tid = server.spawn_test_thread();
+        let pid = server.threads.get(tid).unwrap().pid;
+        let mut reply = RawReply::zeroed();
+
+        let key_path = utf16_to_bytes(&crate::registry::ascii_to_utf16(
+            r"\REGISTRY\Machine\AbortKeyTest",
+        ));
+        let mut attr = Vec::new();
+        attr.extend_from_slice(&0u32.to_ne_bytes());
+        attr.extend_from_slice(&(OBJ_CASE_INSENSITIVE | OBJ_INHERIT).to_ne_bytes());
+        attr.extend_from_slice(&0u32.to_ne_bytes());
+        attr.extend_from_slice(&(key_path.len() as u32).to_ne_bytes());
+        attr.extend_from_slice(&key_path);
+        let create_key_req = make_req(
+            RequestCode::CreateKey,
+            &CreateKeyRequest {
+                access: KEY_ALL_ACCESS,
+                options: REG_OPTION_VOLATILE,
+                ..Default::default()
+            },
+            attr,
+            0,
+        );
+        dispatch_request(&mut server, tid, &create_key_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let hkey = reply.read_u32(CREATE_KEY_REPLY_HKEY_OFF);
+        let key_obj = server.procs.get(pid).unwrap().handles.get(hkey).unwrap().obj;
+        assert_eq!(server.store.get(key_obj).unwrap().handle_count, 1);
+        let type_hc_before = server.store.type_info(ObjectTypeId::Key).handle_count;
+        let kid = resolve_key_handle(&server, tid, hkey, 0).unwrap();
+        let reg_hc_before = server.registry.key_handle_count(kid);
+
+        // Case 1: NewProcess fails after inheriting handles (invalid explicit job handle).
+        let (r_fd, _w_fd) = crate::wire::create_pipe_cloexec().unwrap();
+        server.procs.get_mut(pid).unwrap().push_pending_fd(55, r_fd);
+        let mut fail_vararg = Vec::new();
+        fail_vararg.extend_from_slice(&[0u8; 16]); // empty object_attributes
+        fail_vararg.extend_from_slice(&0xDEADu32.to_ne_bytes()); // invalid job handle
+        let fail_np = make_req(
+            RequestCode::NewProcess,
+            &NewProcessRequest {
+                flags: crate::standalone::process::PROCESS_CREATE_FLAGS_INHERIT_HANDLES,
+                socket_fd: 55,
+                access: 0x001F_FFFF,
+                jobs_size: 4,
+                ..Default::default()
+            },
+            fail_vararg,
+            0,
+        );
+        dispatch_request(&mut server, tid, &fail_np, &mut reply);
+        assert_ne!(reply.error(), STATUS_SUCCESS);
+        assert_eq!(server.store.get(key_obj).unwrap().handle_count, 1);
+        assert_eq!(
+            server.store.type_info(ObjectTypeId::Key).handle_count,
+            type_hc_before
+        );
+        assert_eq!(server.registry.key_handle_count(kid), reg_hc_before);
+
+        // Case 2: NewProcess succeeds, child never starts a thread, parent closes both handles.
+        let (r_fd2, _w_fd2) = crate::wire::create_pipe_cloexec().unwrap();
+        server.procs.get_mut(pid).unwrap().push_pending_fd(56, r_fd2);
+        let ok_np = make_req(
+            RequestCode::NewProcess,
+            &NewProcessRequest {
+                flags: crate::standalone::process::PROCESS_CREATE_FLAGS_INHERIT_HANDLES,
+                socket_fd: 56,
+                access: 0x001F_FFFF,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &ok_np, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let info_h = reply.read_u32(8);
+        let proc_h = reply.read_u32(16);
+        assert_eq!(server.store.get(key_obj).unwrap().handle_count, 2);
+        assert_eq!(server.registry.key_handle_count(kid), reg_hc_before + 1);
+
+        for h in [info_h, proc_h] {
+            let close_req = make_req(
+                RequestCode::CloseHandle,
+                &CloseHandleRequest { handle: h, ..Default::default() },
+                Vec::new(),
+                0,
+            );
+            dispatch_request(&mut server, tid, &close_req, &mut reply);
+            assert_eq!(reply.error(), STATUS_SUCCESS);
+        }
+        assert_eq!(
+            server.store.get(key_obj).unwrap().handle_count,
+            1,
+            "ObjectStore handle_count must return to 1 after aborted child is destroyed"
+        );
+        assert_eq!(
+            server.store.type_info(ObjectTypeId::Key).handle_count,
+            type_hc_before,
+            "ObjectTypeInfo handle_count must return to baseline after aborted child is destroyed"
+        );
+        assert_eq!(
+            server.registry.key_handle_count(kid),
+            reg_hc_before,
+            "Registry key handle count must return to baseline after aborted child is destroyed"
+        );
     }
 }

@@ -374,6 +374,7 @@ pub struct StandaloneServer {
     pub key_objects: HashMap<KeyId, ObjectId>,
     timer_heap: BinaryHeap<Reverse<TimerHeapEntry>>,
     timer_gens: HashMap<ObjectId, u64>,
+    next_timer_gen: u64,
     had_client: bool,
     persist_deadline_ns: Option<i64>,
     should_exit: bool,
@@ -428,6 +429,7 @@ impl StandaloneServer {
             key_objects,
             timer_heap: BinaryHeap::new(),
             timer_gens: HashMap::new(),
+            next_timer_gen: 1,
             had_client: false,
             persist_deadline_ns: None,
             should_exit: false,
@@ -511,6 +513,7 @@ impl StandaloneServer {
             key_objects,
             timer_heap: BinaryHeap::new(),
             timer_gens: HashMap::new(),
+            next_timer_gen: 1,
             had_client: false,
             persist_deadline_ns: None,
             should_exit: false,
@@ -728,26 +731,23 @@ impl StandaloneServer {
     }
 
     pub fn schedule_timer(&mut self, obj: ObjectId, deadline_mono_ticks: Option<i64>) {
-        let next_gen = self
-            .timer_gens
-            .entry(obj)
-            .and_modify(|g| *g = g.wrapping_add(1))
-            .or_insert(1);
-        let timer_gen = *next_gen;
         if let Some(ticks) = deadline_mono_ticks {
+            let timer_gen = self.next_timer_gen;
+            self.next_timer_gen = self.next_timer_gen.wrapping_add(1).max(1);
+            self.timer_gens.insert(obj, timer_gen);
             self.timer_heap.push(Reverse(TimerHeapEntry {
                 deadline_ns: ticks.saturating_mul(100),
                 timer_gen,
                 obj_index: obj.index,
                 obj_gen: obj.generation,
             }));
+        } else {
+            self.timer_gens.remove(&obj);
         }
     }
 
     pub fn cancel_timer_schedule(&mut self, obj: ObjectId) {
-        self.timer_gens
-            .entry(obj)
-            .and_modify(|g| *g = g.wrapping_add(1));
+        self.timer_gens.remove(&obj);
     }
 
     pub fn flush_wakeups(&mut self, wakeups: Vec<WaitWakeup>) {
@@ -807,26 +807,33 @@ impl StandaloneServer {
 
     pub fn snapshot_process_key_handles(&self) -> HashMap<u32, Vec<KeyId>> {
         let mut map = HashMap::new();
-        for &pid in &self.procs.process_order {
-            if let Some(proc) = self.procs.get(pid) {
-                let mut keys = Vec::new();
-                for (_, entry) in proc.handles.entries() {
-                    if let Some(hdr) = self.store.get(entry.obj)
-                        && let ObjectKind::Key(kid) = hdr.kind
-                    {
-                        keys.push(kid);
-                    }
+        for (&pid, proc) in &self.procs.processes {
+            if proc.end_time != 0 {
+                continue;
+            }
+            let mut keys = Vec::new();
+            for (_, entry) in proc.handles.entries() {
+                if let Some(hdr) = self.store.get(entry.obj)
+                    && let ObjectKind::Key(kid) = hdr.kind
+                {
+                    keys.push(kid);
                 }
-                if !keys.is_empty() {
-                    map.insert(pid, keys);
-                }
+            }
+            if !keys.is_empty() {
+                map.insert(pid, keys);
             }
         }
         map
     }
 
     pub fn reconcile_exited_processes(&mut self, before: &HashMap<u32, Vec<KeyId>>, before_pids: &HashSet<u32>) {
-        let live: HashSet<u32> = self.procs.process_order.iter().copied().collect();
+        let live: HashSet<u32> = self
+            .procs
+            .processes
+            .iter()
+            .filter(|(_, p)| p.end_time == 0)
+            .map(|(&pid, _)| pid)
+            .collect();
         for &pid in before_pids {
             if !live.contains(&pid) {
                 self.registry.remove_notify_owner(pid as u64);
@@ -839,10 +846,17 @@ impl StandaloneServer {
         }
         self.key_objects
             .retain(|_, &mut obj| self.store.get(obj).is_some());
+        self.timer_gens
+            .retain(|obj, _| self.store.get(*obj).is_some());
     }
 
     pub fn live_process_set(&self) -> HashSet<u32> {
-        self.procs.process_order.iter().copied().collect()
+        self.procs
+            .processes
+            .iter()
+            .filter(|(_, p)| p.end_time == 0)
+            .map(|(&pid, _)| pid)
+            .collect()
     }
 
     fn process_timers(&mut self, now_mono_ns: i64) {
@@ -907,6 +921,8 @@ impl StandaloneServer {
             self.flush_wakeups(wakeups);
             if let Some(next_ticks) = expired.next_deadline_mono {
                 self.schedule_timer(expired.obj, Some(next_ticks));
+            } else {
+                self.timer_gens.remove(&expired.obj);
             }
         }
     }
@@ -1432,5 +1448,79 @@ mod tests {
         assert!(server.threads.get(tid2).is_some());
         assert!(server.select.pending_wait(tid1).is_none());
         assert_eq!(server.select.user_apc_count(tid1), 0);
+    }
+
+    #[test]
+    fn timer_gens_pruned_on_cancel_expire_and_destroy() {
+        let mut server = StandaloneServer::new_for_test();
+        let tid = server.spawn_test_thread();
+        let pid = server.threads.get(tid).unwrap().pid;
+        let thr_obj = server.threads.get(tid).unwrap().obj;
+
+        let tmr1 = {
+            let proc = server.procs.processes.get_mut(&pid).unwrap();
+            server
+                .sync
+                .create_timer(&mut server.store, &server.ns, &mut proc.handles, 0x001F_0003, true, &[])
+                .unwrap()
+        };
+        let now_mono = clock_monotonic_ns();
+        let out = {
+            let proc = server.procs.get(pid).unwrap();
+            server
+                .sync
+                .set_timer(
+                    &server.store,
+                    &proc.handles,
+                    tmr1.handle,
+                    -100_000,
+                    0,
+                    0,
+                    0,
+                    tid,
+                    Some(thr_obj),
+                    now_mono.div_euclid(100),
+                    current_nt_time(),
+                )
+                .unwrap()
+        };
+        server.schedule_timer(out.obj, out.deadline_mono);
+        assert!(server.timer_gens.contains_key(&out.obj));
+
+        server.cancel_timer_schedule(out.obj);
+        assert!(
+            !server.timer_gens.contains_key(&out.obj),
+            "cancel_timer_schedule must remove entry from timer_gens"
+        );
+
+        // Reschedule far in future and verify old heap entry (now past deadline) doesn't fire it.
+        let far_out = {
+            let proc = server.procs.get(pid).unwrap();
+            server
+                .sync
+                .set_timer(
+                    &server.store,
+                    &proc.handles,
+                    tmr1.handle,
+                    -1_000_000_000,
+                    0,
+                    0,
+                    0,
+                    tid,
+                    Some(thr_obj),
+                    now_mono.div_euclid(100),
+                    current_nt_time(),
+                )
+                .unwrap()
+        };
+        server.schedule_timer(far_out.obj, far_out.deadline_mono);
+        server.process_timers(now_mono + 20_000_000);
+        assert!(
+            !server.sync.is_signaled(far_out.obj, &server.store, tid),
+            "stale timer_heap entry must not collide with rescheduled generation"
+        );
+        // Fire the rescheduled one-shot timer and confirm timer_gens entry is pruned.
+        server.process_timers(now_mono + 200_000_000_000);
+        assert!(!server.timer_gens.contains_key(&far_out.obj));
     }
 }

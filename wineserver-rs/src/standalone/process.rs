@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -411,7 +411,7 @@ pub fn drain_process_msg_fds(process: &mut Process) -> io::Result<bool> {
 /// Allocates Wine-compatible PIDs and TIDs: multiples of 4 starting at `0x0008`, never `0`.
 pub struct PtidAllocator {
     next: u32,
-    freelist: Vec<u32>,
+    freelist: VecDeque<u32>,
 }
 
 impl Default for PtidAllocator {
@@ -424,12 +424,17 @@ impl PtidAllocator {
     pub fn new() -> Self {
         Self {
             next: PTID_FIRST,
-            freelist: Vec::new(),
+            freelist: VecDeque::new(),
         }
     }
 
     pub fn alloc(&mut self) -> u32 {
-        if let Some(id) = self.freelist.pop() {
+        // Avoid immediate LIFO reuse of just-freed PIDs/TIDs (matches Wine C
+        // `server/thread.c` monotonic allocation) so stale references to an
+        // exiting thread/process never cross-contaminate a newly created one.
+        if self.next >= 0x4000
+            && let Some(id) = self.freelist.pop_front()
+        {
             debug_assert!(id >= PTID_FIRST && (id & 3) == 0);
             return id;
         }
@@ -444,7 +449,7 @@ impl PtidAllocator {
 
     pub fn free(&mut self, id: u32) {
         if id >= PTID_FIRST && (id & 3) == 0 {
-            self.freelist.push(id);
+            self.freelist.push_back(id);
         }
     }
 }
@@ -541,6 +546,49 @@ impl ProcessTable {
 
     pub fn get_job_mut(&mut self, idx: usize) -> Option<&mut Job> {
         self.jobs.get_mut(idx)
+    }
+
+    /// Returns the UTF-16 `desktop` path embedded in `pid`'s `StartupInfoData`,
+    /// or an empty vector when absent.
+    pub fn startup_desktop_path(&self, pid: u32, store: &ObjectStore) -> Vec<u16> {
+        let Some(si_obj) = self.get(pid).and_then(|p| p.startup_info) else {
+            return Vec::new();
+        };
+        let Some(ObjectKind::StartupInfo(idx)) = store.get(si_obj).map(|h| &h.kind) else {
+            return Vec::new();
+        };
+        let Some(si) = self.get_startup_info(*idx) else {
+            return Vec::new();
+        };
+        let struct_sz = core::mem::size_of::<StartupInfoData>();
+        let info_len = (si.info_size as usize).min(si.data.len());
+        if info_len < struct_sz {
+            return Vec::new();
+        }
+        let mut hdr = StartupInfoData::default();
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                si.data.as_ptr(),
+                (&mut hdr as *mut StartupInfoData).cast::<u8>(),
+                struct_sz,
+            );
+        }
+        let offset = struct_sz
+            .saturating_add(hdr.curdir_len as usize)
+            .saturating_add(hdr.dllpath_len as usize)
+            .saturating_add(hdr.imagepath_len as usize)
+            .saturating_add(hdr.cmdline_len as usize)
+            .saturating_add(hdr.title_len as usize);
+        let len = (hdr.desktop_len as usize) & !1;
+        if offset.checked_add(len).is_none_or(|end| end > info_len) || len == 0 {
+            return Vec::new();
+        }
+        si.data[offset..offset + len]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect()
     }
 
     pub fn get_startup_info(&self, idx: usize) -> Option<&StartupInfo> {
@@ -4275,7 +4323,12 @@ mod tests {
         assert_eq!(np2.error(), STATUS_SUCCESS);
         let pid2 = np2.read_u32(12);
         let ph2 = np2.read_u32(16);
-        assert_eq!(pid2, pid1, "freelist should recycle exited pid");
+        assert_ne!(pid2, pid1, "monotonic allocator must not immediately reuse just-exited pid");
+        // Verify delayed FIFO freelist still recycles exited pid after crossing high-water mark.
+        h.procs.ptids.next = 0x4000;
+        let r1 = h.procs.ptids.alloc();
+        let r2 = h.procs.ptids.alloc();
+        assert!(r1 == pid1 || r2 == pid1, "delayed FIFO freelist should recycle exited pid {pid1}, got {r1}, {r2}");
         assert!(h.procs.get(pid2).unwrap().job.is_none());
         assert_eq!(
             handle_process_in_job(

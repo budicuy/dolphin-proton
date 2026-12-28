@@ -695,6 +695,7 @@ impl WineClient {
         (rep.atom, rep.locator)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_window(
         &self,
         parent: u32,

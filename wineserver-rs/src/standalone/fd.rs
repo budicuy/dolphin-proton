@@ -1043,6 +1043,12 @@ impl FdCore {
     /// `SCM_RIGHTS` replies.
     pub fn get_fd_info_for_wire(&self, fd_id: FdId) -> Result<(RawFd, i32, i32, u32, u32), u32> {
         let fd = self.fds.get(fd_id).ok_or(STATUS_INVALID_HANDLE)?;
+        // Wine C `server/named_pipe.c:1466,1490` keeps named pipes as server-only
+        // pseudo FDs so `ntdll` routes message/byte reads, writes, and FSCTLs
+        // through `wineserver` instead of bypassing `partial_msg`/message framing.
+        if matches!(fd.owner, FdOwner::PipeServer(_) | FdOwner::PipeEnd(_)) {
+            return Err(STATUS_BAD_DEVICE_TYPE);
+        }
         let raw_fd = fd
             .unix_fd
             .as_ref()

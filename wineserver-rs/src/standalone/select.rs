@@ -234,6 +234,7 @@ fn is_normal_waitable(kind: &ObjectKind) -> bool {
             | ObjectKind::Async(_)
             | ObjectKind::ThreadContext(_)
             | ObjectKind::MsgQueue(_)
+            | ObjectKind::DeviceManager(_)
     )
 }
 
@@ -449,7 +450,8 @@ impl SelectEngine {
             | ObjectKind::IoCompletion(_)
             | ObjectKind::Async(_)
             | ObjectKind::ThreadContext(_)
-            | ObjectKind::MsgQueue(_) => self.external_signaled.contains(&obj),
+            | ObjectKind::MsgQueue(_)
+            | ObjectKind::DeviceManager(_) => self.external_signaled.contains(&obj),
             _ => sync.is_signaled(obj, store, tid),
         }
     }

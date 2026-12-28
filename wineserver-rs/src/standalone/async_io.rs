@@ -368,6 +368,53 @@ impl AsyncEngine {
         wakeups
     }
 
+    #[cfg(test)]
+    pub fn find_by_user(&self, user_arg: u64) -> Option<ObjectId> {
+        self.asyncs
+            .slots
+            .iter()
+            .flatten()
+            .find(|op| op.data.user == user_arg)
+            .map(|op| op.obj)
+    }
+
+    /// Marks a pending `AsyncOp` as asynchronous (`direct_result = false`, `pending = true`)
+    /// once its initiating request returns `STATUS_PENDING` (matching Wine C `server/async.c:484-485`).
+    pub fn mark_async_indirect_pending(&mut self, id: AsyncId) {
+        if let Some(op) = self.asyncs.get_mut(id) {
+            op.direct_result = false;
+            op.pending = true;
+        }
+    }
+
+    /// Marks a synchronously completed `AsyncOp` signaled so `ntdll`'s
+    /// `set_sync_iosb` + `wait_async(reply->wait)` receives `io->Information`
+    /// and completes immediately (matching Wine C `server/async.c:455-483`).
+    pub fn mark_immediate_signaled(
+        &mut self,
+        id: AsyncId,
+        status: u32,
+        result: u32,
+        store: &mut ObjectStore,
+        sync: &mut SyncEngine,
+        select: &mut SelectEngine,
+    ) -> Vec<WaitWakeup> {
+        let Some(op) = self.asyncs.get_mut(id) else {
+            return Vec::new();
+        };
+        let async_obj = op.obj;
+        op.terminated = true;
+        op.signaled = true;
+        if let Some(iosb) = self.iosbs.get_mut(op.iosb_id) {
+            iosb.status = status;
+            iosb.result = result;
+        }
+        if let Some(ref h) = op.sync {
+            sync.signal_inproc(h);
+        }
+        select.mark_object_signaled(async_obj, store, sync)
+    }
+
     /// Terminates an async request: updates its `Iosb`, queues `APC_ASYNC_IO` when
     /// `!direct_result`, and runs `deliver_completion` immediately for any status other
     /// than `STATUS_ALERTED` (brief-aligned; unlike Wine C `server/async.c`, which defers
@@ -444,10 +491,31 @@ impl AsyncEngine {
             } else {
                 threads.get(tid).map(|t| t.pid)
             };
-            if let Some(opid) = owner_pid
+            // Never queue `APC_ASYNC_IO` onto a terminated thread or a reused `tid`
+            // belonging to a different process.
+            let target_alive_same_proc = threads.get(tid).is_some_and(|t| {
+                (pid == 0 || t.pid == pid)
+                    && t.state != crate::standalone::thread::ThreadState::Terminated
+            });
+            let target_unix = owner_pid.and_then(|opid| {
+                procs
+                    .get(opid)
+                    .filter(|p| p.startup_state == crate::standalone::process::StartupState::Done)
+                    .and_then(|p| threads.get(tid).map(|t| (p.unix_pid, t.unix_tid)))
+            });
+            if target_alive_same_proc
+                && let Some(opid) = owner_pid
                 && let Some(proc) = procs.get_mut(opid)
-                && let Ok((tmp_h, maybe_w)) =
-                    select.queue_system_apc(tid, tid, call, 0, store, &mut proc.handles, sync)
+                && let Ok((tmp_h, maybe_w)) = select.queue_system_apc_with_signal(
+                    tid,
+                    target_unix,
+                    tid,
+                    call,
+                    0,
+                    store,
+                    &mut proc.handles,
+                    sync,
+                )
             {
                 // Drop the caller handle immediately; SelectEngine retains its queue ref.
                 if let Ok(closed_obj) = proc.handles.close(tmp_h)
@@ -461,7 +529,10 @@ impl AsyncEngine {
             }
         }
 
-        if status != STATUS_ALERTED {
+        // When `APC_ASYNC_IO` carries `STATUS_ALERTED` (`!direct_result && has_out_data`),
+        // defer event/IOCP delivery until `get_async_result` drains `out_data` so a
+        // non-alertable `WaitForSingleObject(event)` never wakes before the buffer is filled.
+        if status != STATUS_ALERTED && (direct_result || !has_out_data) {
             wakeups.extend(self.deliver_completion(
                 id,
                 status,
@@ -630,15 +701,51 @@ impl AsyncEngine {
         select: &mut SelectEngine,
         completions: &mut CompletionEngine,
     ) -> Result<(u32, u32, Vec<u8>), u32> {
+        let mut threads = ThreadTable::new();
+        self.handle_get_async_result_in_proc_with_delivery(
+            cur_pid,
+            cur_tid,
+            user_arg,
+            max_reply,
+            store,
+            sync,
+            select,
+            completions,
+            &mut threads,
+        )
+        .map(|(st, res, out, _)| (st, res, out))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_get_async_result_in_proc_with_delivery(
+        &mut self,
+        cur_pid: u32,
+        cur_tid: u32,
+        user_arg: u64,
+        max_reply: usize,
+        store: &mut ObjectStore,
+        sync: &mut SyncEngine,
+        select: &mut SelectEngine,
+        completions: &mut CompletionEngine,
+        threads: &mut ThreadTable,
+    ) -> Result<(u32, u32, Vec<u8>, Vec<WaitWakeup>), u32> {
+        let matches_caller = |op: &AsyncOp| {
+            op.data.user == user_arg
+                && (op.tid == cur_tid || (cur_pid != 0 && op.pid == cur_pid))
+        };
         let (aid, iosb_id, aobj, release_ref) = self
             .asyncs
             .slots
             .iter()
             .flatten()
             .find(|op| {
-                op.data.user == user_arg
-                    && (op.tid == cur_tid || (cur_pid != 0 && op.pid == cur_pid))
+                matches_caller(op)
+                    && self
+                        .iosbs
+                        .get(op.iosb_id)
+                        .is_some_and(|i| !i.out_data.is_empty())
             })
+            .or_else(|| self.asyncs.slots.iter().flatten().find(|op| matches_caller(op)))
             .map(|op| (op.id, op.iosb_id, op.obj, op.result_ref_owned))
             .ok_or(STATUS_INVALID_PARAMETER)?;
         let iosb = self.iosbs.get_mut(iosb_id).ok_or(STATUS_INVALID_PARAMETER)?;
@@ -651,13 +758,27 @@ impl AsyncEngine {
         };
         let status = iosb.status;
         let result = iosb.result;
+        let wakeups = if status != STATUS_PENDING && status != STATUS_ALERTED {
+            self.deliver_completion(
+                aid,
+                status,
+                result as u64,
+                store,
+                sync,
+                select,
+                completions,
+                threads,
+            )
+        } else {
+            Vec::new()
+        };
         if release_ref {
             if let Some(op) = self.asyncs.get_mut(aid) {
                 op.result_ref_owned = false;
             }
             self.release_async_obj_ref(aobj, store, sync, select, completions);
         }
-        Ok((status, result, out))
+        Ok((status, result, out, wakeups))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1352,9 +1473,14 @@ mod tests {
             &mut h.procs,
             &mut h.threads,
         );
-        assert!(wakeups.iter().any(|w| {
-            w.tid == h.tid && w.reply.cookie == 555 && w.reply.signaled == STATUS_WAIT_0 as i32
-        }));
+        // When `!direct_result && has_out_data`, event/IOCP delivery is deferred until
+        // `get_async_result` drains `out_data` so waiters never wake before the buffer is filled.
+        assert!(
+            !wakeups.iter().any(|w| {
+                w.tid == h.tid && w.reply.cookie == 555 && w.reply.signaled == STATUS_WAIT_0 as i32
+            }),
+            "event wakeup must be deferred until get_async_result drains out_data"
+        );
 
         // APC_ASYNC_IO queued with STATUS_ALERTED because out_data is non-empty.
         let none_op = SelectOp {
@@ -1384,7 +1510,51 @@ mod tests {
         assert_eq!(async_io_apc.sb, 0x2000);
         assert_eq!(async_io_apc.result, 5);
 
-        // Completion packet delivered to IOCP.
+        // Re-park wait on ev (`sel_apc` replaced the earlier 555 wait on `h.tid`).
+        let (op2, op2_sz) = wait_single(ev.handle);
+        assert_eq!(
+            h.select
+                .select_op(
+                    h.pid,
+                    h.tid,
+                    557,
+                    0,
+                    TIMEOUT_INFINITE,
+                    &op2,
+                    op2_sz,
+                    0,
+                    Default::default(),
+                    &mut h.store,
+                    &mut h.procs.get_mut(h.pid).unwrap().handles,
+                    &mut h.sync,
+                    100,
+                    100,
+                )
+                .status,
+            STATUS_PENDING
+        );
+
+        // get_async_result returns output payload once, delivers deferred event/IOCP, and clears out_data.
+        let (gar_status, gar_res, gar_out, gar_wakeups) = h
+            .async_io
+            .handle_get_async_result_in_proc_with_delivery(
+                h.pid,
+                h.tid,
+                0x1001,
+                64,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.threads,
+            )
+            .unwrap();
+        assert_eq!((gar_status, gar_res, gar_out), (STATUS_SUCCESS, 5, b"hello".to_vec()));
+        assert!(gar_wakeups.iter().any(|w| {
+            w.tid == h.tid && w.reply.cookie == 557 && w.reply.signaled == STATUS_WAIT_0 as i32
+        }));
+
+        // Completion packet delivered to IOCP upon get_async_result.
         let removed = h
             .completions
             .handle_remove_completion(
@@ -1409,13 +1579,6 @@ mod tests {
                 status: STATUS_SUCCESS,
                 information: 5,
             })
-        );
-
-        // get_async_result returns output payload once and then clears out_data.
-        assert_eq!(
-            h.async_io
-                .handle_get_async_result(h.tid, 0x1001, 64, &mut h.store),
-            Ok((STATUS_SUCCESS, 5, b"hello".to_vec()))
         );
         assert_eq!(
             h.async_io

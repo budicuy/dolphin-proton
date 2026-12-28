@@ -1760,7 +1760,18 @@ fn wire_device_irp_d3dkmt_change_console_ptrace_load_reg() {
                 .error(),
             STATUS_SUCCESS
         );
-        assert!(client.wait_event_signaled(ioctl_ev, 2000), "ioctl_ev should signal");
+        let gar = client.call(&make_req(
+            RequestCode::GetAsyncResult,
+            &GetAsyncResultRequest {
+                user_arg: 0,
+                ..Default::default()
+            },
+            Vec::new(),
+            64,
+        ));
+        assert_eq!(gar.error(), STATUS_SUCCESS, "get_async_result for device ioctl");
+        assert_eq!(&gar.data, b"pong-irp");
+        assert!(client.wait_event_signaled(ioctl_ev, 2000), "ioctl_ev should signal after get_async_result drains out_data");
         assert_eq!(client.close_handle(ioctl_ev), STATUS_SUCCESS);
         assert_eq!(client.close_handle(dev_file), STATUS_SUCCESS);
         assert_eq!(client.close_handle(dm), STATUS_SUCCESS);

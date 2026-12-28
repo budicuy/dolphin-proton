@@ -20,7 +20,7 @@ use crate::protocol::{
 use crate::registry::{ascii_to_utf16, cmp_utf16_ci};
 use crate::standalone::async_io::{AsyncEngine, AsyncId};
 use crate::standalone::completion::CompletionEngine;
-use crate::standalone::fd::{FdCore, FdId, FdOwner};
+use crate::standalone::fd::{FD_TYPE_DEVICE, FdCore, FdId, FdOwner};
 use crate::standalone::handle::HandleTable;
 use crate::standalone::namespace::Namespace;
 use crate::standalone::object::{ObjectId, ObjectKind, ObjectStore, ObjectTypeId};
@@ -493,6 +493,7 @@ impl NamedPipeEngine {
         let dir_id = self.next_dir_id;
         self.next_dir_id = self.next_dir_id.wrapping_add(1).max(1);
         let fd_id = fds.alloc_pseudo_fd(FdOwner::DeviceFile(dir_id), options, sync);
+        fds.set_fd_type(fd_id, FD_TYPE_DEVICE);
         fds.allow_caching(fd_id);
         let obj = store.insert(ObjectKind::Dir(fd_id), ObjectTypeId::File, false, Vec::new());
         self.dir_files.insert(
@@ -1364,6 +1365,7 @@ impl NamedPipeEngine {
                 FdOwner::PipeEnd(end_id)
             };
             let new_fd_id = fds.alloc_pseudo_fd(owner, options, sync);
+            fds.set_fd_type(new_fd_id, FD_TYPE_DEVICE);
             fds.allow_caching(new_fd_id);
             fds.copy_completion(old_fd_id, new_fd_id, store);
             if status == STATUS_PIPE_DISCONNECTED {
@@ -1468,7 +1470,7 @@ impl NamedPipeEngine {
                 PipeTarget::Device | PipeTarget::Dir => {}
                 _ => return Err(STATUS_OBJECT_TYPE_MISMATCH),
             }
-            if raw_name.is_empty() || raw_name.contains(&BACKSLASH) {
+            if raw_name.is_empty() {
                 return Err(STATUS_OBJECT_NAME_INVALID);
             }
             raw_name
@@ -1483,7 +1485,7 @@ impl NamedPipeEngine {
             ) {
                 return Err(STATUS_OBJECT_TYPE_MISMATCH);
             }
-            if resolved.remaining.is_empty() || resolved.remaining.contains(&BACKSLASH) {
+            if resolved.remaining.is_empty() {
                 return Err(STATUS_OBJECT_NAME_INVALID);
             }
             resolved.remaining
@@ -1535,6 +1537,7 @@ impl NamedPipeEngine {
             .unwrap_or_default();
 
         let fd_id = fds.alloc_pseudo_fd(FdOwner::PipeServer(0), options, sync);
+        fds.set_fd_type(fd_id, FD_TYPE_DEVICE);
         fds.allow_caching(fd_id);
         fds.set_fd_signaled(fd_id, true, sync);
 
@@ -1839,11 +1842,13 @@ impl NamedPipeEngine {
         };
         let new_srv_fd =
             fds.create_anonymous_fd(srv_sock, FdOwner::PipeServer(server_id), srv_options, false, sync);
+        fds.set_fd_type(new_srv_fd, FD_TYPE_DEVICE);
         fds.copy_completion(old_srv_fd, new_srv_fd, store);
         fds.set_fd_signaled(new_srv_fd, true, sync);
         fds.set_poll_events(new_srv_fd, libc::POLLIN as i32);
 
         let cli_fd = fds.create_anonymous_fd(cli_sock, FdOwner::PipeEnd(0), options, false, sync);
+        fds.set_fd_type(cli_fd, FD_TYPE_DEVICE);
         fds.set_fd_signaled(cli_fd, true, sync);
         fds.set_poll_events(cli_fd, libc::POLLIN as i32);
 
@@ -4899,7 +4904,26 @@ mod tests {
         assert_eq!(tx_st, STATUS_PIPE_EMPTY);
         assert!(tx_out.is_empty());
         assert_eq!(h.async_status(srv_rd_aid), (STATUS_SUCCESS, 5, b"hello".to_vec()));
-        assert!(tx_wakeups.iter().any(|w| {
+        // Deferred until `get_async_result` drains non-empty `out_data` (matches `server/async.c`).
+        assert!(!tx_wakeups.iter().any(|w| {
+            w.tid == h.srv_tid && w.reply.cookie == 777 && w.reply.signaled == STATUS_WAIT_0 as i32
+        }));
+        let (_, _, drained, gar_wakeups) = h
+            .async_io
+            .handle_get_async_result_in_proc_with_delivery(
+                h.srv_pid,
+                h.srv_tid,
+                0,
+                64,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.threads,
+            )
+            .unwrap();
+        assert_eq!(drained, b"hello");
+        assert!(gar_wakeups.iter().any(|w| {
             w.tid == h.srv_tid && w.reply.cookie == 777 && w.reply.signaled == STATUS_WAIT_0 as i32
         }));
 

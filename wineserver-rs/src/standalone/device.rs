@@ -242,6 +242,10 @@ impl DeviceEngine {
         self.managers.get(mgr_idx).map(|m| m.obj)
     }
 
+    pub fn manager_inproc_sync(&self, idx: DeviceManagerId) -> Option<&InprocSyncHandle> {
+        self.managers.get(idx).and_then(|m| m.sync.as_ref())
+    }
+
     fn resolve_manager(
         &self,
         store: &ObjectStore,
@@ -1479,7 +1483,10 @@ impl DeviceEngine {
             irp.async_obj = Some(async_obj);
         }
         if let Some(op) = asyncs.get_mut(async_id) {
+            // Wine C `server/async.c`: `async_set_unknown_status()` also clears `direct_result`
+            // so `terminate_async` always delivers `APC_ASYNC_IO` when the driver completes the IRP.
             op.unknown_status = true;
+            op.direct_result = false;
         }
         let wakeups = self.add_irp_to_queue(mgr_idx, irp_idx, Some(cur_tid), store, sync, select);
         let _ = store.release(irp_obj); // drop creator ref; manager queue owns remaining ref
@@ -1716,11 +1723,18 @@ impl DeviceEngine {
             let Some(irp) = self.irps.get(irp_idx) else {
                 return Err(NextDeviceRequestError::simple(STATUS_INVALID_HANDLE, wakeups));
             };
+            // Fallback to `cur_tid` if the originating thread has already exited so
+            // `ntoskrnl.exe`'s `open_thread(client_tid)` never gets `STATUS_INVALID_CID`
+            // and dereferences a NULL `ETHREAD` (`+0x30`).
+            let thread_tid = irp
+                .thread_tid
+                .filter(|t| threads.get(*t).is_some())
+                .unwrap_or(cur_tid);
             (
                 irp.obj,
                 irp.file_obj.is_some(),
                 irp.file_obj,
-                irp.thread_tid.unwrap_or(cur_tid),
+                thread_tid,
                 irp.iosb_id,
                 irp.out_size,
             )

@@ -4437,6 +4437,17 @@ impl QueueEngine {
         } else {
             None
         };
+        if let Some(prev_in_id) = prev_fg_in
+            && new_fg_obj != prev_fg_obj
+            && let Some(prev_in) = self.inputs.get(&prev_in_id)
+        {
+            write_shm_struct::<InputShm>(&prev_in.shared, |shm| shm.foreground = 0);
+        }
+        if new_fg_obj.is_some()
+            && let Some(new_in) = self.inputs.get(&target_in_id)
+        {
+            write_shm_struct::<InputShm>(&new_in.shared, |shm| shm.foreground = 1);
+        }
         winsta.set_desktop_foreground(desktop_id, new_fg_obj, target_pid);
         let send_msg_new = i32::from(new_fg_obj != Some(self.inputs[&my_in_id].obj));
         encode_reply(

@@ -1227,6 +1227,10 @@ fn handle_get_inproc_sync_fd(server: &mut StandaloneServer, tid: u32, req: &RawR
             Some(h) => server.sync.export_inproc_sync(h, true, true, pid),
             None => Err(STATUS_NOT_IMPLEMENTED),
         },
+        Some(ObjectKind::DeviceManager(idx)) => match server.devices.manager_inproc_sync(*idx) {
+            Some(h) => server.sync.export_inproc_sync(h, true, true, pid),
+            None => Err(STATUS_NOT_IMPLEMENTED),
+        },
         Some(_) => Err(STATUS_NOT_IMPLEMENTED),
         None => Err(STATUS_INVALID_HANDLE),
     };
@@ -1331,6 +1335,26 @@ fn handle_select(server: &mut StandaloneServer, tid: u32, req: &RawRequest, repl
         now_real_ns,
     );
     server.flush_wakeups(outcome.wakeups);
+    // Match Wine C `server/async.c:214` (`async_satisfied`): auto-close the
+    // satisfied async wait handle so synchronous `read`/`write`/`ioctl` completions
+    // never leak `AsyncOp` slots or collide on reused `user_arg` pointers.
+    if outcome.status == 0 && op_sz >= 8 && unsafe { op.op } == crate::protocol::SelectOpcode::Wait as i32 {
+        let wh = unsafe { op.wait.handles[0] };
+        if wh != 0
+            && let Some(obj) = server
+                .procs
+                .get(pid)
+                .and_then(|p| p.handles.get(wh))
+                .map(|e| e.obj)
+            && matches!(server.store.get(obj).map(|h| &h.kind), Some(ObjectKind::Async(_)))
+            && let Some(closed_obj) = server
+                .procs
+                .get_mut(pid)
+                .and_then(|p| p.handles.close(wh).ok())
+        {
+            server.release_handle_obj(closed_obj);
+        }
+    }
     encode_reply_into(
         reply,
         &SelectReply {
@@ -1631,6 +1655,60 @@ fn alloc_and_consume_obj_handle(
     res
 }
 
+/// Matches Wine C `server/async.c:452-494`:
+/// - `STATUS_PENDING`: keep `wait_h` only for synchronous fds; close & return `0` for overlapped.
+/// - `!NT_ERROR(status)` (incl. `STATUS_SUCCESS` & `STATUS_BUFFER_OVERFLOW`): mark `async_obj`
+///   signaled and return `wait_h` so `ntdll` calls `set_sync_iosb(io, status, info, options)`
+///   before `wait_async(wait_h)`.
+/// - `NT_ERROR(status)`: close `wait_h` and return `0`.
+#[allow(clippy::too_many_arguments)]
+fn handoff_async_wait(
+    server: &mut StandaloneServer,
+    pid: u32,
+    wait_h: u32,
+    async_id: usize,
+    async_obj: ObjectId,
+    options: u32,
+    status: u32,
+    result_len: u32,
+) -> u32 {
+    const SYNC_IO_MASK: u32 = crate::protocol::FILE_SYNCHRONOUS_IO_ALERT
+        | crate::protocol::FILE_SYNCHRONOUS_IO_NONALERT;
+    if status == STATUS_PENDING {
+        server.async_io.mark_async_indirect_pending(async_id);
+        server.release_obj_ref_wave3b(async_obj);
+        if (options & SYNC_IO_MASK) != 0 {
+            wait_h
+        } else {
+            if wait_h != 0
+                && let Some(closed_obj) = server
+                    .procs
+                    .get_mut(pid)
+                    .and_then(|p| p.handles.close(wait_h).ok())
+            {
+                server.release_handle_obj(closed_obj);
+            }
+            server.async_io.set_async_wait_handle(async_id, 0);
+            0
+        }
+    } else if (status >> 30) != 3 && wait_h != 0 {
+        let wakeups = server.async_io.mark_immediate_signaled(
+            async_id,
+            status,
+            result_len,
+            &mut server.store,
+            &mut server.sync,
+            &mut server.select,
+        );
+        server.flush_wakeups(wakeups);
+        server.release_obj_ref_wave3b(async_obj);
+        wait_h
+    } else {
+        cleanup_request_async(server, pid, wait_h, async_obj);
+        0
+    }
+}
+
 fn cleanup_request_async(
     server: &mut StandaloneServer,
     pid: u32,
@@ -1799,8 +1877,12 @@ fn handle_create_file_dispatch(
         write_err(reply, STATUS_INVALID_HANDLE);
         return;
     };
-    // Check whether the requested ObjectAttributes path targets a special device node.
-    if let Ok((attr, _sd, name_bytes, _after)) = parse_object_attributes(&req.data) {
+    // Wine C `server/file.c:834-869` (`DECL_HANDLER(create_file)`) ALWAYS opens the trailing Unix
+    // path when present and never resolves `objattr->name` in the NT namespace; only intercept
+    // NT device paths when no trailing Unix path is provided (synthetic callers/tests).
+    if let Ok((attr, _sd, name_bytes, after)) = parse_object_attributes(&req.data)
+        && after.is_empty()
+    {
         let name = decode_utf16_even(name_bytes);
         let root_obj = if attr.rootdir != 0 {
             server
@@ -1973,6 +2055,10 @@ fn handle_create_file_dispatch(
                     write_err(reply, STATUS_NOT_SUPPORTED);
                     return;
                 }
+                Some(ObjectKind::Device(_)) if !resolved.remaining.is_empty() => {
+                    write_err(reply, STATUS_OBJECT_PATH_NOT_FOUND);
+                    return;
+                }
                 Some(ObjectKind::Device(_)) if Some(resolved.object) == server.null_device_obj => {
                     match file::open_unix_device_file(
                         Path::new("/dev/null"),
@@ -2010,6 +2096,12 @@ fn handle_create_file_dispatch(
                     return;
                 }
                 Some(ObjectKind::Device(_)) => {
+                    if server.config.debug_level >= 1 {
+                        eprintln!(
+                            "[ws {tid:04x}] open_device(create_file) name={:?}",
+                            String::from_utf16_lossy(&name)
+                        );
+                    }
                     match server.devices.open_device_file(
                         resolved.object,
                         body.access,
@@ -2309,6 +2401,10 @@ fn handle_open_file_object_dispatch(
                 write_err(reply, STATUS_NOT_SUPPORTED);
                 return;
             }
+            Some(ObjectKind::Device(_)) if !resolved.remaining.is_empty() => {
+                write_err(reply, STATUS_OBJECT_PATH_NOT_FOUND);
+                return;
+            }
             Some(ObjectKind::Device(_)) if Some(resolved.object) == server.null_device_obj => {
                 match file::open_unix_device_file(
                     Path::new("/dev/null"),
@@ -2346,6 +2442,12 @@ fn handle_open_file_object_dispatch(
                 return;
             }
             Some(ObjectKind::Device(_)) => {
+                if server.config.debug_level >= 1 {
+                    eprintln!(
+                        "[ws {tid:04x}] open_device(open_file_object) name={:?}",
+                        String::from_utf16_lossy(&name)
+                    );
+                }
                 match server.devices.open_device_file(
                     resolved.object,
                     body.access,
@@ -2453,7 +2555,7 @@ fn handle_read_dispatch(
         AsyncQueueType::Read,
         body.r#async,
         Vec::new(),
-        false,
+        true,
         true,
     ) {
         Ok(v) => v,
@@ -2481,14 +2583,16 @@ fn handle_read_dispatch(
                 Ok((status, data, wakeups)) => {
                     server.flush_wakeups(wakeups);
                     server.sync_server_fd_epoll();
-                    let wait = if status == STATUS_PENDING {
-                        // Pipe queue grabbed its own ref to async_obj.
-                        server.release_obj_ref_wave3b(async_obj);
-                        wait_h
-                    } else {
-                        cleanup_request_async(server, pid, wait_h, async_obj);
-                        0
-                    };
+                    let wait = handoff_async_wait(
+                        server,
+                        pid,
+                        wait_h,
+                        async_id,
+                        async_obj,
+                        options,
+                        status,
+                        data.len() as u32,
+                    );
                     write_u32_reply_with_data(
                         reply,
                         status,
@@ -2645,7 +2749,7 @@ fn handle_write_dispatch(
         AsyncQueueType::Write,
         body.r#async,
         req.data.clone(),
-        false,
+        true,
         true,
     ) {
         Ok(v) => v,
@@ -2673,14 +2777,16 @@ fn handle_write_dispatch(
                 Ok((status, written, wakeups)) => {
                     server.flush_wakeups(wakeups);
                     server.sync_server_fd_epoll();
-                    let wait = if status == STATUS_PENDING {
-                        // Pipe queue grabbed its own ref to async_obj.
-                        server.release_obj_ref_wave3b(async_obj);
-                        wait_h
-                    } else {
-                        cleanup_request_async(server, pid, wait_h, async_obj);
-                        0
-                    };
+                    let wait = handoff_async_wait(
+                        server,
+                        pid,
+                        wait_h,
+                        async_id,
+                        async_obj,
+                        options,
+                        status,
+                        written,
+                    );
                     encode_reply_into(
                         reply,
                         &WriteReply {
@@ -2851,7 +2957,7 @@ fn handle_ioctl_dispatch(
         AsyncQueueType::Wait,
         body.r#async,
         in_data.to_vec(),
-        false,
+        true,
         true,
     ) {
         Ok(v) => v,
@@ -2862,7 +2968,10 @@ fn handle_ioctl_dispatch(
     };
     let options = server.fds.options(fd_id);
     match kind {
-        ObjectKind::PipeServer(_) | ObjectKind::PipeEnd(_) | ObjectKind::NamedPipeDevice => {
+        ObjectKind::PipeServer(_) | ObjectKind::PipeEnd(_) | ObjectKind::NamedPipeDevice
+        | ObjectKind::Dir(_)
+            if !matches!(kind, ObjectKind::Dir(_)) || server.pipes.is_pipe_dir(obj) =>
+        {
             match server.pipes.handle_pipe_ioctl(
                 obj,
                 body.code,
@@ -2883,14 +2992,16 @@ fn handle_ioctl_dispatch(
                 Ok((status, data, wakeups)) => {
                     server.flush_wakeups(wakeups);
                     server.sync_server_fd_epoll();
-                    let wait = if status == STATUS_PENDING {
-                        // Pipe queue grabbed its own ref to async_obj.
-                        server.release_obj_ref_wave3b(async_obj);
-                        wait_h
-                    } else {
-                        cleanup_request_async(server, pid, wait_h, async_obj);
-                        0
-                    };
+                    let wait = handoff_async_wait(
+                        server,
+                        pid,
+                        wait_h,
+                        async_id,
+                        async_obj,
+                        options,
+                        status,
+                        data.len() as u32,
+                    );
                     write_u32_reply_with_data(
                         reply,
                         status,
@@ -2957,14 +3068,16 @@ fn handle_ioctl_dispatch(
                     } else {
                         (status, data)
                     };
-                    let wait = if status == STATUS_PENDING {
-                        // Socket queue grabbed its own ref to async_obj.
-                        server.release_obj_ref_wave3b(async_obj);
-                        wait_h
-                    } else {
-                        cleanup_request_async(server, pid, wait_h, async_obj);
-                        0
-                    };
+                    let wait = handoff_async_wait(
+                        server,
+                        pid,
+                        wait_h,
+                        async_id,
+                        async_obj,
+                        options,
+                        final_status,
+                        final_data.len() as u32,
+                    );
                     write_u32_reply_with_data(
                         reply,
                         final_status,
@@ -4000,6 +4113,18 @@ pub fn dispatch_request(
                 tid,
                 req,
             );
+            if r.error() == STATUS_SUCCESS
+                && let Ok(pid) = current_pid(server, tid)
+            {
+                let new_tid = r.read_u32(crate::protocol::NEW_THREAD_REPLY_TID_OFF);
+                server.winstas.inherit_process_desktop_for_thread(
+                    &server.procs,
+                    &mut server.threads,
+                    &server.store,
+                    pid,
+                    new_tid,
+                );
+            }
             server.flush_wakeups(wakeups);
             assign_reply(reply, r);
         }
@@ -4200,6 +4325,18 @@ pub fn dispatch_request(
                 for kid in inherited_keys {
                     server.registry.inc_key_handle_count(kid);
                 }
+                let parent_pid = current_pid(server, tid).unwrap_or(0);
+                let desktop_path = server.procs.startup_desktop_path(child_pid, &server.store);
+                server.winstas.connect_process_winstation(
+                    child_pid,
+                    &desktop_path,
+                    Some(tid),
+                    parent_pid,
+                    &mut server.procs,
+                    &mut server.threads,
+                    &mut server.store,
+                    &server.ns,
+                );
             }
             server.flush_wakeups(wakeups);
             assign_reply(reply, r);
@@ -5483,7 +5620,7 @@ pub fn dispatch_request(
                 write_err(reply, STATUS_INVALID_HANDLE);
                 return;
             };
-            match server.async_io.handle_get_async_result_in_proc_with_cleanup(
+            match server.async_io.handle_get_async_result_in_proc_with_delivery(
                 pid,
                 tid,
                 body.user_arg,
@@ -5492,8 +5629,10 @@ pub fn dispatch_request(
                 &mut server.sync,
                 &mut server.select,
                 &mut server.completions,
+                &mut server.threads,
             ) {
-                Ok((status, _result, out_data)) => {
+                Ok((status, _result, out_data, wakeups)) => {
+                    server.flush_wakeups(wakeups);
                     reply.fixed.fill(0);
                     if !out_data.is_empty() {
                         reply.set_data(out_data);
@@ -9404,8 +9543,19 @@ mod tests {
         assert_eq!(reply.data, b"PING");
 
         // Verify zero leaked Async/Iosb objects for pending pipe listen + transceive.
-        let listen_async_obj = server.procs.get(pid).unwrap().handles.get(listen_wait).unwrap().obj;
-        let tx_async_obj = server.procs.get(pid).unwrap().handles.get(tx_wait).unwrap().obj;
+        // Overlapped pipes follow Wine C `server/async.c:486-490`: `wait` is closed & returned as 0.
+        assert_eq!(listen_wait, 0, "overlapped FSCTL_PIPE_LISTEN returns wait=0");
+        assert_eq!(tx_wait, 0, "overlapped FSCTL_PIPE_TRANSCEIVE returns wait=0");
+        // Capture both Async object IDs before draining so we can assert they are freed.
+        let mut tracked_async_objs = Vec::new();
+        for user_arg in [0x1111_0001u64, 0x1111_0002u64] {
+            let found = server
+                .async_io
+                .find_by_user(user_arg);
+            if let Some(obj) = found {
+                tracked_async_objs.push(obj);
+            }
+        }
         // Reply to transceive so it completes cleanly via drain_read_queue.
         let srv_wr = make_req(
             RequestCode::Write,
@@ -9419,7 +9569,7 @@ mod tests {
         dispatch_request(&mut server, tid, &srv_wr, &mut reply);
         assert_eq!(reply.error(), STATUS_SUCCESS);
 
-        // Consume GetAsyncResult for both and close wait handles -> both Async objects must be freed.
+        // Consume GetAsyncResult for both -> both Async objects must be freed.
         for user_arg in [0x1111_0001u64, 0x1111_0002u64] {
             let gar = make_req(
                 RequestCode::GetAsyncResult,
@@ -9430,24 +9580,12 @@ mod tests {
             dispatch_request(&mut server, tid, &gar, &mut reply);
             assert_eq!(reply.error(), STATUS_SUCCESS);
         }
-        for h in [tx_wait, listen_wait] {
-            let close = make_req(
-                RequestCode::CloseHandle,
-                &CloseHandleRequest { handle: h, ..Default::default() },
-                Vec::new(),
-                0,
+        for obj in tracked_async_objs {
+            assert!(
+                server.store.get(obj).is_none(),
+                "completed overlapped pipe Async must be freed after GetAsyncResult"
             );
-            dispatch_request(&mut server, tid, &close, &mut reply);
-            assert_eq!(reply.error(), STATUS_SUCCESS);
         }
-        assert!(
-            server.store.get(listen_async_obj).is_none(),
-            "completed FSCTL_PIPE_LISTEN Async must be freed after closing wait_h"
-        );
-        assert!(
-            server.store.get(tx_async_obj).is_none(),
-            "completed FSCTL_PIPE_TRANSCEIVE Async must be freed after closing wait_h"
-        );
 
         // 6. Pending Socket IOCTL_AFD_POLL zero leaked Async object after close + completion.
         let afd_req = make_req(

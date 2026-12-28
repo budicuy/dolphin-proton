@@ -2343,6 +2343,19 @@ impl StandaloneServer {
                 reply.data.clear();
                 let req_code = req.req_code();
                 dispatch::dispatch_request(self, tid, &req, &mut reply);
+                if self.config.debug_level >= 1 {
+                    let err = reply.error();
+                    let name = req_code.map_or("unknown", RequestCode::name);
+                    match req_code {
+                        Some(RequestCode::Select) | Some(RequestCode::GetInprocSyncFd) | Some(RequestCode::Ioctl) | Some(RequestCode::CreateEvent) | Some(RequestCode::EventOp) => {
+                            let h0 = u32::from_le_bytes([req.fixed[12], req.fixed[13], req.fixed[14], req.fixed[15]]);
+                            let h1 = u32::from_le_bytes([req.fixed[16], req.fixed[17], req.fixed[18], req.fixed[19]]);
+                            let rh = u32::from_le_bytes([reply.fixed[8], reply.fixed[9], reply.fixed[10], reply.fixed[11]]);
+                            eprintln!("[ws {tid:04x}] {name} -> {err:#010x} (req={h0:#x},{h1:#x} rep={rh:#x} data={})", reply.data.len());
+                        }
+                        _ => eprintln!("[ws {tid:04x}] {name} -> {err:#010x} (data={})", reply.data.len()),
+                    }
+                }
 
                 // Register newly created process/thread FDs right away.
                 if reply.error() == STATUS_SUCCESS {

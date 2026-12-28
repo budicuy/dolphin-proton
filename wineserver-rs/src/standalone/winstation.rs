@@ -627,6 +627,38 @@ impl WinStaEngine {
         }
     }
 
+    /// Assigns the owning process's default desktop to a newly created thread
+    /// (`server/thread.c:584`).
+    pub fn inherit_process_desktop_for_thread(
+        &mut self,
+        procs: &ProcessTable,
+        threads: &mut ThreadTable,
+        store: &ObjectStore,
+        pid: u32,
+        tid: u32,
+    ) {
+        let Some(proc) = procs.get(pid) else {
+            return;
+        };
+        let (Some(desk_obj), desk_handle) = (proc.desktop, proc.desktop_handle) else {
+            return;
+        };
+        let Some(desk_id) = (match store.get(desk_obj).map(|h| &h.kind) {
+            Some(ObjectKind::Desktop(id)) => Some(DesktopId(*id)),
+            _ => None,
+        }) else {
+            return;
+        };
+        self.set_thread_default_desktop(
+            threads,
+            tid,
+            desk_id,
+            desk_obj,
+            desk_handle,
+            proc.is_system,
+        );
+    }
+
     fn set_thread_default_desktop(
         &mut self,
         threads: &mut ThreadTable,

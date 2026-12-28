@@ -3331,9 +3331,9 @@ fn diff_queue_messages_hooks_clipboard_and_hid_rawinput() {
         assert_eq!(r_buf.data[0..4], c_buf.data[0..4], "{tname} RAWHID dwType");
         assert_eq!(r_buf.data[4..8], c_buf.data[4..8], "{tname} RAWHID dwSize");
         assert_eq!(r_buf.data[24..44], c_buf.data[24..44], "{tname} RAWHID payload parity");
-        assert_eq!(
-            r_buf.data.len() >= (RAWINPUTHEADER_SIZE_64 as usize + RAWHID_HEADER_SIZE + hid_payload.len()),
-            true
+        assert!(
+            r_buf.data.len()
+                >= (RAWINPUTHEADER_SIZE_64 as usize + RAWHID_HEADER_SIZE + hid_payload.len())
         );
 
         drop(r_map);

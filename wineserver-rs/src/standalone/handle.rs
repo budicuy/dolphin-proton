@@ -169,8 +169,9 @@ impl HandleTable {
     /// Matches Wine C `server/handle.c` (`dup_handle`): when `DUPLICATE_CLOSE_SOURCE`
     /// is set, an unprotected `src_handle` is closed even if allocation in `dst_table`
     /// fails. On `Ok((new_handle, closed_obj))`, `closed_obj` is `Some` iff the source
-    /// handle was removed; on `Err`, callers tracking `ObjectStore` handle counts
-    /// should release the source object if `self.get(src_handle)` is now `None`.
+    /// handle was removed. On `Err`, `self.get(src_handle)` is already `None` if the
+    /// source was closed, so callers releasing `ObjectStore` handle counts MUST snapshot
+    /// `let src_obj = self.get(src_handle).map(|e| e.obj);` before calling `dup_into`.
     pub fn dup_into(
         &mut self,
         src_handle: u32,
@@ -216,6 +217,11 @@ impl HandleTable {
     /// Same-process handle duplication matching `server/handle.c`: when
     /// `DUPLICATE_CLOSE_SOURCE` is set on an unprotected handle, updates the
     /// existing slot in place and returns `(src_handle, None)`.
+    ///
+    /// On `Err` with `DUPLICATE_CLOSE_SOURCE` set, callers releasing `ObjectStore`
+    /// handle counts MUST snapshot `let src_obj = self.get(src_handle).map(|e| e.obj);`
+    /// before calling `dup_same` (if `self.get(src_handle)` is `None` afterward, the
+    /// source handle was closed).
     pub fn dup_same(
         &mut self,
         src_handle: u32,
@@ -392,6 +398,8 @@ mod tests {
         let _occupied = full_dst.alloc(ev, 0x0002_0001, 0).unwrap();
         assert!(store.grab_for_handle(ev));
 
+        let src_obj = src.get(h_src).map(|e| e.obj).expect("h_src must exist");
+        assert_eq!(store.get(ev).unwrap().handle_count, 3);
         let res = src.dup_into(
             h_src,
             &mut full_dst,
@@ -402,6 +410,10 @@ mod tests {
         assert!(res.is_err());
         assert!(src.get(h_src).is_none(), "source handle must be closed even when dst dup fails");
         assert_eq!(src.close(h_src), Err(STATUS_INVALID_HANDLE));
+        if src.get(h_src).is_none() {
+            assert!(store.release_from_handle(src_obj).is_none());
+        }
+        assert_eq!(store.get(ev).unwrap().handle_count, 2);
 
         // Protected handle survives failed dup even with DUPLICATE_CLOSE_SOURCE.
         let res_prot = src.dup_into(
@@ -413,6 +425,7 @@ mod tests {
         );
         assert!(res_prot.is_err());
         assert!(src.get(h_prot).is_some(), "protected source handle must remain open");
+        assert_eq!(store.get(ev).unwrap().handle_count, 2);
 
         // Normal dup_into succeeds and closes unprotected source.
         let h_src2 = src.alloc(ev, 0x0002_0002, HANDLE_FLAG_INHERIT).unwrap();

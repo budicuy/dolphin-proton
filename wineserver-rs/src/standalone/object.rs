@@ -162,7 +162,7 @@ impl ObjectTypeId {
 
     pub fn map_access(self, mut access: u32) -> u32 {
         if (access & MAXIMUM_ALLOWED) != 0 {
-            access = GENERIC_ALL;
+            access = (access & !MAXIMUM_ALLOWED) | GENERIC_ALL;
         }
         let m = self.generic_mapping();
         if (access & GENERIC_READ) != 0 {
@@ -512,5 +512,20 @@ mod tests {
         assert!(store.make_temporary(id));
         assert!(store.release(id).is_some());
         assert!(store.get(id).is_none());
+    }
+
+    #[test]
+    fn map_access_preserves_explicit_bits_with_maximum_allowed() {
+        const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
+        let mapped = ObjectTypeId::Key.map_access(
+            MAXIMUM_ALLOWED | crate::protocol::SYNCHRONIZE | ACCESS_SYSTEM_SECURITY,
+        );
+        assert_eq!(
+            mapped,
+            ObjectTypeId::Key.generic_mapping().all
+                | crate::protocol::SYNCHRONIZE
+                | ACCESS_SYSTEM_SECURITY
+        );
+        assert_eq!(mapped & (MAXIMUM_ALLOWED | GENERIC_ALL), 0);
     }
 }

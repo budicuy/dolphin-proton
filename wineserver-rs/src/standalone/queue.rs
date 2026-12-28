@@ -411,6 +411,18 @@ fn err_reply(status: u32) -> RawReply {
     r
 }
 
+fn overflow_reply(total: usize) -> RawReply {
+    let mut r = encode_reply(
+        &GetMessageReply {
+            total: total as u32,
+            ..Default::default()
+        },
+        Vec::new(),
+    );
+    r.set_error(STATUS_BUFFER_OVERFLOW);
+    r
+}
+
 fn is_machine_64bit(machine: u16) -> bool {
     matches!(machine, IMAGE_FILE_MACHINE_AMD64 | IMAGE_FILE_MACHINE_ARM64)
 }
@@ -1395,13 +1407,26 @@ impl QueueEngine {
         let Some(input) = self.inputs.get_mut(&input_id) else {
             return false;
         };
-        let pos = input.msg_list.iter().rposition(|m| {
-            m.msg == WM_MOUSEMOVE || m.msg == WM_NCMOUSEMOVE || m.msg == msg.msg
-        });
-        let Some(idx) = pos else {
+        let mut found_idx = None;
+        for (i, prev) in input.msg_list.iter().enumerate().rev() {
+            if (prev.msg >> 31) != 0 {
+                continue; // ignore internal messages
+            }
+            if prev.msg != WM_INPUT {
+                found_idx = Some(i);
+                break;
+            }
+        }
+        let Some(idx) = found_idx else {
             return false;
         };
-        if input.msg_list[idx].msg != msg.msg || input.msg_list[idx].not_mergeable {
+        let prev = &input.msg_list[idx];
+        if prev.result_id.is_some()
+            || (prev.win != 0 && msg.win != 0 && prev.win != msg.win)
+            || prev.msg != msg.msg
+            || prev.msg_type != msg.msg_type
+            || prev.not_mergeable
+        {
             return false;
         }
         let mut prev = input.msg_list.remove(idx).unwrap();
@@ -1713,18 +1738,26 @@ impl QueueEngine {
             return;
         };
         let mut removed = None;
+        let mut clr_bit = 0u32;
         if let Some(input) = self.inputs.get_mut(&input_id)
             && let Some(pos) = input.msg_list.iter().position(|m| m.unique_id == hw_id)
         {
+            let msg_bit = get_hardware_msg_bit(input.msg_list[pos].msg);
+            let has_other = input
+                .msg_list
+                .iter()
+                .enumerate()
+                .any(|(i, other)| i != pos && get_hardware_msg_bit(other.msg) == msg_bit);
+            if !has_other {
+                clr_bit = msg_bit;
+            }
             removed = input.msg_list.remove(pos);
         }
         if let Some(msg) = removed {
-            self.update_input_key_state(input_id, msg.msg, msg.wparam);
-            if let Some(input) = self.inputs.get(&input_id)
-                && input.msg_list.is_empty()
-            {
-                self.clear_queue_bits(tid, QS_INPUT | QS_HARDWARE, store, sync, select);
+            if clr_bit != 0 {
+                self.clear_queue_bits(tid, clr_bit, store, sync, select);
             }
+            self.update_input_key_state(input_id, msg.msg, msg.wparam);
         }
     }
 
@@ -1752,7 +1785,7 @@ impl QueueEngine {
             .data
             .len();
         if msg_data_len > reply_max {
-            return Some(err_reply(STATUS_BUFFER_OVERFLOW));
+            return Some(overflow_reply(msg_data_len));
         }
 
         let (msg_type, win, msg_code, wparam, lparam, x, y, time, data) =
@@ -1919,7 +1952,7 @@ impl QueueEngine {
                 continue;
             }
             if data_len > reply_max {
-                return (Some(err_reply(STATUS_BUFFER_OVERFLOW)), wakeups);
+                return (Some(overflow_reply(data_len)), wakeups);
             }
             let new_uid = if self.inputs.get(&input_id).unwrap().msg_list[idx].unique_id == 0 {
                 self.alloc_hw_id()
@@ -3315,7 +3348,7 @@ impl QueueEngine {
             .map(|m| m.data.len())
         {
             if front_len > reply_max {
-                return (err_reply(STATUS_BUFFER_OVERFLOW), wakeups);
+                return (overflow_reply(front_len), wakeups);
             }
             let msg = self.queues.get_mut(&tid).unwrap().msg_list[SEND_MESSAGE]
                 .pop_front()
@@ -3488,7 +3521,7 @@ impl QueueEngine {
                     ..Default::default()
                 };
                 return (encode_reply(&reply, Vec::new()), wakeups);
-            } else {
+            } else if get_win == 0 {
                 let q = self.queues.get_mut(&tid).unwrap();
                 q.paint_count = 0;
                 self.clear_queue_bits(tid, QS_PAINT, store, sync, select);
@@ -3886,6 +3919,7 @@ impl QueueEngine {
             let old_in = self.queues[&body.tid_from].input_id;
             let new_in = self.queues[&body.tid_to].input_id;
             let mut to_move = vec![body.tid_from, body.tid_to];
+            let mut old_atts = Vec::new();
             if let Some(oi) = self.inputs.get_mut(&old_in) {
                 oi.attachments.push((body.tid_from, body.tid_to));
                 for &(a, b) in &oi.attachments {
@@ -3896,15 +3930,14 @@ impl QueueEngine {
                         to_move.push(b);
                     }
                 }
+                if old_in != new_in {
+                    old_atts = std::mem::take(&mut oi.attachments);
+                }
             }
             for mtid in to_move {
                 self.assign_thread_input(mtid, new_in, winsta, store, sess);
             }
             if old_in != new_in
-                && let Some(old_atts) = self
-                    .inputs
-                    .get_mut(&old_in)
-                    .map(|i| std::mem::take(&mut i.attachments))
                 && let Some(ni) = self.inputs.get_mut(&new_in)
             {
                 ni.attachments.extend(old_atts);
@@ -6283,5 +6316,627 @@ mod tests {
         assert_eq!(latest.info, 0x102);
         assert_eq!(prev.time, 301);
         assert_eq!(prev.info, 0x101);
+    }
+
+    #[test]
+    fn attach_and_detach_preserves_attachments_when_old_input_freed() {
+        let mut env = Env::new();
+        let (_pid2, tid2) = env.spawn_second_process_and_thread();
+        let _q1 = env.ensure_queue(env.tid1);
+        let _q2 = env.ensure_queue(tid2);
+        let old_in1 = env.queues.thread_input_id(env.tid1).unwrap();
+        let in2 = env.queues.thread_input_id(tid2).unwrap();
+        assert_ne!(old_in1, in2);
+
+        // Attach single-thread old_in1 -> in2 (old_in1 is freed during assign_thread_input).
+        let att = env.queues.handle_attach_thread_input(
+            env.tid1,
+            &mut env.threads,
+            &mut env.winsta,
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.sess,
+            &mut env.mappings,
+            &make_req(
+                RequestCode::AttachThreadInput,
+                &AttachThreadInputRequest {
+                    tid_from: env.tid1,
+                    tid_to: tid2,
+                    attach: 1,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        assert_eq!(att.error(), STATUS_SUCCESS);
+        assert_eq!(env.queues.thread_input_id(env.tid1), Some(in2));
+        assert!(!env.queues.inputs.contains_key(&old_in1));
+
+        // Detach must succeed (attachment record must not have been discarded with old_in1).
+        let det = env.queues.handle_attach_thread_input(
+            env.tid1,
+            &mut env.threads,
+            &mut env.winsta,
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.sess,
+            &mut env.mappings,
+            &make_req(
+                RequestCode::AttachThreadInput,
+                &AttachThreadInputRequest {
+                    tid_from: env.tid1,
+                    tid_to: tid2,
+                    attach: 0,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        assert_eq!(det.error(), STATUS_SUCCESS);
+        assert_ne!(
+            env.queues.thread_input_id(env.tid1),
+            env.queues.thread_input_id(tid2)
+        );
+    }
+
+    #[test]
+    fn get_message_buffer_overflow_reports_total_for_sent_posted_and_hardware() {
+        let mut env = Env::new();
+        let (pid2, tid2) = env.spawn_second_process_and_thread();
+        let hwnd1 = env.create_window(env.tid1, env.pid1, env.top_hwnd, 0x1000_0000);
+        let _hwnd2 = env.create_window(tid2, pid2, env.top_hwnd, 0x1000_0000);
+        let _q1 = env.ensure_queue(env.tid1);
+        let _q2 = env.ensure_queue(tid2);
+
+        let fg_rep = env.queues.handle_set_foreground_window(
+            env.tid1,
+            &mut env.threads,
+            &mut env.winsta,
+            &mut env.windows,
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.sess,
+            &mut env.mappings,
+            &make_req(
+                RequestCode::SetForegroundWindow,
+                &SetForegroundWindowRequest {
+                    handle: hwnd1,
+                    internal: 1,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        assert_eq!(fg_rep.error(), STATUS_SUCCESS);
+
+        let get_with_max = |env: &mut Env, max: u32| -> RawReply {
+            env.queues
+                .handle_get_message(
+                    env.tid1,
+                    &env.procs,
+                    &mut env.threads,
+                    &env.winsta,
+                    &mut env.windows,
+                    &mut env.store,
+                    &mut env.sync,
+                    &mut env.select,
+                    &mut env.sess,
+                    &mut env.mappings,
+                    &make_req(
+                        RequestCode::GetMessage,
+                        &GetMessageRequest {
+                            flags: PM_REMOVE,
+                            get_win: 0,
+                            get_first: 0,
+                            get_last: u32::MAX,
+                            hw_id: 0,
+                            wake_mask: QS_ALLINPUT,
+                            changed_mask: QS_ALLINPUT,
+                            internal: 0,
+                            ..Default::default()
+                        },
+                        Vec::new(),
+                        max,
+                    ),
+                )
+                .0
+        };
+
+        // 1. Sent message overflow reports total == 10.
+        let (sr, _) = env.queues.handle_send_message(
+            tid2,
+            &mut env.threads,
+            &env.winsta,
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.sess,
+            &mut env.mappings,
+            &make_req(
+                RequestCode::SendMessage,
+                &SendMessageRequest {
+                    id: env.tid1,
+                    r#type: MSG_UNICODE,
+                    win: hwnd1,
+                    msg: 0x0450,
+                    ..Default::default()
+                },
+                vec![0x11; 10],
+                0,
+            ),
+        );
+        assert_eq!(sr.error(), STATUS_SUCCESS);
+        let ovf_send = get_with_max(&mut env, 4);
+        assert_eq!(ovf_send.error(), STATUS_BUFFER_OVERFLOW);
+        assert_eq!(decode_reply_fixed::<GetMessageReply>(&ovf_send).total, 10);
+        // Drain sent message.
+        assert_eq!(get_with_max(&mut env, 64).error(), STATUS_SUCCESS);
+
+        // 2. Posted message overflow reports total == 12.
+        let (pr, _) = env.queues.handle_send_message(
+            tid2,
+            &mut env.threads,
+            &env.winsta,
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.sess,
+            &mut env.mappings,
+            &make_req(
+                RequestCode::SendMessage,
+                &SendMessageRequest {
+                    id: env.tid1,
+                    r#type: MSG_POSTED,
+                    win: hwnd1,
+                    msg: 0x0451,
+                    ..Default::default()
+                },
+                vec![0x22; 12],
+                0,
+            ),
+        );
+        assert_eq!(pr.error(), STATUS_SUCCESS);
+        let ovf_post = get_with_max(&mut env, 4);
+        assert_eq!(ovf_post.error(), STATUS_BUFFER_OVERFLOW);
+        assert_eq!(decode_reply_fixed::<GetMessageReply>(&ovf_post).total, 12);
+        // Drain posted message.
+        assert_eq!(get_with_max(&mut env, 64).error(), STATUS_SUCCESS);
+
+        // 3. Hardware message overflow reports total == size_of::<HardwareMsgData>().
+        let mut kbd = HwInput::default();
+        kbd.kbd = HwInputKbd {
+            r#type: INPUT_KEYBOARD,
+            vkey: b'Z' as u16,
+            scan: 0x2C,
+            flags: 0,
+            time: 100,
+            info: 0,
+        };
+        let (hr, _) = env.queues.handle_send_hardware_message(
+            env.tid1,
+            &env.procs,
+            &mut env.threads,
+            &mut env.winsta,
+            &env.windows,
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.sess,
+            &mut env.mappings,
+            &make_req(
+                RequestCode::SendHardwareMessage,
+                &SendHardwareMessageRequest {
+                    win: hwnd1,
+                    input: kbd,
+                    flags: SEND_HWMSG_INJECTED,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        assert_eq!(hr.error(), STATUS_SUCCESS);
+        let ovf_hw = get_with_max(&mut env, 4);
+        assert_eq!(ovf_hw.error(), STATUS_BUFFER_OVERFLOW);
+        assert_eq!(
+            decode_reply_fixed::<GetMessageReply>(&ovf_hw).total,
+            size_of::<HardwareMsgData>() as u32
+        );
+    }
+
+    #[test]
+    fn release_hardware_message_clears_qs_key_and_unlocks_keystate_while_mousemove_queued() {
+        let mut env = Env::new();
+        let hwnd1 = env.create_window(env.tid1, env.pid1, env.top_hwnd, 0x1000_0000);
+        let _q1 = env.ensure_queue(env.tid1);
+        let _ = env.queues.handle_set_foreground_window(
+            env.tid1,
+            &mut env.threads,
+            &mut env.winsta,
+            &mut env.windows,
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.sess,
+            &mut env.mappings,
+            &make_req(
+                RequestCode::SetForegroundWindow,
+                &SetForegroundWindowRequest {
+                    handle: hwnd1,
+                    internal: 1,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        let (swp_rep, _) = env.windows.handle_set_window_pos(&make_req(
+            RequestCode::SetWindowPos,
+            &crate::protocol::SetWindowPosRequest {
+                handle: hwnd1,
+                swp_flags: 0x0043,
+                window: Rectangle {
+                    left: 0,
+                    top: 0,
+                    right: 100,
+                    bottom: 100,
+                },
+                client: Rectangle {
+                    left: 0,
+                    top: 0,
+                    right: 100,
+                    bottom: 100,
+                },
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        ));
+        assert_eq!(swp_rep.error(), STATUS_SUCCESS);
+
+        let _ = env.queues.handle_set_focus_window(
+            env.tid1,
+            &mut env.threads,
+            &env.winsta,
+            &env.windows,
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.sess,
+            &mut env.mappings,
+            &make_req(
+                RequestCode::SetFocusWindow,
+                &SetFocusWindowRequest {
+                    handle: hwnd1,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        // Queue one key message and one unrelated mousemove message.
+        let mut kbd = HwInput::default();
+        kbd.kbd = HwInputKbd {
+            r#type: INPUT_KEYBOARD,
+            vkey: b'Q' as u16,
+            scan: 0x10,
+            flags: 0,
+            time: 10,
+            info: 0,
+        };
+        let (kr, _) = env.queues.handle_send_hardware_message(
+            env.tid1,
+            &env.procs,
+            &mut env.threads,
+            &mut env.winsta,
+            &env.windows,
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.sess,
+            &mut env.mappings,
+            &make_req(
+                RequestCode::SendHardwareMessage,
+                &SendHardwareMessageRequest {
+                    win: hwnd1,
+                    input: kbd,
+                    flags: SEND_HWMSG_INJECTED,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        assert_eq!(kr.error(), STATUS_SUCCESS);
+
+        let mut mouse = HwInput::default();
+        mouse.mouse = HwInputMouse {
+            r#type: INPUT_MOUSE,
+            x: 25,
+            y: 25,
+            data: 0,
+            flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+            time: 11,
+            info: 0,
+        };
+        let (mr, _) = env.queues.handle_send_hardware_message(
+            env.tid1,
+            &env.procs,
+            &mut env.threads,
+            &mut env.winsta,
+            &env.windows,
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.sess,
+            &mut env.mappings,
+            &make_req(
+                RequestCode::SendHardwareMessage,
+                &SendHardwareMessageRequest {
+                    win: hwnd1,
+                    input: mouse,
+                    flags: SEND_HWMSG_INJECTED,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        assert_eq!(mr.error(), STATUS_SUCCESS);
+
+        // Keystate lock is held while QS_KEY is pending.
+        let in_before = read_shm_struct::<InputShm>(env.queues.input_shm_ref(env.tid1).unwrap());
+        assert_eq!(in_before.keystate_lock, 1);
+        let q_before = read_shm_struct::<QueueShm>(env.queues.queue_shm_ref(env.tid1).unwrap());
+        assert_ne!(q_before.wake_bits & QS_KEY, 0);
+        assert_ne!(q_before.wake_bits & QS_MOUSEMOVE, 0);
+
+        // Fetch and accept the key message while WM_MOUSEMOVE stays queued.
+        let (r_key, _) = env.get_msg(env.tid1, PM_REMOVE);
+        assert_eq!(decode_reply_fixed::<GetMessageReply>(&r_key).msg, WM_KEYDOWN);
+        let hw_data =
+            unsafe { std::ptr::read_unaligned(r_key.data.as_ptr().cast::<HardwareMsgData>()) };
+        let acc = env.queues.handle_accept_hardware_message(
+            env.tid1,
+            &env.store,
+            &mut env.sync,
+            &mut env.select,
+            &make_req(
+                RequestCode::AcceptHardwareMessage,
+                &AcceptHardwareMessageRequest {
+                    hw_id: hw_data.hw_id,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        assert_eq!(acc.error(), STATUS_SUCCESS);
+
+        // QS_KEY must be cleared, keystate_lock released to 0, while QS_MOUSEMOVE remains set.
+        let q_after = read_shm_struct::<QueueShm>(env.queues.queue_shm_ref(env.tid1).unwrap());
+        assert_eq!(q_after.wake_bits & QS_KEY, 0);
+        assert_ne!(q_after.wake_bits & QS_MOUSEMOVE, 0);
+        let in_after = read_shm_struct::<InputShm>(env.queues.input_shm_ref(env.tid1).unwrap());
+        assert_eq!(in_after.keystate_lock, 0);
+    }
+
+    #[test]
+    fn get_message_filtered_by_clean_window_preserves_paint_count() {
+        let mut env = Env::new();
+        let hwnd_dirty = env.create_window(env.tid1, env.pid1, env.top_hwnd, 0x1000_0000);
+        let hwnd_clean = env.create_window(env.tid1, env.pid1, env.top_hwnd, 0x1000_0000);
+        let _q1 = env.ensure_queue(env.tid1);
+
+        for hwnd in [hwnd_dirty, hwnd_clean] {
+            let (swp, _) = env.windows.handle_set_window_pos(&make_req(
+                RequestCode::SetWindowPos,
+                &crate::protocol::SetWindowPosRequest {
+                    handle: hwnd,
+                    swp_flags: 0x0043,
+                    window: Rectangle {
+                        left: 0,
+                        top: 0,
+                        right: 100,
+                        bottom: 100,
+                    },
+                    client: Rectangle {
+                        left: 0,
+                        top: 0,
+                        right: 100,
+                        bottom: 100,
+                    },
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ));
+            assert_eq!(swp.error(), STATUS_SUCCESS);
+        }
+
+        // Validate hwnd_clean so it truly has no update region or PAINT_INTERNAL.
+        let (rdw_rep, _) = env.windows.handle_redraw_window(
+            env.tid1,
+            &env.winsta,
+            &env.threads,
+            &env.store,
+            &make_req(
+                RequestCode::RedrawWindow,
+                &crate::protocol::RedrawWindowRequest {
+                    window: hwnd_clean,
+                    flags: 0x0008 /* RDW_VALIDATE */ | 0x0010 /* RDW_NOINTERNALPAINT */,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        assert_eq!(rdw_rep.error(), STATUS_SUCCESS);
+
+        // Validate hwnd_dirty update region then set only PAINT_INTERNAL so count == 1.
+        let (rdw_d, _) = env.windows.handle_redraw_window(
+            env.tid1,
+            &env.winsta,
+            &env.threads,
+            &env.store,
+            &make_req(
+                RequestCode::RedrawWindow,
+                &crate::protocol::RedrawWindowRequest {
+                    window: hwnd_dirty,
+                    flags: 0x0008 | 0x0010,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        assert_eq!(rdw_d.error(), STATUS_SUCCESS);
+        env.windows.set_window_paint_flags(hwnd_dirty, 0x0010);
+        let _ = env.queues.apply_paint_count_deltas(
+            &[PaintCountDelta {
+                tid: env.tid1,
+                delta: 1,
+            }],
+            &env.store,
+            &mut env.sync,
+            &mut env.select,
+        );
+
+        // Poll with get_win = hwnd_clean -> no message, must NOT drop paint_count or QS_PAINT.
+        let (r_clean, _) = env.queues.handle_get_message(
+            env.tid1,
+            &env.procs,
+            &mut env.threads,
+            &env.winsta,
+            &mut env.windows,
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.sess,
+            &mut env.mappings,
+            &make_req(
+                RequestCode::GetMessage,
+                &GetMessageRequest {
+                    flags: PM_REMOVE,
+                    get_win: hwnd_clean,
+                    get_first: 0,
+                    get_last: u32::MAX,
+                    hw_id: 0,
+                    wake_mask: QS_ALLINPUT,
+                    changed_mask: QS_ALLINPUT,
+                    internal: 0,
+                    ..Default::default()
+                },
+                Vec::new(),
+                4096,
+            ),
+        );
+        assert_eq!(
+            r_clean.error(),
+            STATUS_PENDING,
+            "unexpected reply: {:?}",
+            decode_reply_fixed::<GetMessageReply>(&r_clean)
+        );
+        let q_shm = read_shm_struct::<QueueShm>(env.queues.queue_shm_ref(env.tid1).unwrap());
+        assert_ne!(q_shm.wake_bits & QS_PAINT, 0);
+        assert_eq!(env.queues.queues[&env.tid1].paint_count, 1);
+
+        // Subsequent unfiltered get_message still receives WM_PAINT for hwnd_dirty.
+        let (r_paint, _) = env.get_msg(env.tid1, PM_REMOVE);
+        let mp: GetMessageReply = decode_reply_fixed(&r_paint);
+        assert_eq!(mp.msg, WM_PAINT);
+        assert_eq!(mp.win, hwnd_dirty);
+    }
+
+    #[test]
+    fn merge_mousemove_stops_at_click_and_checks_window() {
+        let mut env = Env::new();
+        let hwnd1 = env.create_window(env.tid1, env.pid1, env.top_hwnd, 0x1000_0000);
+        let hwnd2 = env.create_window(env.tid1, env.pid1, env.top_hwnd, 0x1000_0000);
+        let _q1 = env.ensure_queue(env.tid1);
+        for hwnd in [hwnd1, hwnd2] {
+            let (swp, _) = env.windows.handle_set_window_pos(&make_req(
+                RequestCode::SetWindowPos,
+                &crate::protocol::SetWindowPosRequest {
+                    handle: hwnd,
+                    swp_flags: 0x0043,
+                    window: Rectangle {
+                        left: 0,
+                        top: 0,
+                        right: 100,
+                        bottom: 100,
+                    },
+                    client: Rectangle {
+                        left: 0,
+                        top: 0,
+                        right: 100,
+                        bottom: 100,
+                    },
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ));
+            assert_eq!(swp.error(), STATUS_SUCCESS);
+        }
+
+        let send_mouse = |env: &mut Env, win: u32, x: i32, y: i32, flags: u32, time: u32| {
+            let mut m = HwInput::default();
+            m.mouse = HwInputMouse {
+                r#type: INPUT_MOUSE,
+                x,
+                y,
+                data: 0,
+                flags,
+                time,
+                info: 0,
+            };
+            let (rep, _) = env.queues.handle_send_hardware_message(
+                env.tid1,
+                &env.procs,
+                &mut env.threads,
+                &mut env.winsta,
+                &env.windows,
+                &mut env.store,
+                &mut env.sync,
+                &mut env.select,
+                &mut env.sess,
+                &mut env.mappings,
+                &make_req(
+                    RequestCode::SendHardwareMessage,
+                    &SendHardwareMessageRequest {
+                        win,
+                        input: m,
+                        flags: SEND_HWMSG_INJECTED | SEND_HWMSG_NO_RAW,
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                    0,
+                ),
+            );
+            assert_eq!(rep.error(), STATUS_SUCCESS);
+        };
+
+        // Case 1: MOUSEMOVE -> LBUTTONDOWN -> MOUSEMOVE must NOT coalesce across the click.
+        send_mouse(&mut env, hwnd1, 10, 10, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 1);
+        send_mouse(&mut env, hwnd1, 10, 10, MOUSEEVENTF_LEFTDOWN, 2);
+        send_mouse(&mut env, hwnd1, 20, 20, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 3);
+        let in_id = env.queues.queues[&env.tid1].input_id;
+        assert_eq!(env.queues.inputs[&in_id].msg_list.len(), 3);
+        assert_eq!(env.queues.inputs[&in_id].msg_list[0].msg, WM_MOUSEMOVE);
+        assert_eq!(env.queues.inputs[&in_id].msg_list[1].msg, WM_LBUTTONDOWN);
+        assert_eq!(env.queues.inputs[&in_id].msg_list[2].msg, WM_MOUSEMOVE);
+
+        // Case 2: MOUSEMOVE on hwnd2 must NOT coalesce into preceding MOUSEMOVE on hwnd1.
+        send_mouse(&mut env, hwnd2, 30, 30, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 4);
+        assert_eq!(env.queues.inputs[&in_id].msg_list.len(), 4);
+        assert_eq!(env.queues.inputs[&in_id].msg_list[2].win, hwnd1);
+        assert_eq!(env.queues.inputs[&in_id].msg_list[3].win, hwnd2);
     }
 }

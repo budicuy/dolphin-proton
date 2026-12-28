@@ -343,7 +343,7 @@ impl SelectEngine {
         }
     }
 
-    fn destroy_apc_object(&mut self, kind: &ObjectKind, sync: &mut SyncEngine) {
+    pub fn destroy_apc_object(&mut self, kind: &ObjectKind, sync: &mut SyncEngine) {
         if let ObjectKind::ThreadApc(idx) = *kind
             && let Some(entry) = self.apcs.remove(idx)
             && let Some(inproc) = entry.inproc
@@ -1121,6 +1121,39 @@ impl SelectEngine {
             self.suspend_counts.insert(tid, new_count);
             (old, Vec::new())
         }
+    }
+
+    /// Tears down all select, wait, APC, and suspend state owned by an exiting thread.
+    /// Marks queued system APCs as executed with `STATUS_THREAD_IS_TERMINATING`,
+    /// signals their inproc sync handles, wakes any waiters, and releases their refs.
+    pub fn cleanup_thread(
+        &mut self,
+        tid: u32,
+        store: &mut ObjectStore,
+        sync: &mut SyncEngine,
+    ) -> Vec<WaitWakeup> {
+        const STATUS_THREAD_IS_TERMINATING: u32 = 0xC000_004B;
+        self.cancel_thread_wait(tid);
+        self.suspend_counts.remove(&tid);
+        self.user_apcs.remove(&tid);
+        let mut wakeups = Vec::new();
+        if let Some(sys_queue) = self.system_apcs.remove(&tid) {
+            for apc_obj in sys_queue {
+                if let Some(ObjectKind::ThreadApc(idx)) = store.get(apc_obj).map(|h| &h.kind)
+                    && let Some(entry) = self.apcs.get_mut(*idx)
+                {
+                    let call_type = unsafe { entry.apc.call.r#type };
+                    entry.apc.result = make_apc_error_result(call_type, STATUS_THREAD_IS_TERMINATING);
+                    entry.apc.executed = true;
+                    if let Some(ref inproc) = entry.inproc {
+                        sync.signal_inproc(inproc);
+                    }
+                    wakeups.extend(self.notify_object_signaled(apc_obj, usize::MAX, store, sync));
+                }
+                self.release_apc_ref(store, sync, apc_obj);
+            }
+        }
+        wakeups
     }
 }
 

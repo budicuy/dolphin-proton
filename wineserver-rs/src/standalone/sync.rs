@@ -1233,6 +1233,27 @@ impl SyncEngine {
         })
     }
 
+    /// Creates an unnamed kernel-owned Event object (ref_count = 1, no handle allocated).
+    pub fn create_event_object(
+        &mut self,
+        store: &mut ObjectStore,
+        manual_reset: bool,
+        initial_state: bool,
+    ) -> Result<ObjectId, u32> {
+        let inproc = self.create_event_inproc(manual_reset, initial_state)?;
+        let idx = self.events.insert(EventState {
+            manual: manual_reset,
+            signaled: initial_state,
+            inproc,
+        });
+        Ok(store.insert(
+            ObjectKind::Event(idx),
+            ObjectTypeId::Event,
+            false,
+            Vec::new(),
+        ))
+    }
+
     fn open_existing_from_create(
         store: &mut ObjectStore,
         handles: &mut HandleTable,

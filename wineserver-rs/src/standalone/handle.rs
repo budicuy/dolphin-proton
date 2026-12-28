@@ -297,6 +297,32 @@ impl HandleTable {
         inherited
     }
 
+    /// Copies only the specified inheritable handles into `dst_table`, preserving
+    /// exact handle values (matching Wine C `copy_handle_table` with explicit handle list).
+    pub fn inherit_handles_into(&self, dst_table: &mut HandleTable, handles: &[u32]) -> Vec<ObjectId> {
+        if dst_table.slots.len() < self.slots.len() {
+            dst_table.slots.resize(self.slots.len().min(dst_table.max_entries), None);
+        }
+        let mut inherited = Vec::new();
+        for &h in handles {
+            let Some(idx) = handle_to_index(h) else {
+                continue;
+            };
+            if idx >= self.slots.len() || idx >= dst_table.slots.len() {
+                continue;
+            }
+            if let Some(entry) = self.slots[idx]
+                && (entry.flags & HANDLE_FLAG_INHERIT) != 0
+                && dst_table.slots[idx].is_none()
+            {
+                dst_table.slots[idx] = Some(entry);
+                inherited.push(entry.obj);
+            }
+        }
+        dst_table.free_hint = 0;
+        inherited
+    }
+
     /// Closes all entries unconditionally (used during process teardown).
     pub fn drain_all(&mut self) -> Vec<ObjectId> {
         let mut objs = Vec::new();

@@ -795,6 +795,10 @@ impl TokenStore {
         self.create_admin_token(true, -1, TOKEN_ELEVATION_TYPE_DEFAULT, DEFAULT_SESSION_ID)
     }
 
+    pub fn duplicate_primary(&mut self, src_idx: usize) -> Result<usize, u32> {
+        self.duplicate_token_inner(src_idx, true, 0, false, &[], &[])
+    }
+
     pub fn create_admin_token(
         &mut self,
         primary: bool,

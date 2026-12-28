@@ -385,6 +385,7 @@ fn host_affinity_mask() -> u64 {
 
 #[allow(clippy::too_many_arguments)]
 fn destroy_removed_object(
+    obj: ObjectId,
     removed_kind: ObjectKind,
     store: &mut ObjectStore,
     procs: &mut ProcessTable,
@@ -404,21 +405,25 @@ fn destroy_removed_object(
             tokens.remove(idx);
         }
         ObjectKind::Job(idx) => {
+            select.clear_object_signaled(obj);
             if let Some(parent_obj) = procs.destroy_job_object(idx, sync) {
                 release_object_ref(parent_obj, store, procs, threads, sync, select, tokens);
             }
         }
         ObjectKind::StartupInfo(idx) => {
+            select.clear_object_signaled(obj);
             if let Some(proc_obj) = procs.destroy_startup_info_object(idx, sync) {
                 release_object_ref(proc_obj, store, procs, threads, sync, select, tokens);
             }
         }
         ObjectKind::Process(pid) => {
+            select.clear_object_signaled(obj);
             for dep in procs.destroy_process_object(pid, sync) {
                 release_object_ref(dep, store, procs, threads, sync, select, tokens);
             }
         }
         ObjectKind::Thread(tid) => {
+            select.clear_object_signaled(obj);
             for dep in threads.destroy_thread_object(tid, procs, sync) {
                 release_object_ref(dep, store, procs, threads, sync, select, tokens);
             }
@@ -441,7 +446,7 @@ pub fn release_object_ref(
     tokens: &mut TokenStore,
 ) {
     if let Some(removed) = store.release(obj) {
-        destroy_removed_object(removed.kind, store, procs, threads, sync, select, tokens);
+        destroy_removed_object(obj, removed.kind, store, procs, threads, sync, select, tokens);
     }
 }
 
@@ -454,11 +459,12 @@ pub fn release_object_from_handle(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
-) {
-    on_job_handle_close(obj, procs, threads, store, sync, select, tokens);
+) -> Vec<WaitWakeup> {
+    let wakeups = on_job_handle_close(obj, procs, threads, store, sync, select, tokens);
     if let Some(removed) = store.release_from_handle(obj) {
-        destroy_removed_object(removed.kind, store, procs, threads, sync, select, tokens);
+        destroy_removed_object(obj, removed.kind, store, procs, threads, sync, select, tokens);
     }
+    wakeups
 }
 
 /// Cleans up a process whose last running thread has exited:
@@ -502,13 +508,16 @@ pub fn cleanup_exiting_process(
         }
     }
 
+    let mut wakeups = Vec::new();
     for obj in drained_handles {
-        release_object_from_handle(obj, store, procs, threads, sync, select, tokens);
+        wakeups.extend(release_object_from_handle(
+            obj, store, procs, threads, sync, select, tokens,
+        ));
     }
     if let Some(ev) = idle_event {
         release_object_ref(ev, store, procs, threads, sync, select, tokens);
     }
-    set_process_startup_state(
+    wakeups.extend(set_process_startup_state(
         procs,
         store,
         threads,
@@ -517,8 +526,8 @@ pub fn cleanup_exiting_process(
         tokens,
         pid,
         StartupState::Aborted,
-    );
-    release_job_process(procs, store, pid);
+    ));
+    release_job_process(procs, store, threads, sync, select, tokens, pid, false);
     if let Some(shm) = sync.fsync_shm_mut() {
         shm.cleanup_process(pid);
     }
@@ -529,7 +538,7 @@ pub fn cleanup_exiting_process(
             sync.signal_inproc(h);
         }
     }
-    let wakeups = select.notify_object_signaled(proc_obj, usize::MAX, store, sync);
+    wakeups.extend(select.mark_object_signaled(proc_obj, store, sync));
     release_object_ref(proc_obj, store, procs, threads, sync, select, tokens);
     wakeups
 }
@@ -585,7 +594,7 @@ pub fn cleanup_exiting_thread(
             sync.signal_inproc(h);
         }
     }
-    wakeups.extend(select.notify_object_signaled(thr_obj, usize::MAX, store, sync));
+    wakeups.extend(select.mark_object_signaled(thr_obj, store, sync));
 
     let became_empty = if let Some(p) = procs.get_mut(pid) {
         p.threads.retain(|&id| id != tid);
@@ -625,13 +634,14 @@ pub fn handle_new_thread(
     tokens: &mut TokenStore,
     current_tid: u32,
     raw: &RawRequest,
-) -> RawReply {
+) -> (RawReply, Vec<WaitWakeup>) {
+    let err = |status: u32| (err_reply(status), Vec::new());
     let req: NewThreadRequest = decode_req(raw);
     let Some(cur_pid) = threads.get(current_tid).map(|t| t.pid) else {
-        return err_reply(STATUS_INVALID_HANDLE);
+        return err(STATUS_INVALID_HANDLE);
     };
     let Ok((objattr, sd, _name, _)) = parse_object_attributes(&raw.data) else {
-        return err_reply(STATUS_INVALID_PARAMETER);
+        return err(STATUS_INVALID_PARAMETER);
     };
     let inflight_req_fd = if req.request_fd != -1 {
         procs
@@ -644,35 +654,35 @@ pub fn handle_new_thread(
     let target_pid = match get_process_from_handle(procs, threads, store, current_tid, req.process, 0)
     {
         Ok(p) => p,
-        Err(e) => return err_reply(e),
+        Err(e) => return err(e),
     };
 
     let request_fd = if target_pid != cur_pid {
         if inflight_req_fd.is_some() || req.request_fd != -1 {
-            return err_reply(STATUS_INVALID_PARAMETER);
+            return err(STATUS_INVALID_PARAMETER);
         }
         if procs.get(target_pid).is_some_and(|p| p.running_threads > 0) {
-            return err_reply(STATUS_ACCESS_DENIED);
+            return err(STATUS_ACCESS_DENIED);
         }
         let Ok((r, w)) = create_pipe_cloexec() else {
-            return err_reply(STATUS_UNSUCCESSFUL);
+            return err(STATUS_UNSUCCESSFUL);
         };
         if let Some(msg_fd) = procs.get(target_pid).and_then(|p| p.msg_fd.as_ref())
             && send_server_fd_to_client(msg_fd.as_raw_fd(), SERVER_PROTOCOL_VERSION, Some(w.as_raw_fd()))
                 .is_err()
         {
-            return err_reply(STATUS_UNSUCCESSFUL);
+            return err(STATUS_UNSUCCESSFUL);
         }
         if set_nonblocking(r.as_raw_fd(), true).is_err() {
-            return err_reply(STATUS_INVALID_HANDLE);
+            return err(STATUS_INVALID_HANDLE);
         }
         r
     } else {
         let Some(fd) = inflight_req_fd else {
-            return err_reply(STATUS_INVALID_HANDLE);
+            return err(STATUS_INVALID_HANDLE);
         };
         if set_nonblocking(fd.as_raw_fd(), true).is_err() {
-            return err_reply(STATUS_INVALID_HANDLE);
+            return err(STATUS_INVALID_HANDLE);
         }
         if let Err(e) = get_process_from_handle(
             procs,
@@ -682,7 +692,7 @@ pub fn handle_new_thread(
             req.process,
             PROCESS_CREATE_THREAD,
         ) {
-            return err_reply(e);
+            return err(e);
         }
         fd
     };
@@ -691,10 +701,10 @@ pub fn handle_new_thread(
         .get(target_pid)
         .map(|p| (p.obj, p.is_terminating, p.affinity, p.disable_boost != 0))
     else {
-        return err_reply(STATUS_INVALID_HANDLE);
+        return err(STATUS_INVALID_HANDLE);
     };
     if is_terminating {
-        return err_reply(STATUS_PROCESS_IS_TERMINATING);
+        return err(STATUS_PROCESS_IS_TERMINATING);
     }
     store.grab(target_proc_obj);
 
@@ -769,16 +779,20 @@ pub fn handle_new_thread(
             h
         }
         Err(e) => {
-            let _ = cleanup_exiting_thread(tid, procs, threads, store, sync, select, tokens);
-            return err_reply(e);
+            let wakeups =
+                cleanup_exiting_thread(tid, procs, threads, store, sync, select, tokens);
+            return (err_reply(e), wakeups);
         }
     };
-    encode_reply(
-        &NewThreadReply {
-            tid,
-            handle,
-            ..Default::default()
-        },
+    (
+        encode_reply(
+            &NewThreadReply {
+                tid,
+                handle,
+                ..Default::default()
+            },
+            Vec::new(),
+        ),
         Vec::new(),
     )
 }
@@ -973,7 +987,7 @@ pub fn handle_terminate_thread(
     tokens: &mut TokenStore,
     current_tid: u32,
     raw: &RawRequest,
-) -> RawReply {
+) -> (RawReply, Vec<WaitWakeup>) {
     let req: TerminateThreadRequest = decode_req(raw);
     let target_tid = match get_thread_from_handle(
         procs,
@@ -984,21 +998,26 @@ pub fn handle_terminate_thread(
         THREAD_TERMINATE,
     ) {
         Ok(t) => t,
-        Err(e) => return err_reply(e),
+        Err(e) => return (err_reply(e), Vec::new()),
     };
     if let Some(t) = threads.get_mut(target_tid) {
         t.exit_code = req.exit_code;
     }
     let is_self = target_tid == current_tid;
-    if !is_self {
-        let _ = cleanup_exiting_thread(target_tid, procs, threads, store, sync, select, tokens);
-    }
-    encode_reply(
-        &TerminateThreadReply {
-            self_: i32::from(is_self),
-            ..Default::default()
-        },
-        Vec::new(),
+    let wakeups = if !is_self {
+        cleanup_exiting_thread(target_tid, procs, threads, store, sync, select, tokens)
+    } else {
+        Vec::new()
+    };
+    (
+        encode_reply(
+            &TerminateThreadReply {
+                self_: i32::from(is_self),
+                ..Default::default()
+            },
+            Vec::new(),
+        ),
+        wakeups,
     )
 }
 
@@ -1529,6 +1548,7 @@ pub fn handle_get_next_thread(
             && let Some(t) = threads.get(tid)
             && t.pid == target_pid
             && !t.is_system
+            && t.state != ThreadState::Terminated
             && let Ok(handle) = procs
                 .get_mut(cur_pid)
                 .ok_or(STATUS_INVALID_HANDLE)
@@ -1881,7 +1901,7 @@ mod tests {
             is_system: 0,
             ..Default::default()
         };
-        let nt_rep = handle_new_thread(
+        let (nt_rep, _) = handle_new_thread(
             &mut procs,
             &mut threads,
             &mut store,
@@ -1936,7 +1956,7 @@ mod tests {
         assert_eq!(info_rep.read_u32(8), pid);
         assert_eq!(info_rep.read_u32(12), tid2);
 
-        let term_rep = handle_terminate_thread(
+        let (term_rep, _) = handle_terminate_thread(
             &mut procs,
             &mut threads,
             &mut store,
@@ -1958,5 +1978,331 @@ mod tests {
         assert_eq!(term_rep.read_i32(8), 0);
         assert!(threads.get(tid2).unwrap().signaled);
         assert_eq!(threads.get(tid2).unwrap().exit_code, 9);
+    }
+
+    #[test]
+    fn tier3_wait_on_process_thread_job_and_startup_info_wakes_and_satisfies() {
+        use crate::protocol::{
+            CreateJobRequest, InitProcessDoneRequest, MAXIMUM_WAIT_OBJECTS, NewProcessRequest,
+            STATUS_PENDING, SelectOp, SelectOpWait, SelectOpcode, TIMEOUT_INFINITE,
+            TerminateJobRequest,
+        };
+        use crate::standalone::process::{
+            PROCESS_ALL_ACCESS, handle_create_job, handle_init_process_done, handle_new_process,
+            handle_terminate_job,
+        };
+        use crate::standalone::select::STATUS_WAIT_0;
+
+        let reg = Registry::new_empty();
+        let mut store = ObjectStore::new();
+        let ns = Namespace::init(&mut store, &reg);
+        let mut sync = SyncEngine::detect(0, true, true);
+        assert_eq!(sync.tier(), SyncTier::ServerOnly);
+        let mut select = SelectEngine::new();
+        let mut tokens = TokenStore::new();
+        let mut procs = ProcessTable::new(IMAGE_FILE_MACHINE_AMD64);
+        let mut threads = ThreadTable::new();
+
+        let (parent_pid, _) = procs.create_bootstrap_process(
+            &mut store,
+            &mut sync,
+            &mut tokens,
+            None,
+            IMAGE_FILE_MACHINE_AMD64,
+        );
+        let (parent_tid, _) = threads
+            .create_bootstrap_thread(&mut procs, &mut store, &mut sync, parent_pid, None, false, false, false)
+            .unwrap();
+
+        let job_rep = handle_create_job(
+            &mut procs,
+            &mut threads,
+            &mut store,
+            &ns,
+            &mut sync,
+            &mut select,
+            &mut tokens,
+            parent_tid,
+            &encode_req(
+                RequestCode::CreateJob,
+                &CreateJobRequest {
+                    access: 0x001F_003F,
+                    ..Default::default()
+                },
+                vec![0u8; 16],
+            ),
+        );
+        let job_h = job_rep.read_u32(8);
+
+        let (_cs, ss) = create_unix_socketpair().unwrap();
+        procs.get_mut(parent_pid).unwrap().push_pending_fd(90, ss);
+        let (np, _) = handle_new_process(
+            &mut procs,
+            &mut threads,
+            &mut store,
+            &mut sync,
+            &mut select,
+            &mut tokens,
+            parent_tid,
+            &encode_req(
+                RequestCode::NewProcess,
+                &NewProcessRequest {
+                    socket_fd: 90,
+                    access: PROCESS_ALL_ACCESS,
+                    machine: IMAGE_FILE_MACHINE_AMD64,
+                    jobs_size: 4,
+                    ..Default::default()
+                },
+                {
+                    let mut buf = vec![0u8; 16];
+                    buf.extend_from_slice(&job_h.to_ne_bytes());
+                    buf
+                },
+            ),
+        );
+        assert_eq!(np.error(), STATUS_SUCCESS);
+        let info_h = np.read_u32(8);
+        let child_h = np.read_u32(16);
+
+        let (nt, _) = handle_new_thread(
+            &mut procs,
+            &mut threads,
+            &mut store,
+            &mut sync,
+            &mut select,
+            &mut tokens,
+            parent_tid,
+            &encode_req(
+                RequestCode::NewThread,
+                &NewThreadRequest {
+                    process: child_h,
+                    access: THREAD_ALL_ACCESS,
+                    request_fd: -1,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        assert_eq!(nt.error(), STATUS_SUCCESS);
+        let child_tid = nt.read_u32(8);
+        let child_thr_h = nt.read_u32(12);
+
+        let wait_on = |select: &mut SelectEngine,
+                       procs: &mut ProcessTable,
+                       store: &mut ObjectStore,
+                       sync: &mut SyncEngine,
+                       waiter_tid: u32,
+                       cookie: u64,
+                       target_h: u32| {
+            let mut wait = SelectOpWait {
+                op: SelectOpcode::Wait as i32,
+                handles: [0; MAXIMUM_WAIT_OBJECTS],
+                __pad: 0,
+            };
+            wait.handles[0] = target_h;
+            let op = SelectOp { wait };
+            select.select_op(
+                parent_pid,
+                waiter_tid,
+                cookie,
+                0,
+                TIMEOUT_INFINITE,
+                &op,
+                8,
+                0,
+                crate::protocol::ApcResult::default(),
+                store,
+                &mut procs.get_mut(parent_pid).unwrap().handles,
+                sync,
+                0,
+                0,
+            )
+        };
+
+        // All 4 lifecycle objects start unsignaled -> STATUS_PENDING.
+        assert_eq!(wait_on(&mut select, &mut procs, &mut store, &mut sync, 0x100, 1, info_h).status, STATUS_PENDING);
+        assert_eq!(wait_on(&mut select, &mut procs, &mut store, &mut sync, 0x104, 2, child_thr_h).status, STATUS_PENDING);
+        assert_eq!(wait_on(&mut select, &mut procs, &mut store, &mut sync, 0x108, 3, child_h).status, STATUS_PENDING);
+        assert_eq!(wait_on(&mut select, &mut procs, &mut store, &mut sync, 0x10c, 4, job_h).status, STATUS_PENDING);
+
+        // init_process_done wakes StartupInfo waiter and satisfies subsequent waits immediately.
+        let (ipd, ipd_wakeups) = handle_init_process_done(
+            &mut procs,
+            &mut threads,
+            &mut store,
+            &mut sync,
+            &mut select,
+            &mut tokens,
+            child_tid,
+            &encode_req(
+                RequestCode::InitProcessDone,
+                &InitProcessDoneRequest {
+                    teb: 0x1000,
+                    peb: 0x2000,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        assert_eq!(ipd.error(), STATUS_SUCCESS);
+        assert!(ipd_wakeups.iter().any(|w| w.tid == 0x100 && w.reply.cookie == 1 && w.reply.signaled == STATUS_WAIT_0 as i32));
+        assert_eq!(wait_on(&mut select, &mut procs, &mut store, &mut sync, 0x110, 10, info_h).status, STATUS_WAIT_0);
+
+        // terminate_job wakes Thread, Process, and Job waiters and satisfies subsequent waits.
+        let (tj, tj_wakeups) = handle_terminate_job(
+            &mut procs,
+            &mut threads,
+            &mut store,
+            &mut sync,
+            &mut select,
+            &mut tokens,
+            parent_tid,
+            &encode_req(
+                RequestCode::TerminateJob,
+                &TerminateJobRequest {
+                    handle: job_h,
+                    status: 55,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        assert_eq!(tj.error(), STATUS_SUCCESS);
+        assert!(tj_wakeups.iter().any(|w| w.tid == 0x104 && w.reply.cookie == 2 && w.reply.signaled == STATUS_WAIT_0 as i32));
+        assert!(tj_wakeups.iter().any(|w| w.tid == 0x108 && w.reply.cookie == 3 && w.reply.signaled == STATUS_WAIT_0 as i32));
+        assert!(tj_wakeups.iter().any(|w| w.tid == 0x10c && w.reply.cookie == 4 && w.reply.signaled == STATUS_WAIT_0 as i32));
+
+        assert_eq!(wait_on(&mut select, &mut procs, &mut store, &mut sync, 0x114, 11, child_thr_h).status, STATUS_WAIT_0);
+        assert_eq!(wait_on(&mut select, &mut procs, &mut store, &mut sync, 0x118, 12, child_h).status, STATUS_WAIT_0);
+        assert_eq!(wait_on(&mut select, &mut procs, &mut store, &mut sync, 0x11c, 13, job_h).status, STATUS_WAIT_0);
+    }
+
+    #[test]
+    fn get_next_thread_skips_terminated_threads() {
+        let mut store = ObjectStore::new();
+        let mut sync = SyncEngine::detect(0, true, true);
+        let mut select = SelectEngine::new();
+        let mut tokens = TokenStore::new();
+        let mut procs = ProcessTable::new(IMAGE_FILE_MACHINE_AMD64);
+        let mut threads = ThreadTable::new();
+        let (pid, _) = procs.create_bootstrap_process(
+            &mut store,
+            &mut sync,
+            &mut tokens,
+            None,
+            IMAGE_FILE_MACHINE_AMD64,
+        );
+        let (tid1, _) = threads
+            .create_bootstrap_thread(&mut procs, &mut store, &mut sync, pid, None, false, false, false)
+            .unwrap();
+
+        let (r2, _) = create_pipe_cloexec().unwrap();
+        procs.get_mut(pid).unwrap().push_pending_fd(31, r2);
+        let (nt2, _) = handle_new_thread(
+            &mut procs,
+            &mut threads,
+            &mut store,
+            &mut sync,
+            &mut select,
+            &mut tokens,
+            tid1,
+            &encode_req(
+                RequestCode::NewThread,
+                &NewThreadRequest {
+                    process: PSEUDO_CURRENT_PROCESS,
+                    access: THREAD_ALL_ACCESS,
+                    request_fd: 31,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        let tid2 = nt2.read_u32(8);
+        let h2 = nt2.read_u32(12);
+
+        let (r3, _) = create_pipe_cloexec().unwrap();
+        procs.get_mut(pid).unwrap().push_pending_fd(32, r3);
+        let (nt3, _) = handle_new_thread(
+            &mut procs,
+            &mut threads,
+            &mut store,
+            &mut sync,
+            &mut select,
+            &mut tokens,
+            tid1,
+            &encode_req(
+                RequestCode::NewThread,
+                &NewThreadRequest {
+                    process: PSEUDO_CURRENT_PROCESS,
+                    access: THREAD_ALL_ACCESS,
+                    request_fd: 32,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        let tid3 = nt3.read_u32(8);
+
+        // Terminate tid2 while keeping h2 open in the process handle table.
+        let (term_rep, term_wakeups) = handle_terminate_thread(
+            &mut procs,
+            &mut threads,
+            &mut store,
+            &mut sync,
+            &mut select,
+            &mut tokens,
+            tid1,
+            &encode_req(
+                RequestCode::TerminateThread,
+                &TerminateThreadRequest {
+                    handle: h2,
+                    exit_code: 3,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        assert_eq!(term_rep.error(), STATUS_SUCCESS);
+        let _ = term_wakeups;
+        assert_eq!(threads.get(tid2).unwrap().state, ThreadState::Terminated);
+
+        let next_tid = |procs: &mut ProcessTable,
+                        store: &mut ObjectStore,
+                        last: u32|
+         -> Result<u32, u32> {
+            let rep = handle_get_next_thread(
+                procs,
+                &threads,
+                store,
+                tid1,
+                &encode_req(
+                    RequestCode::GetNextThread,
+                    &GetNextThreadRequest {
+                        process: PSEUDO_CURRENT_PROCESS,
+                        last,
+                        access: THREAD_QUERY_LIMITED_INFORMATION,
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                ),
+            );
+            if rep.error() != STATUS_SUCCESS {
+                return Err(rep.error());
+            }
+            let h = rep.read_u32(8);
+            let obj = procs.get(pid).unwrap().handles.get(h).unwrap().obj;
+            match store.get(obj).unwrap().kind {
+                ObjectKind::Thread(t) => Ok(t),
+                _ => panic!("expected Thread"),
+            }
+        };
+
+        assert_eq!(next_tid(&mut procs, &mut store, 0), Ok(tid1));
+        let h_tid1 = procs.get(pid).unwrap().handles.entries().last().unwrap().0;
+        assert_eq!(next_tid(&mut procs, &mut store, h_tid1), Ok(tid3));
+        let h_tid3 = procs.get(pid).unwrap().handles.entries().last().unwrap().0;
+        assert_eq!(next_tid(&mut procs, &mut store, h_tid3), Err(STATUS_NO_MORE_ENTRIES));
+        // Starting from the still-open terminated handle skips to tid3.
+        assert_eq!(next_tid(&mut procs, &mut store, h2), Ok(tid3));
     }
 }

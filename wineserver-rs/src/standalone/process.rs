@@ -24,7 +24,8 @@ use crate::protocol::{
     STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
     STATUS_NO_MORE_ENTRIES, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_EXISTS,
     STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
-    STATUS_OBJECT_TYPE_MISMATCH, STATUS_PROCESS_IS_TERMINATING, STATUS_SUCCESS, SYNCHRONIZE,
+    STATUS_OBJECT_TYPE_MISMATCH, STATUS_PROCESS_IS_TERMINATING, STATUS_SUCCESS,
+    STATUS_SUSPEND_COUNT_EXCEEDED, SYNCHRONIZE,
     SetJobCompletionPortReply, SetJobCompletionPortRequest, SetJobLimitsReply,
     SetJobLimitsRequest, SetProcessInfoReply, SetProcessInfoRequest, StartupInfoData,
     SuspendProcessReply, SuspendProcessRequest, TOKEN_ASSIGN_PRIMARY, TOKEN_QUERY,
@@ -37,7 +38,7 @@ use crate::standalone::handle::{
 };
 use crate::standalone::namespace::Namespace;
 use crate::standalone::object::{ObjectId, ObjectKind, ObjectStore, ObjectTypeId};
-use crate::standalone::select::SelectEngine;
+use crate::standalone::select::{MAXIMUM_SUSPEND_COUNT, SelectEngine, WaitWakeup};
 use crate::standalone::sync::{InprocSyncHandle, SyncEngine};
 use crate::standalone::thread::{
     ThreadTable, cleanup_exiting_thread, release_object_from_handle, release_object_ref,
@@ -886,16 +887,17 @@ pub(crate) fn set_process_startup_state(
     tokens: &mut TokenStore,
     pid: u32,
     state: StartupState,
-) {
+) -> Vec<WaitWakeup> {
     let si_obj = {
         let Some(proc) = procs.get_mut(pid) else {
-            return;
+            return Vec::new();
         };
         if proc.startup_state == StartupState::InProgress {
             proc.startup_state = state;
         }
         proc.startup_info.take()
     };
+    let mut wakeups = Vec::new();
     if let Some(obj) = si_obj {
         if let Some(ObjectKind::StartupInfo(si_idx)) = store.get(obj).map(|h| &h.kind)
             && let Some(si) = procs.startup_infos.get_mut(*si_idx)
@@ -905,9 +907,10 @@ pub(crate) fn set_process_startup_state(
                 sync.signal_inproc(h);
             }
         }
-        let _ = select.notify_object_signaled(obj, usize::MAX, store, sync);
+        wakeups.extend(select.mark_object_signaled(obj, store, sync));
         release_object_ref(obj, store, procs, threads, sync, select, tokens);
     }
+    wakeups
 }
 
 fn job_idx_from_obj(store: &ObjectStore, obj: ObjectId) -> Option<usize> {
@@ -1017,16 +1020,38 @@ fn add_job_process(
     Ok(())
 }
 
-pub(crate) fn release_job_process(procs: &mut ProcessTable, store: &ObjectStore, pid: u32) {
-    let job_obj = procs.get(pid).and_then(|p| p.job);
+/// Detaches `pid` from its job chain, clears `proc.job`, decrements active (and
+/// optionally total, on aborted `new_process` rollback) counters up the chain,
+/// and releases the job object reference owned by `proc`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn release_job_process(
+    procs: &mut ProcessTable,
+    store: &mut ObjectStore,
+    threads: &mut ThreadTable,
+    sync: &mut SyncEngine,
+    select: &mut SelectEngine,
+    tokens: &mut TokenStore,
+    pid: u32,
+    decrement_total: bool,
+) {
+    let job_obj = procs.get_mut(pid).and_then(|p| p.job.take());
     let Some(obj) = job_obj else {
         return;
     };
-    let mut cur = job_idx_from_obj(store, obj);
+    let direct_idx = job_idx_from_obj(store, obj);
+    if let Some(j_idx) = direct_idx
+        && let Some(j) = procs.get_job_mut(j_idx)
+    {
+        j.process_list.retain(|&p| p != pid);
+    }
+    let mut cur = direct_idx;
     while let Some(j_idx) = cur {
         let next = if let Some(j) = procs.get_job_mut(j_idx) {
             if j.num_processes > 0 {
                 j.num_processes -= 1;
+            }
+            if decrement_total && j.total_processes > 0 {
+                j.total_processes -= 1;
             }
             j.parent.map(|(p, _)| p)
         } else {
@@ -1034,6 +1059,7 @@ pub(crate) fn release_job_process(procs: &mut ProcessTable, store: &ObjectStore,
         };
         cur = next;
     }
+    release_object_ref(obj, store, procs, threads, sync, select, tokens);
 }
 
 fn collect_job_pids(procs: &ProcessTable, job_idx: usize, out: &mut Vec<u32>) {
@@ -1065,15 +1091,16 @@ pub(crate) fn terminate_process_internal(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
-) {
+) -> Vec<WaitWakeup> {
     let Some(proc_obj) = procs.get(pid).map(|p| p.obj) else {
-        return;
+        return Vec::new();
     };
     store.grab(proc_obj);
     if let Some(p) = procs.get_mut(pid) {
         p.is_terminating = true;
     }
 
+    let mut wakeups = Vec::new();
     loop {
         let candidate = {
             let Some(p) = procs.get(pid) else {
@@ -1099,10 +1126,13 @@ pub(crate) fn terminate_process_internal(
         let Some(tid) = candidate else {
             break;
         };
-        let _ = cleanup_exiting_thread(tid, procs, threads, store, sync, select, tokens);
+        wakeups.extend(cleanup_exiting_thread(
+            tid, procs, threads, store, sync, select, tokens,
+        ));
     }
 
     release_object_ref(proc_obj, store, procs, threads, sync, select, tokens);
+    wakeups
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1115,22 +1145,27 @@ pub(crate) fn terminate_job_internal(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
-) {
+) -> Vec<WaitWakeup> {
     let Some((job_obj, children, pids)) = procs.get_job(job_idx).map(|j| {
         (j.obj, j.child_job_list.clone(), j.process_list.clone())
     }) else {
-        return;
+        return Vec::new();
     };
     store.grab(job_obj);
+    let mut wakeups = Vec::new();
     for child_idx in children {
-        terminate_job_internal(child_idx, exit_code, procs, threads, store, sync, select, tokens);
+        wakeups.extend(terminate_job_internal(
+            child_idx, exit_code, procs, threads, store, sync, select, tokens,
+        ));
     }
     if let Some(j) = procs.get_job_mut(job_idx) {
         j.terminating = true;
     }
     for pid in pids {
         if procs.get(pid).is_some_and(|p| p.running_threads > 0) {
-            terminate_process_internal(pid, None, exit_code, procs, threads, store, sync, select, tokens);
+            wakeups.extend(terminate_process_internal(
+                pid, None, exit_code, procs, threads, store, sync, select, tokens,
+            ));
         }
     }
     if let Some(j) = procs.get_job_mut(job_idx) {
@@ -1140,8 +1175,9 @@ pub(crate) fn terminate_job_internal(
             sync.signal_inproc(h);
         }
     }
-    let _ = select.notify_object_signaled(job_obj, usize::MAX, store, sync);
+    wakeups.extend(select.mark_object_signaled(job_obj, store, sync));
     release_object_ref(job_obj, store, procs, threads, sync, select, tokens);
+    wakeups
 }
 
 /// Called before releasing a handle to a `Job`. If it is the last handle and
@@ -1155,22 +1191,23 @@ pub fn on_job_handle_close(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
-) {
+) -> Vec<WaitWakeup> {
     let Some(hdr) = store.get(job_obj) else {
-        return;
+        return Vec::new();
     };
     if hdr.handle_count != 1 {
-        return;
+        return Vec::new();
     }
     let ObjectKind::Job(job_idx) = hdr.kind else {
-        return;
+        return Vec::new();
     };
     if procs
         .get_job(job_idx)
         .is_some_and(|j| (j.limit_flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0)
     {
-        terminate_job_internal(job_idx, 0, procs, threads, store, sync, select, tokens);
+        return terminate_job_internal(job_idx, 0, procs, threads, store, sync, select, tokens);
     }
+    Vec::new()
 }
 
 fn read_u32_slice(bytes: &[u8]) -> Vec<u32> {
@@ -1260,25 +1297,26 @@ pub fn handle_new_process(
     tokens: &mut TokenStore,
     current_tid: u32,
     raw: &RawRequest,
-) -> RawReply {
+) -> (RawReply, Vec<WaitWakeup>) {
+    let err = |status: u32| (err_reply(status), Vec::new());
     let req: NewProcessRequest = decode_req(raw);
     let Some(cur_pid) = threads.get(current_tid).map(|t| t.pid) else {
-        return err_reply(STATUS_INVALID_HANDLE);
+        return err(STATUS_INVALID_HANDLE);
     };
     let Some(socket_fd) = procs
         .get_mut(cur_pid)
         .and_then(|p| p.take_pending_fd(req.socket_fd))
     else {
-        return err_reply(STATUS_INVALID_PARAMETER);
+        return err(STATUS_INVALID_PARAMETER);
     };
     let Ok((objattr, sd, _name, after)) = parse_object_attributes(&raw.data) else {
-        return err_reply(STATUS_INVALID_PARAMETER);
+        return err(STATUS_INVALID_PARAMETER);
     };
     if set_nonblocking(socket_fd.as_raw_fd(), true).is_err() {
-        return err_reply(STATUS_INVALID_HANDLE);
+        return err(STATUS_INVALID_HANDLE);
     }
     if procs.shutdown_stage != 0 {
-        return err_reply(STATUS_SHUTDOWN_IN_PROGRESS);
+        return err(STATUS_SHUTDOWN_IN_PROGRESS);
     }
 
     let parent_pid = if req.parent_process != 0 {
@@ -1291,7 +1329,7 @@ pub fn handle_new_process(
             PROCESS_CREATE_PROCESS,
         ) {
             Ok(p) => p,
-            Err(e) => return err_reply(e),
+            Err(e) => return err(e),
         }
     } else {
         cur_pid
@@ -1306,16 +1344,16 @@ pub fn handle_new_process(
                 == 0
         })
     {
-        return err_reply(STATUS_ACCESS_DENIED);
+        return err(STATUS_ACCESS_DENIED);
     }
 
     if (req.handles_size & 3) != 0 || req.handles_size as usize > after.len() {
-        return err_reply(STATUS_INVALID_PARAMETER);
+        return err(STATUS_INVALID_PARAMETER);
     }
     let handle_list = read_u32_slice(&after[..req.handles_size as usize]);
     let rest = &after[req.handles_size as usize..];
     if (req.jobs_size & 3) != 0 || req.jobs_size as usize > rest.len() {
-        return err_reply(STATUS_INVALID_PARAMETER);
+        return err(STATUS_INVALID_PARAMETER);
     }
     let job_handles = read_u32_slice(&rest[..req.jobs_size as usize]);
     let raw_info = &rest[req.jobs_size as usize..];
@@ -1325,7 +1363,7 @@ pub fn handle_new_process(
         match get_job_from_handle(procs, threads, store, current_tid, jh, JOB_OBJECT_ASSIGN_PROCESS)
         {
             Ok(j) => validated_jobs.push(j),
-            Err(e) => return err_reply(e),
+            Err(e) => return err(e),
         }
     }
 
@@ -1339,7 +1377,7 @@ pub fn handle_new_process(
             TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY,
         ) {
             Ok((idx, _)) => Some(idx),
-            Err(e) => return err_reply(e),
+            Err(e) => return err(e),
         }
     } else {
         None
@@ -1347,8 +1385,8 @@ pub fn handle_new_process(
 
     if req.debug != 0 {
         return match resolve_handle(procs, threads, current_tid, req.debug) {
-            Ok(_) => err_reply(STATUS_OBJECT_TYPE_MISMATCH),
-            Err(e) => err_reply(e),
+            Ok(_) => err(STATUS_OBJECT_TYPE_MISMATCH),
+            Err(e) => err(e),
         };
     }
 
@@ -1361,11 +1399,11 @@ pub fn handle_new_process(
     {
         *idx
     } else {
-        return err_reply(STATUS_INVALID_HANDLE);
+        return err(STATUS_INVALID_HANDLE);
     };
     let new_tok_idx = match tokens.duplicate_primary(src_tok_idx) {
         Ok(i) => i,
-        Err(e) => return err_reply(e),
+        Err(e) => return err(e),
     };
     let session_id = tokens
         .get(new_tok_idx)
@@ -1381,7 +1419,7 @@ pub fn handle_new_process(
     let (parent_group_id, parent_affinity, parent_debug_children) = {
         let Some(parent) = procs.get(parent_pid) else {
             release_object_ref(tok_obj, store, procs, threads, sync, select, tokens);
-            return err_reply(STATUS_INVALID_HANDLE);
+            return err(STATUS_INVALID_HANDLE);
         };
         (parent.group_id, parent.affinity, parent.debug_children)
     };
@@ -1561,8 +1599,8 @@ pub fn handle_new_process(
     for (j_idx, j_obj) in validated_jobs {
         if let Err(e) = add_job_process(procs, store, threads, sync, select, tokens, j_idx, j_obj, pid)
         {
-            release_job_process(procs, store, pid);
-            set_process_startup_state(
+            release_job_process(procs, store, threads, sync, select, tokens, pid, true);
+            let wakeups = set_process_startup_state(
                 procs,
                 store,
                 threads,
@@ -1574,15 +1612,15 @@ pub fn handle_new_process(
             );
             release_object_ref(si_obj, store, procs, threads, sync, select, tokens);
             release_object_ref(proc_obj, store, procs, threads, sync, select, tokens);
-            return err_reply(e);
+            return (err_reply(e), wakeups);
         }
     }
 
     let info_handle = match alloc_handle_in_process(procs, store, cur_pid, si_obj, SYNCHRONIZE, 0) {
         Ok(h) => h,
         Err(e) => {
-            release_job_process(procs, store, pid);
-            set_process_startup_state(
+            release_job_process(procs, store, threads, sync, select, tokens, pid, true);
+            let wakeups = set_process_startup_state(
                 procs,
                 store,
                 threads,
@@ -1594,7 +1632,7 @@ pub fn handle_new_process(
             );
             release_object_ref(si_obj, store, procs, threads, sync, select, tokens);
             release_object_ref(proc_obj, store, procs, threads, sync, select, tokens);
-            return err_reply(e);
+            return (err_reply(e), wakeups);
         }
     };
     let mapped_access = map_process_access(req.access);
@@ -1608,13 +1646,16 @@ pub fn handle_new_process(
     ) {
         Ok(h) => h,
         Err(e) => {
+            let mut wakeups = Vec::new();
             if let Some(cp) = procs.get_mut(cur_pid)
                 && let Ok(closed) = cp.handles.close(info_handle)
             {
-                release_object_from_handle(closed, store, procs, threads, sync, select, tokens);
+                wakeups.extend(release_object_from_handle(
+                    closed, store, procs, threads, sync, select, tokens,
+                ));
             }
-            release_job_process(procs, store, pid);
-            set_process_startup_state(
+            release_job_process(procs, store, threads, sync, select, tokens, pid, true);
+            wakeups.extend(set_process_startup_state(
                 procs,
                 store,
                 threads,
@@ -1623,10 +1664,10 @@ pub fn handle_new_process(
                 tokens,
                 pid,
                 StartupState::Aborted,
-            );
+            ));
             release_object_ref(si_obj, store, procs, threads, sync, select, tokens);
             release_object_ref(proc_obj, store, procs, threads, sync, select, tokens);
-            return err_reply(e);
+            return (err_reply(e), wakeups);
         }
     };
 
@@ -1640,7 +1681,7 @@ pub fn handle_new_process(
         handle: proc_handle,
         ..Default::default()
     };
-    encode_reply(&reply, Vec::new())
+    (encode_reply(&reply, Vec::new()), Vec::new())
 }
 
 pub fn handle_get_new_process_info(
@@ -1721,16 +1762,16 @@ pub fn handle_init_process_done(
     tokens: &mut TokenStore,
     current_tid: u32,
     raw: &RawRequest,
-) -> RawReply {
+) -> (RawReply, Vec<WaitWakeup>) {
     let req: InitProcessDoneRequest = decode_req(raw);
     let Some(cur_pid) = threads.get(current_tid).map(|t| t.pid) else {
-        return err_reply(STATUS_INVALID_HANDLE);
+        return (err_reply(STATUS_INVALID_HANDLE), Vec::new());
     };
     let Some(proc) = procs.get_mut(cur_pid) else {
-        return err_reply(STATUS_INVALID_HANDLE);
+        return (err_reply(STATUS_INVALID_HANDLE), Vec::new());
     };
     if proc.startup_state != StartupState::InProgress {
-        return err_reply(STATUS_INVALID_PARAMETER);
+        return (err_reply(STATUS_INVALID_PARAMETER), Vec::new());
     }
     proc.peb = req.peb;
     proc.start_time = current_nt_time();
@@ -1738,7 +1779,16 @@ pub fn handle_init_process_done(
     if let Some(thr) = threads.get_mut(current_tid) {
         thr.teb = req.teb;
     }
-    set_process_startup_state(procs, store, threads, sync, select, tokens, cur_pid, StartupState::Done);
+    let wakeups = set_process_startup_state(
+        procs,
+        store,
+        threads,
+        sync,
+        select,
+        tokens,
+        cur_pid,
+        StartupState::Done,
+    );
 
     if subsystem != IMAGE_SUBSYSTEM_WINDOWS_CUI {
         let ev_obj = sync.create_event_object(store, true, false).ok();
@@ -1754,7 +1804,7 @@ pub fn handle_init_process_done(
         suspend: i32::from(select.is_suspended(current_tid) || proc_suspended),
         ..Default::default()
     };
-    encode_reply(&reply, Vec::new())
+    (encode_reply(&reply, Vec::new()), wakeups)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1767,10 +1817,10 @@ pub fn handle_terminate_process(
     tokens: &mut TokenStore,
     current_tid: u32,
     raw: &RawRequest,
-) -> RawReply {
+) -> (RawReply, Vec<WaitWakeup>) {
     let req: TerminateProcessRequest = decode_req(raw);
     let Some(cur_pid) = threads.get(current_tid).map(|t| t.pid) else {
-        return err_reply(STATUS_INVALID_HANDLE);
+        return (err_reply(STATUS_INVALID_HANDLE), Vec::new());
     };
     let target_pid = if req.handle != 0 {
         match get_process_from_handle(
@@ -1782,13 +1832,13 @@ pub fn handle_terminate_process(
             PROCESS_TERMINATE,
         ) {
             Ok(p) => p,
-            Err(e) => return err_reply(e),
+            Err(e) => return (err_reply(e), Vec::new()),
         }
     } else {
         cur_pid
     };
     let is_self = target_pid == cur_pid;
-    terminate_process_internal(
+    let wakeups = terminate_process_internal(
         target_pid,
         Some(current_tid),
         req.exit_code,
@@ -1803,7 +1853,7 @@ pub fn handle_terminate_process(
         self_: i32::from(is_self),
         ..Default::default()
     };
-    encode_reply(&reply, Vec::new())
+    (encode_reply(&reply, Vec::new()), wakeups)
 }
 
 pub fn handle_get_process_info(
@@ -2762,7 +2812,7 @@ pub fn handle_terminate_job(
     tokens: &mut TokenStore,
     current_tid: u32,
     raw: &RawRequest,
-) -> RawReply {
+) -> (RawReply, Vec<WaitWakeup>) {
     let req: TerminateJobRequest = decode_req(raw);
     let (job_idx, _) = match get_job_from_handle(
         procs,
@@ -2773,14 +2823,15 @@ pub fn handle_terminate_job(
         JOB_OBJECT_TERMINATE,
     ) {
         Ok(j) => j,
-        Err(e) => return err_reply(e),
+        Err(e) => return (err_reply(e), Vec::new()),
     };
-    terminate_job_internal(job_idx, req.status, procs, threads, store, sync, select, tokens);
-    encode_reply(&TerminateJobReply::default(), Vec::new())
+    let wakeups =
+        terminate_job_internal(job_idx, req.status, procs, threads, store, sync, select, tokens);
+    (encode_reply(&TerminateJobReply::default(), Vec::new()), wakeups)
 }
 
 pub fn handle_suspend_process(
-    procs: &ProcessTable,
+    procs: &mut ProcessTable,
     threads: &mut ThreadTable,
     store: &ObjectStore,
     select: &mut SelectEngine,
@@ -2799,7 +2850,16 @@ pub fn handle_suspend_process(
         Ok(p) => p,
         Err(e) => return err_reply(e),
     };
-    let tids = procs.get(pid).map(|p| p.threads.clone()).unwrap_or_default();
+    let tids = match procs.get_mut(pid) {
+        Some(p) => {
+            if p.suspend >= MAXIMUM_SUSPEND_COUNT {
+                return err_reply(STATUS_SUSPEND_COUNT_EXCEEDED);
+            }
+            p.suspend += 1;
+            p.threads.clone()
+        }
+        None => return err_reply(STATUS_INVALID_HANDLE),
+    };
     for tid in tids {
         let should_suspend = threads.get(tid).is_some_and(|t| !t.bypass_proc_suspend);
         if should_suspend
@@ -2813,14 +2873,14 @@ pub fn handle_suspend_process(
 }
 
 pub fn handle_resume_process(
-    procs: &ProcessTable,
+    procs: &mut ProcessTable,
     threads: &mut ThreadTable,
     store: &ObjectStore,
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     current_tid: u32,
     raw: &RawRequest,
-) -> RawReply {
+) -> (RawReply, Vec<WaitWakeup>) {
     let req: ResumeProcessRequest = decode_req(raw);
     let pid = match get_process_from_handle(
         procs,
@@ -2831,20 +2891,28 @@ pub fn handle_resume_process(
         PROCESS_SUSPEND_RESUME,
     ) {
         Ok(p) => p,
-        Err(e) => return err_reply(e),
+        Err(e) => return (err_reply(e), Vec::new()),
     };
     let now_mono = crate::standalone::select::clock_monotonic_ns();
-    let tids = procs.get(pid).map(|p| p.threads.clone()).unwrap_or_default();
+    let tids = match procs.get_mut(pid) {
+        Some(p) => {
+            p.suspend = p.suspend.saturating_sub(1);
+            p.threads.clone()
+        }
+        None => return (err_reply(STATUS_INVALID_HANDLE), Vec::new()),
+    };
+    let mut wakeups = Vec::new();
     for tid in tids {
         let should_resume = threads.get(tid).is_some_and(|t| !t.bypass_proc_suspend);
         if should_resume {
-            let (old, _) = select.resume_thread_state(tid, store, sync, now_mono);
+            let (old, tw) = select.resume_thread_state(tid, store, sync, now_mono);
+            wakeups.extend(tw);
             if let Some(t) = threads.get_mut(tid) {
                 t.suspend_count = old.saturating_sub(1);
             }
         }
     }
-    encode_reply(&ResumeProcessReply::default(), Vec::new())
+    (encode_reply(&ResumeProcessReply::default(), Vec::new()), wakeups)
 }
 
 pub fn handle_get_next_process(
@@ -3058,7 +3126,7 @@ mod tests {
             &new_proc_req,
             encode_obj_attr(0, 0, &[]),
         );
-        let reply_np = handle_new_process(
+        let (reply_np, _) = handle_new_process(
             &mut h.procs,
             &mut h.threads,
             &mut h.store,
@@ -3092,7 +3160,7 @@ mod tests {
             handles_size: 8,
             ..Default::default()
         };
-        let r_np2 = handle_new_process(
+        let (r_np2, _) = handle_new_process(
             &mut h.procs,
             &mut h.threads,
             &mut h.store,
@@ -3219,7 +3287,7 @@ mod tests {
             info_size: core::mem::size_of::<StartupInfoData>() as u32,
             ..Default::default()
         };
-        let np_rep = handle_new_process(
+        let (np_rep, _) = handle_new_process(
             &mut h.procs,
             &mut h.threads,
             &mut h.store,
@@ -3253,7 +3321,7 @@ mod tests {
         assert_eq!(gnp1.read_i32(8), 0);
 
         // Create initial thread in child via remote new_thread.
-        let nt_rep = crate::standalone::thread::handle_new_thread(
+        let (nt_rep, _) = crate::standalone::thread::handle_new_thread(
             &mut h.procs,
             &mut h.threads,
             &mut h.store,
@@ -3296,7 +3364,7 @@ mod tests {
         assert!(gsi2.data.is_empty());
 
         // init_process_done creates GUI idle_event and signals startup_info.
-        let ipd = handle_init_process_done(
+        let (ipd, _) = handle_init_process_done(
             &mut h.procs,
             &mut h.threads,
             &mut h.store,
@@ -3556,7 +3624,7 @@ mod tests {
         // suspend_process / resume_process.
         assert_eq!(
             handle_suspend_process(
-                &h.procs,
+                &mut h.procs,
                 &mut h.threads,
                 &h.store,
                 &mut h.select,
@@ -3576,7 +3644,7 @@ mod tests {
         assert!(h.select.is_suspended(child_tid));
         assert_eq!(
             handle_resume_process(
-                &h.procs,
+                &mut h.procs,
                 &mut h.threads,
                 &h.store,
                 &mut h.sync,
@@ -3591,6 +3659,7 @@ mod tests {
                     Vec::new(),
                 ),
             )
+            .0
             .error(),
             STATUS_SUCCESS
         );
@@ -3714,10 +3783,416 @@ mod tests {
                     Vec::new(),
                 ),
             )
+            .0
             .error(),
             STATUS_SUCCESS
         );
         assert_eq!(h.procs.get(child_pid).unwrap().exit_code, 42);
         assert!(h.procs.get(child_pid).unwrap().signaled);
+    }
+
+    #[test]
+    fn job_exit_unlinks_pid_and_reused_pid_not_in_job() {
+        let mut h = Harness::new();
+
+        let cj = handle_create_job(
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &h.ns,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::CreateJob,
+                &CreateJobRequest {
+                    access: 0x001F_003F,
+                    ..Default::default()
+                },
+                encode_obj_attr(0, 0, &[]),
+            ),
+        );
+        assert_eq!(cj.error(), STATUS_SUCCESS);
+        let jh = cj.read_u32(8);
+        let job_obj = h.procs.get(h.parent_pid).unwrap().handles.get(jh).unwrap().obj;
+        let job_idx = job_idx_from_obj(&h.store, job_obj).unwrap();
+
+        // Spawn child assigned to job, then start its initial thread.
+        let (_c1, s1) = create_unix_socketpair().unwrap();
+        h.procs.get_mut(h.parent_pid).unwrap().push_pending_fd(61, s1);
+        let (np1, _) = handle_new_process(
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::NewProcess,
+                &NewProcessRequest {
+                    socket_fd: 61,
+                    access: PROCESS_ALL_ACCESS,
+                    machine: IMAGE_FILE_MACHINE_AMD64,
+                    jobs_size: 4,
+                    ..Default::default()
+                },
+                encode_obj_attr(0, 0, &jh.to_ne_bytes()),
+            ),
+        );
+        assert_eq!(np1.error(), STATUS_SUCCESS);
+        let info1 = np1.read_u32(8);
+        let pid1 = np1.read_u32(12);
+        let ph1 = np1.read_u32(16);
+        assert!(h.procs.get(pid1).unwrap().job.is_some());
+        assert_eq!(h.procs.get_job(job_idx).unwrap().process_list, vec![pid1]);
+        assert_eq!(h.procs.get_job(job_idx).unwrap().num_processes, 1);
+        assert_eq!(h.procs.get_job(job_idx).unwrap().total_processes, 1);
+
+        let (nt1, _) = crate::standalone::thread::handle_new_thread(
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::NewThread,
+                &crate::protocol::NewThreadRequest {
+                    process: ph1,
+                    access: crate::standalone::thread::THREAD_ALL_ACCESS,
+                    request_fd: -1,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        assert_eq!(nt1.error(), STATUS_SUCCESS);
+        let tid1 = nt1.read_u32(8);
+        let th1 = nt1.read_u32(12);
+
+        // Terminate child1 and close all handles so pid1 is freed back to ptids.freelist.
+        let _ = cleanup_exiting_thread(
+            tid1,
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+        );
+        assert!(!h.procs.get_job(job_idx).unwrap().process_list.contains(&pid1));
+        assert!(h.procs.get(pid1).unwrap().job.is_none());
+        assert_eq!(h.procs.get_job(job_idx).unwrap().num_processes, 0);
+        assert_eq!(h.procs.get_job(job_idx).unwrap().total_processes, 1);
+
+        for old_h in [th1, info1, ph1] {
+            let closed = h.procs.get_mut(h.parent_pid).unwrap().handles.close(old_h).unwrap();
+            let _ = release_object_from_handle(
+                closed,
+                &mut h.store,
+                &mut h.procs,
+                &mut h.threads,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.tokens,
+            );
+        }
+        assert!(h.procs.get(pid1).is_none());
+
+        // Create a second job + a failing handle-table new_process rollback check:
+        // create child2 reusing pid1 (NOT assigned to job).
+        let (_c2, s2) = create_unix_socketpair().unwrap();
+        h.procs.get_mut(h.parent_pid).unwrap().push_pending_fd(62, s2);
+        let (np2, _) = handle_new_process(
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::NewProcess,
+                &NewProcessRequest {
+                    socket_fd: 62,
+                    access: PROCESS_ALL_ACCESS,
+                    machine: IMAGE_FILE_MACHINE_AMD64,
+                    ..Default::default()
+                },
+                encode_obj_attr(0, 0, &[]),
+            ),
+        );
+        assert_eq!(np2.error(), STATUS_SUCCESS);
+        let pid2 = np2.read_u32(12);
+        let ph2 = np2.read_u32(16);
+        assert_eq!(pid2, pid1, "freelist should recycle exited pid");
+        assert!(h.procs.get(pid2).unwrap().job.is_none());
+        assert_eq!(
+            handle_process_in_job(
+                &h.procs,
+                &h.threads,
+                &h.store,
+                h.parent_tid,
+                &encode_req(
+                    RequestCode::ProcessInJob,
+                    &ProcessInJobRequest {
+                        job: jh,
+                        process: ph2,
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                ),
+            )
+            .error(),
+            STATUS_PROCESS_NOT_IN_JOB
+        );
+        let ji = handle_get_job_info(
+            &h.procs,
+            &h.threads,
+            &h.store,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::GetJobInfo,
+                &GetJobInfoRequest {
+                    handle: jh,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        assert_eq!(ji.read_i32(8), 1); // total_processes unchanged
+        assert_eq!(ji.read_i32(12), 0); // active_processes == 0
+        assert!(ji.data.is_empty());
+
+        // Start a thread in child2 and verify terminate_job does NOT touch child2.
+        let (nt2, _) = crate::standalone::thread::handle_new_thread(
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::NewThread,
+                &crate::protocol::NewThreadRequest {
+                    process: ph2,
+                    access: crate::standalone::thread::THREAD_ALL_ACCESS,
+                    request_fd: -1,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        assert_eq!(nt2.error(), STATUS_SUCCESS);
+        let (tj_rep, _) = handle_terminate_job(
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::TerminateJob,
+                &TerminateJobRequest {
+                    handle: jh,
+                    status: 99,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        assert_eq!(tj_rep.error(), STATUS_SUCCESS);
+        assert_eq!(h.procs.get(pid2).unwrap().running_threads, 1);
+        assert!(!h.procs.get(pid2).unwrap().signaled);
+
+        // Verify rollback with decrement_total=true restores total_processes and unlinks pid.
+        let cj2 = handle_create_job(
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &h.ns,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::CreateJob,
+                &CreateJobRequest {
+                    access: 0x001F_003F,
+                    ..Default::default()
+                },
+                encode_obj_attr(0, 0, &[]),
+            ),
+        );
+        let jh2 = cj2.read_u32(8);
+        let job2_obj = h.procs.get(h.parent_pid).unwrap().handles.get(jh2).unwrap().obj;
+        let job2_idx = job_idx_from_obj(&h.store, job2_obj).unwrap();
+        add_job_process(
+            &mut h.procs,
+            &mut h.store,
+            &mut h.threads,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            job2_idx,
+            job2_obj,
+            pid2,
+        )
+        .unwrap();
+        assert_eq!(h.procs.get_job(job2_idx).unwrap().total_processes, 1);
+        release_job_process(
+            &mut h.procs,
+            &mut h.store,
+            &mut h.threads,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            pid2,
+            true,
+        );
+        assert_eq!(h.procs.get_job(job2_idx).unwrap().total_processes, 0);
+        assert_eq!(h.procs.get_job(job2_idx).unwrap().num_processes, 0);
+        assert!(h.procs.get_job(job2_idx).unwrap().process_list.is_empty());
+        assert!(h.procs.get(pid2).unwrap().job.is_none());
+    }
+
+    #[test]
+    fn suspend_resume_process_tracks_count_for_init_thread() {
+        let mut h = Harness::new();
+        let (_cs, ss) = create_unix_socketpair().unwrap();
+        h.procs.get_mut(h.parent_pid).unwrap().push_pending_fd(70, ss);
+        let (np, _) = handle_new_process(
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::NewProcess,
+                &NewProcessRequest {
+                    socket_fd: 70,
+                    access: PROCESS_ALL_ACCESS,
+                    machine: IMAGE_FILE_MACHINE_AMD64,
+                    ..Default::default()
+                },
+                encode_obj_attr(0, 0, &[]),
+            ),
+        );
+        let child_pid = np.read_u32(12);
+        let child_h = np.read_u32(16);
+        assert_eq!(h.procs.get(child_pid).unwrap().suspend, 0);
+
+        // Suspend process before spawning/initializing a thread.
+        assert_eq!(
+            handle_suspend_process(
+                &mut h.procs,
+                &mut h.threads,
+                &h.store,
+                &mut h.select,
+                h.parent_tid,
+                &encode_req(
+                    RequestCode::SuspendProcess,
+                    &SuspendProcessRequest {
+                        handle: child_h,
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                ),
+            )
+            .error(),
+            STATUS_SUCCESS
+        );
+        assert_eq!(h.procs.get(child_pid).unwrap().suspend, 1);
+
+        let (nt, _) = crate::standalone::thread::handle_new_thread(
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::NewThread,
+                &crate::protocol::NewThreadRequest {
+                    process: child_h,
+                    access: crate::standalone::thread::THREAD_ALL_ACCESS,
+                    request_fd: -1,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        let child_tid = nt.read_u32(8);
+        let (r1, _) = crate::wire::create_pipe_cloexec().unwrap();
+        let (r2, _) = crate::wire::create_pipe_cloexec().unwrap();
+        h.procs.get_mut(child_pid).unwrap().push_pending_fd(80, r1);
+        h.procs.get_mut(child_pid).unwrap().push_pending_fd(81, r2);
+        let init_rep = crate::standalone::thread::handle_init_thread(
+            &mut h.procs,
+            &mut h.threads,
+            &h.select,
+            child_tid,
+            &encode_req(
+                RequestCode::InitThread,
+                &crate::protocol::InitThreadRequest {
+                    unix_tid: 9001,
+                    reply_fd: 80,
+                    wait_fd: 81,
+                    teb: 0x4000,
+                    entry: 0x5000,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        assert_eq!(init_rep.error(), STATUS_SUCCESS);
+        assert_eq!(init_rep.read_i32(8), 1, "init_thread must observe proc.suspend > 0");
+
+        let (res_rep, _) = handle_resume_process(
+            &mut h.procs,
+            &mut h.threads,
+            &h.store,
+            &mut h.sync,
+            &mut h.select,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::ResumeProcess,
+                &ResumeProcessRequest {
+                    handle: child_h,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        assert_eq!(res_rep.error(), STATUS_SUCCESS);
+        assert_eq!(h.procs.get(child_pid).unwrap().suspend, 0);
+
+        // Extra resume must not underflow proc.suspend.
+        let (res_rep2, _) = handle_resume_process(
+            &mut h.procs,
+            &mut h.threads,
+            &h.store,
+            &mut h.sync,
+            &mut h.select,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::ResumeProcess,
+                &ResumeProcessRequest {
+                    handle: child_h,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        assert_eq!(res_rep2.error(), STATUS_SUCCESS);
+        assert_eq!(h.procs.get(child_pid).unwrap().suspend, 0);
     }
 }

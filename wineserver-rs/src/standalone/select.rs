@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::protocol::{
     ApcCall, ApcResult, ApcResultUnmapView, ApcType, EVENT_OP_SET, MAXIMUM_WAIT_OBJECTS,
@@ -209,6 +209,7 @@ fn is_normal_waitable(kind: &ObjectKind) -> bool {
             | ObjectKind::Process(_)
             | ObjectKind::Thread(_)
             | ObjectKind::Job(_)
+            | ObjectKind::StartupInfo(_)
     )
 }
 
@@ -297,6 +298,7 @@ pub struct SelectEngine {
     system_apcs: HashMap<u32, VecDeque<ObjectId>>,
     apcs: Slab<ApcEntry>,
     suspend_counts: HashMap<u32, u32>,
+    external_signaled: HashSet<ObjectId>,
 }
 
 impl Default for SelectEngine {
@@ -315,6 +317,7 @@ impl SelectEngine {
             system_apcs: HashMap::new(),
             apcs: Slab::default(),
             suspend_counts: HashMap::new(),
+            external_signaled: HashSet::new(),
         }
     }
 
@@ -339,8 +342,29 @@ impl SelectEngine {
         match hdr.kind {
             ObjectKind::ThreadApc(idx) => self.apcs.get(idx).is_some_and(|e| e.apc.executed),
             ObjectKind::KeyedEvent(_) => false,
+            ObjectKind::Process(_)
+            | ObjectKind::Thread(_)
+            | ObjectKind::Job(_)
+            | ObjectKind::StartupInfo(_) => self.external_signaled.contains(&obj),
             _ => sync.is_signaled(obj, store, tid),
         }
+    }
+
+    /// Records a manual-reset lifecycle object (`Process`, `Thread`, `Job`, `StartupInfo`)
+    /// as signaled for Tier 3 (`ServerOnly`) waits and wakes any waiting threads.
+    pub fn mark_object_signaled(
+        &mut self,
+        obj: ObjectId,
+        store: &ObjectStore,
+        sync: &mut SyncEngine,
+    ) -> Vec<WaitWakeup> {
+        self.external_signaled.insert(obj);
+        self.notify_object_signaled(obj, usize::MAX, store, sync)
+    }
+
+    /// Clears a destroyed lifecycle object from the external signaled set.
+    pub fn clear_object_signaled(&mut self, obj: ObjectId) {
+        self.external_signaled.remove(&obj);
     }
 
     pub fn destroy_apc_object(&mut self, kind: &ObjectKind, sync: &mut SyncEngine) {

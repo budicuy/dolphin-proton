@@ -67,6 +67,7 @@ pub struct AsyncOp {
     pub completion: Option<AsyncCompletionInfo>,
     pub timeout_ns: Option<i64>,
     pub timeout_status: u32,
+    pub result_ref_owned: bool,
     result_delivered: bool,
     sync: Option<InprocSyncHandle>,
 }
@@ -230,6 +231,7 @@ impl AsyncEngine {
             completion,
             timeout_ns,
             timeout_status: STATUS_IO_TIMEOUT,
+            result_ref_owned: false,
             result_delivered: false,
             sync: op_sync,
         });
@@ -475,6 +477,53 @@ impl AsyncEngine {
         wakeups
     }
 
+    /// Transfers ownership of an external queue's `async_obj` ref into `AsyncEngine`
+    /// so `handle_get_async_result*_with_cleanup` (or thread/process teardown) releases
+    /// it once the client consumes the IOSB. Returns `false` if already owned, direct,
+    /// canceled, or missing (in which case the caller must release its ref immediately).
+    pub fn handoff_result_ref(&mut self, id: AsyncId) -> bool {
+        let Some(op) = self.asyncs.get_mut(id) else {
+            return false;
+        };
+        if op.result_ref_owned || op.direct_result || op.canceled {
+            return false;
+        }
+        op.result_ref_owned = true;
+        true
+    }
+
+    pub fn release_async_obj_ref(
+        &mut self,
+        async_obj: ObjectId,
+        store: &mut ObjectStore,
+        sync: &mut SyncEngine,
+        select: &mut SelectEngine,
+        completions: &mut CompletionEngine,
+    ) {
+        if let Some(removed) = store.release(async_obj)
+            && let ObjectKind::Async(idx) = removed.kind
+        {
+            select.clear_object_signaled(async_obj);
+            for dep in self.destroy_async_object(idx, sync) {
+                if let Some(dep_removed) = store.release(dep) {
+                    match dep_removed.kind {
+                        ObjectKind::Iosb(iosb_idx) => self.destroy_iosb_object(iosb_idx),
+                        ObjectKind::IoCompletion(port_idx) => {
+                            select.clear_object_signaled(dep);
+                            completions.destroy_completion_object(port_idx, sync);
+                        }
+                        ObjectKind::Event(_)
+                        | ObjectKind::KeyedEvent(_)
+                        | ObjectKind::Mutex(_)
+                        | ObjectKind::Semaphore(_)
+                        | ObjectKind::Timer(_) => sync.destroy_object(&dep_removed.kind),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     pub fn handle_get_async_result(
         &mut self,
         cur_tid: u32,
@@ -532,6 +581,86 @@ impl AsyncEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn handle_get_async_result_with_cleanup(
+        &mut self,
+        cur_tid: u32,
+        user_arg: u64,
+        max_reply: usize,
+        store: &mut ObjectStore,
+        sync: &mut SyncEngine,
+        select: &mut SelectEngine,
+        completions: &mut CompletionEngine,
+    ) -> Result<(u32, u32, Vec<u8>), u32> {
+        let (aid, iosb_id, aobj, release_ref) = self
+            .asyncs
+            .slots
+            .iter()
+            .flatten()
+            .find(|op| op.tid == cur_tid && op.data.user == user_arg)
+            .map(|op| (op.id, op.iosb_id, op.obj, op.result_ref_owned))
+            .ok_or(STATUS_INVALID_PARAMETER)?;
+        let iosb = self.iosbs.get_mut(iosb_id).ok_or(STATUS_INVALID_PARAMETER)?;
+        let out = if !iosb.out_data.is_empty() && max_reply > 0 {
+            let mut bytes = std::mem::take(&mut iosb.out_data);
+            bytes.truncate(max_reply);
+            bytes
+        } else {
+            Vec::new()
+        };
+        let status = iosb.status;
+        let result = iosb.result;
+        if release_ref {
+            if let Some(op) = self.asyncs.get_mut(aid) {
+                op.result_ref_owned = false;
+            }
+            self.release_async_obj_ref(aobj, store, sync, select, completions);
+        }
+        Ok((status, result, out))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_get_async_result_in_proc_with_cleanup(
+        &mut self,
+        cur_pid: u32,
+        cur_tid: u32,
+        user_arg: u64,
+        max_reply: usize,
+        store: &mut ObjectStore,
+        sync: &mut SyncEngine,
+        select: &mut SelectEngine,
+        completions: &mut CompletionEngine,
+    ) -> Result<(u32, u32, Vec<u8>), u32> {
+        let (aid, iosb_id, aobj, release_ref) = self
+            .asyncs
+            .slots
+            .iter()
+            .flatten()
+            .find(|op| {
+                op.data.user == user_arg
+                    && (op.tid == cur_tid || (cur_pid != 0 && op.pid == cur_pid))
+            })
+            .map(|op| (op.id, op.iosb_id, op.obj, op.result_ref_owned))
+            .ok_or(STATUS_INVALID_PARAMETER)?;
+        let iosb = self.iosbs.get_mut(iosb_id).ok_or(STATUS_INVALID_PARAMETER)?;
+        let out = if !iosb.out_data.is_empty() && max_reply > 0 {
+            let mut bytes = std::mem::take(&mut iosb.out_data);
+            bytes.truncate(max_reply);
+            bytes
+        } else {
+            Vec::new()
+        };
+        let status = iosb.status;
+        let result = iosb.result;
+        if release_ref {
+            if let Some(op) = self.asyncs.get_mut(aid) {
+                op.result_ref_owned = false;
+            }
+            self.release_async_obj_ref(aobj, store, sync, select, completions);
+        }
+        Ok((status, result, out))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_set_async_direct_result(
         &mut self,
         cur_tid: u32,
@@ -543,6 +672,34 @@ impl AsyncEngine {
         procs: &mut ProcessTable,
         threads: &mut ThreadTable,
     ) -> Result<(u32, Vec<WaitWakeup>), u32> {
+        let (wait_handle, _requeue_fd, wakeups) = self.handle_set_async_direct_result_with_fd(
+            cur_tid,
+            req,
+            store,
+            sync,
+            select,
+            completions,
+            procs,
+            threads,
+        )?;
+        Ok((wait_handle, wakeups))
+    }
+
+    /// Variant of [`Self::handle_set_async_direct_result`] that also returns `Some(fd_id)`
+    /// when `req.status == STATUS_PENDING` so the caller (e.g. `dispatch.rs`) can invoke
+    /// `SocketEngine::reselect_by_fd` to re-arm `POLLIN`/`POLLOUT` in epoll.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_set_async_direct_result_with_fd(
+        &mut self,
+        cur_tid: u32,
+        req: &SetAsyncDirectResultRequest,
+        store: &mut ObjectStore,
+        sync: &mut SyncEngine,
+        select: &mut SelectEngine,
+        completions: &mut CompletionEngine,
+        procs: &mut ProcessTable,
+        threads: &mut ThreadTable,
+    ) -> Result<(u32, Option<usize>, Vec<WaitWakeup>), u32> {
         let (obj, _) = resolve_handle(procs, threads, cur_tid, req.handle)?;
         let hdr = store.get(obj).ok_or(STATUS_INVALID_HANDLE)?;
         let ObjectKind::Async(async_id) = hdr.kind else {
@@ -550,7 +707,7 @@ impl AsyncEngine {
         };
         let status = req.status;
 
-        let (owner_pid, wait_handle, blocking) = {
+        let (owner_pid, wait_handle, blocking, fd_id) = {
             let op = self.asyncs.get_mut(async_id).ok_or(STATUS_INVALID_HANDLE)?;
             if !op.unknown_status || !op.terminated || !op.alerted {
                 return Err(STATUS_INVALID_PARAMETER);
@@ -576,7 +733,7 @@ impl AsyncEngine {
             } else {
                 threads.get(op.tid).map(|t| t.pid).unwrap_or(0)
             };
-            (opid, op.wait_handle, op.blocking)
+            (opid, op.wait_handle, op.blocking, op.fd_id)
         };
 
         let wakeups = if status != STATUS_PENDING {
@@ -632,7 +789,12 @@ impl AsyncEngine {
             wait_handle
         };
 
-        Ok((ret_handle, wakeups))
+        let requeue_fd = if status == STATUS_PENDING {
+            Some(fd_id)
+        } else {
+            None
+        };
+        Ok((ret_handle, requeue_fd, wakeups))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -785,6 +947,22 @@ impl AsyncEngine {
             })
             .map(|op| op.id)
             .collect();
+        let release_objs: Vec<(AsyncId, ObjectId)> = self
+            .asyncs
+            .slots
+            .iter()
+            .flatten()
+            .filter(|op| {
+                if op.tid != tid || !op.result_ref_owned || op.is_system {
+                    return false;
+                }
+                let bound_to_iocp = op.completion.is_some_and(|c| c.port_obj.is_some())
+                    && op.data.apc_context != 0
+                    && op.event_obj.is_none();
+                !bound_to_iocp
+            })
+            .map(|op| (op.id, op.obj))
+            .collect();
         let mut wakeups = Vec::new();
         for id in ids {
             if let Some(op) = self.asyncs.get_mut(id) {
@@ -802,6 +980,12 @@ impl AsyncEngine {
                 procs,
                 threads,
             ));
+        }
+        for (id, aobj) in release_objs {
+            if let Some(op) = self.asyncs.get_mut(id) {
+                op.result_ref_owned = false;
+            }
+            self.release_async_obj_ref(aobj, store, sync, select, completions);
         }
         wakeups
     }
@@ -837,6 +1021,24 @@ impl AsyncEngine {
             })
             .map(|op| op.id)
             .collect();
+        let release_objs: Vec<(AsyncId, ObjectId)> = self
+            .asyncs
+            .slots
+            .iter()
+            .flatten()
+            .filter(|op| {
+                if !op.result_ref_owned {
+                    return false;
+                }
+                let owner_pid = if op.pid != 0 {
+                    Some(op.pid)
+                } else {
+                    threads.get(op.tid).map(|t| t.pid)
+                };
+                owner_pid == Some(pid)
+            })
+            .map(|op| (op.id, op.obj))
+            .collect();
         let mut wakeups = Vec::new();
         for id in ids {
             if let Some(op) = self.asyncs.get_mut(id) {
@@ -854,6 +1056,12 @@ impl AsyncEngine {
                 procs,
                 threads,
             ));
+        }
+        for (id, aobj) in release_objs {
+            if let Some(op) = self.asyncs.get_mut(id) {
+                op.result_ref_owned = false;
+            }
+            self.release_async_obj_ref(aobj, store, sync, select, completions);
         }
         wakeups
     }

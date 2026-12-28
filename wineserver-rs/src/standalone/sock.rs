@@ -299,6 +299,7 @@ struct SocketObj {
     read_q: VecDeque<QueuedAsync>,
     write_q: VecDeque<QueuedAsync>,
     accept_list: VecDeque<AcceptReq>,
+    accept_pending_listener: Option<(SocketId, AsyncId)>,
     accept_recv_req: Option<AcceptReq>,
     connect_req: Option<ConnectReq>,
     main_poll: Option<PollReqId>,
@@ -901,28 +902,7 @@ fn release_async_ref(
     select: &mut SelectEngine,
     completions: &mut CompletionEngine,
 ) {
-    if let Some(removed) = store.release(async_obj)
-        && let ObjectKind::Async(idx) = removed.kind
-    {
-        select.clear_object_signaled(async_obj);
-        for dep in async_io.destroy_async_object(idx, sync) {
-            if let Some(dep_removed) = store.release(dep) {
-                match dep_removed.kind {
-                    ObjectKind::Iosb(iosb_idx) => async_io.destroy_iosb_object(iosb_idx),
-                    ObjectKind::IoCompletion(port_idx) => {
-                        select.clear_object_signaled(dep);
-                        completions.destroy_completion_object(port_idx, sync);
-                    }
-                    ObjectKind::Event(_)
-                    | ObjectKind::KeyedEvent(_)
-                    | ObjectKind::Mutex(_)
-                    | ObjectKind::Semaphore(_)
-                    | ObjectKind::Timer(_) => sync.destroy_object(&dep_removed.kind),
-                    _ => {}
-                }
-            }
-        }
-    }
+    async_io.release_async_obj_ref(async_obj, store, sync, select, completions);
 }
 
 fn release_event_ref(event_obj: ObjectId, store: &mut ObjectStore, sync: &mut SyncEngine) {
@@ -957,6 +937,14 @@ impl SocketEngine {
 
     pub fn sock_obj(&self, sock_id: SocketId) -> Option<ObjectId> {
         self.sockets.get(sock_id).map(|s| s.obj)
+    }
+
+    /// Reselects epoll interest for `fd_id` if it belongs to a socket (used after
+    /// `AsyncEngine::handle_set_async_direct_result_with_fd` returns `Some(fd_id)`).
+    pub fn reselect_by_fd(&self, fd_id: FdId, fds: &mut FdCore, async_io: &AsyncEngine) {
+        if let Some(FdOwner::Socket(sock_id)) = fds.owner(fd_id) {
+            self.reselect(sock_id, fds, async_io);
+        }
     }
 
     pub fn message_select_state(&self, sock_id: SocketId) -> Option<MessageSelectState> {
@@ -1004,6 +992,7 @@ impl SocketEngine {
             read_q: VecDeque::new(),
             write_q: VecDeque::new(),
             accept_list: VecDeque::new(),
+            accept_pending_listener: None,
             accept_recv_req: None,
             connect_req: None,
             main_poll: None,
@@ -1070,6 +1059,7 @@ impl SocketEngine {
             read_q: VecDeque::new(),
             write_q: VecDeque::new(),
             accept_list: VecDeque::new(),
+            accept_pending_listener: None,
             accept_recv_req: None,
             connect_req: None,
             main_poll: None,
@@ -1130,13 +1120,8 @@ impl SocketEngine {
                     .is_some_and(|op| !op.terminated || op.unknown_status);
                 if active {
                     keep_read.push_back(item);
-                } else {
-                    let completed_direct = async_io
-                        .get(item.async_id)
-                        .is_none_or(|op| op.direct_result);
-                    if completed_direct {
-                        release_list.push(item.async_obj);
-                    }
+                } else if !async_io.handoff_result_ref(item.async_id) {
+                    release_list.push(item.async_obj);
                 }
             }
             sock.read_q = keep_read;
@@ -1156,10 +1141,7 @@ impl SocketEngine {
                     {
                         clear_write_events = true;
                     }
-                    let completed_direct = async_io
-                        .get(item.async_id)
-                        .is_none_or(|op| op.direct_result);
-                    if completed_direct {
+                    if !async_io.handoff_result_ref(item.async_id) {
                         release_list.push(item.async_obj);
                     }
                 }
@@ -1296,6 +1278,9 @@ impl SocketEngine {
                         ev &= !(libc::POLLOUT as i32);
                     }
                 } else if !sock.wr_shutdown && (mask & AFD_POLL_WRITE) != 0 {
+                    ev |= libc::POLLOUT as i32;
+                }
+                if sock.connect_req.is_some() {
                     ev |= libc::POLLOUT as i32;
                 }
                 ev
@@ -1866,6 +1851,8 @@ impl SocketEngine {
         sync: &mut SyncEngine,
         select: &mut SelectEngine,
         completions: &mut CompletionEngine,
+        procs: &mut ProcessTable,
+        threads: &mut ThreadTable,
     ) -> Result<(), u32> {
         let (listener_fd_id, deferred, l_proto, l_type, l_family) = {
             let l = self.sockets.get(listener_id).ok_or(STATUS_INVALID_HANDLE)?;
@@ -1888,7 +1875,17 @@ impl SocketEngine {
             if let Some(removed) = store.release(def_obj)
                 && let ObjectKind::Socket(sid) = removed.kind
             {
-                let _ = self.close_socket(sid, fds, async_io, store, sync, select, completions);
+                let _ = self.close_socket(
+                    sid,
+                    fds,
+                    async_io,
+                    store,
+                    sync,
+                    select,
+                    completions,
+                    procs,
+                    threads,
+                );
             }
             dup
         } else {
@@ -1920,6 +1917,7 @@ impl SocketEngine {
             l.reported_events &= !AFD_POLL_ACCEPT;
         }
         self.reselect(listener_id, fds, async_io);
+        self.reselect(accept_id, fds, async_io);
         Ok(())
     }
 
@@ -1937,10 +1935,11 @@ impl SocketEngine {
         threads: &mut ThreadTable,
     ) -> Vec<WaitWakeup> {
         let Some(accept_id) = req.accept_sock else {
+            release_async_ref(req.async_obj, async_io, store, sync, select, completions);
             return Vec::new();
         };
         let Some(accept_fd_id) = self.sockets.get(accept_id).map(|s| s.fd_id) else {
-            return async_io.terminate_async(
+            let wakeups = async_io.terminate_async(
                 req.async_id,
                 STATUS_INVALID_HANDLE,
                 0,
@@ -1952,9 +1951,11 @@ impl SocketEngine {
                 procs,
                 threads,
             );
+            release_async_ref(req.async_obj, async_io, store, sync, select, completions);
+            return wakeups;
         };
         let Some(raw_fd) = fds.get_unix_fd(accept_fd_id) else {
-            return async_io.terminate_async(
+            let wakeups = async_io.terminate_async(
                 req.async_id,
                 STATUS_INVALID_HANDLE,
                 0,
@@ -1966,6 +1967,8 @@ impl SocketEngine {
                 procs,
                 threads,
             );
+            release_async_ref(req.async_obj, async_io, store, sync, select, completions);
+            return wakeups;
         };
 
         let mut out_data = vec![0u8; req.out_size];
@@ -2164,6 +2167,11 @@ impl SocketEngine {
         threads: &mut ThreadTable,
     ) -> Vec<WaitWakeup> {
         if let Some(accept_id) = req.accept_sock {
+            if let Some(a) = self.sockets.get_mut(accept_id)
+                && a.accept_pending_listener == Some((listener_id, req.async_id))
+            {
+                a.accept_pending_listener = None;
+            }
             if let Err(st) = self.accept_into_socket(
                 listener_id,
                 accept_id,
@@ -2173,6 +2181,8 @@ impl SocketEngine {
                 sync,
                 select,
                 completions,
+                procs,
+                threads,
             ) {
                 let wakeups = async_io.terminate_async(
                     req.async_id,
@@ -2245,6 +2255,8 @@ impl SocketEngine {
                         sync,
                         select,
                         completions,
+                        procs,
+                        threads,
                     );
                     let wakeups = async_io.terminate_async(
                         req.async_id,
@@ -2698,6 +2710,9 @@ impl SocketEngine {
                     procs,
                     threads,
                 ));
+                if !async_io.handoff_result_ref(item.async_id) {
+                    release_async_ref(item.async_obj, async_io, store, sync, select, completions);
+                }
             }
             revents &= !((libc::POLLIN | libc::POLLPRI) as i32);
         }
@@ -2721,22 +2736,27 @@ impl SocketEngine {
                     procs,
                     threads,
                 ));
+                if !async_io.handoff_result_ref(item.async_id) {
+                    release_async_ref(item.async_obj, async_io, store, sync, select, completions);
+                }
             }
             revents &= !(libc::POLLOUT as i32);
         }
 
         if (revents & (libc::POLLERR | libc::POLLHUP) as i32) != 0 {
             let err_status = sock_get_ntstatus(error);
-            let (reads, writes, accepts, accept_recv, connect_req) = match self.sockets.get_mut(sock_id) {
-                Some(s) => (
-                    std::mem::take(&mut s.read_q),
-                    std::mem::take(&mut s.write_q),
-                    std::mem::take(&mut s.accept_list),
-                    s.accept_recv_req.take(),
-                    s.connect_req.take(),
-                ),
-                None => (VecDeque::new(), VecDeque::new(), VecDeque::new(), None, None),
-            };
+            let (reads, writes, accepts, accept_recv, pending_listener, connect_req) =
+                match self.sockets.get_mut(sock_id) {
+                    Some(s) => (
+                        std::mem::take(&mut s.read_q),
+                        std::mem::take(&mut s.write_q),
+                        std::mem::take(&mut s.accept_list),
+                        s.accept_recv_req.take(),
+                        s.accept_pending_listener.take(),
+                        s.connect_req.take(),
+                    ),
+                    None => (VecDeque::new(), VecDeque::new(), VecDeque::new(), None, None, None),
+                };
             for item in reads {
                 wakeups.extend(async_io.terminate_async(
                     item.async_id,
@@ -2750,7 +2770,9 @@ impl SocketEngine {
                     procs,
                     threads,
                 ));
-                release_async_ref(item.async_obj, async_io, store, sync, select, completions);
+                if !async_io.handoff_result_ref(item.async_id) {
+                    release_async_ref(item.async_obj, async_io, store, sync, select, completions);
+                }
             }
             for item in writes {
                 wakeups.extend(async_io.terminate_async(
@@ -2765,9 +2787,17 @@ impl SocketEngine {
                     procs,
                     threads,
                 ));
-                release_async_ref(item.async_obj, async_io, store, sync, select, completions);
+                if !async_io.handoff_result_ref(item.async_id) {
+                    release_async_ref(item.async_obj, async_io, store, sync, select, completions);
+                }
             }
             for req in accepts {
+                if let Some(aid) = req.accept_sock
+                    && let Some(a) = self.sockets.get_mut(aid)
+                    && a.accept_pending_listener == Some((sock_id, req.async_id))
+                {
+                    a.accept_pending_listener = None;
+                }
                 wakeups.extend(async_io.terminate_async(
                     req.async_id,
                     err_status,
@@ -2781,6 +2811,27 @@ impl SocketEngine {
                     threads,
                 ));
                 release_async_ref(req.async_obj, async_io, store, sync, select, completions);
+            }
+            if let Some((lid, aid)) = pending_listener {
+                if let Some(l) = self.sockets.get_mut(lid)
+                    && let Some(pos) = l.accept_list.iter().position(|r| r.async_id == aid)
+                    && let Some(req) = l.accept_list.remove(pos)
+                {
+                    wakeups.extend(async_io.terminate_async(
+                        req.async_id,
+                        err_status,
+                        0,
+                        None,
+                        store,
+                        sync,
+                        select,
+                        completions,
+                        procs,
+                        threads,
+                    ));
+                    release_async_ref(req.async_obj, async_io, store, sync, select, completions);
+                }
+                self.reselect(lid, fds, async_io);
             }
             if let Some(req) = accept_recv {
                 wakeups.extend(async_io.terminate_async(
@@ -2815,13 +2866,14 @@ impl SocketEngine {
         }
 
         if self.sockets.get(sock_id).is_some_and(|s| s.reset) {
-            let (reads, writes, accept_recv) = match self.sockets.get_mut(sock_id) {
+            let (reads, writes, accept_recv, pending_listener) = match self.sockets.get_mut(sock_id) {
                 Some(s) => (
                     std::mem::take(&mut s.read_q),
                     std::mem::take(&mut s.write_q),
                     s.accept_recv_req.take(),
+                    s.accept_pending_listener.take(),
                 ),
-                None => (VecDeque::new(), VecDeque::new(), None),
+                None => (VecDeque::new(), VecDeque::new(), None, None),
             };
             for item in reads {
                 wakeups.extend(async_io.terminate_async(
@@ -2836,7 +2888,9 @@ impl SocketEngine {
                     procs,
                     threads,
                 ));
-                release_async_ref(item.async_obj, async_io, store, sync, select, completions);
+                if !async_io.handoff_result_ref(item.async_id) {
+                    release_async_ref(item.async_obj, async_io, store, sync, select, completions);
+                }
             }
             for item in writes {
                 wakeups.extend(async_io.terminate_async(
@@ -2851,7 +2905,30 @@ impl SocketEngine {
                     procs,
                     threads,
                 ));
-                release_async_ref(item.async_obj, async_io, store, sync, select, completions);
+                if !async_io.handoff_result_ref(item.async_id) {
+                    release_async_ref(item.async_obj, async_io, store, sync, select, completions);
+                }
+            }
+            if let Some((lid, aid)) = pending_listener {
+                if let Some(l) = self.sockets.get_mut(lid)
+                    && let Some(pos) = l.accept_list.iter().position(|r| r.async_id == aid)
+                    && let Some(req) = l.accept_list.remove(pos)
+                {
+                    wakeups.extend(async_io.terminate_async(
+                        req.async_id,
+                        STATUS_CONNECTION_RESET,
+                        0,
+                        None,
+                        store,
+                        sync,
+                        select,
+                        completions,
+                        procs,
+                        threads,
+                    ));
+                    release_async_ref(req.async_obj, async_io, store, sync, select, completions);
+                }
+                self.reselect(lid, fds, async_io);
             }
             if let Some(req) = accept_recv {
                 wakeups.extend(async_io.terminate_async(
@@ -2988,7 +3065,8 @@ impl SocketEngine {
             )
         };
         let options = fds.options(fd_id);
-        let timeout_ns = if !force_async && !nonblocking && fds.is_overlapped(fd_id) && rcvtimeo != 0 {
+        let blocking = !fds.is_overlapped(fd_id);
+        let timeout_ns = if !force_async && !nonblocking && !blocking && rcvtimeo != 0 {
             Some(clock_monotonic_ns().saturating_add((rcvtimeo as i64).saturating_mul(1_000_000)))
         } else {
             None
@@ -3013,6 +3091,11 @@ impl SocketEngine {
             status = STATUS_DEVICE_NOT_READY;
         }
 
+        // `server/async.c:369` resets the caller event on all outcomes, including immediate errors.
+        if let Some(ev) = event_obj {
+            let _ = sync.reset_event_object(store, ev);
+        }
+
         let bit = if oob { AFD_POLL_OOB } else { AFD_POLL_READ };
         if let Some(s) = self.sockets.get_mut(sock_id) {
             s.pending_events &= !bit;
@@ -3034,6 +3117,9 @@ impl SocketEngine {
                 timeout_ns,
             );
             async_io.set_async_pid(aid, cur_pid);
+            if let Some(op) = async_io.get_mut(aid) {
+                op.blocking = blocking;
+            }
             if let Some(ev) = event_obj {
                 async_io.set_async_event(aid, ev, store, sync);
             }
@@ -3041,23 +3127,31 @@ impl SocketEngine {
                 async_io.set_async_timeout(aid, timeout_ns, STATUS_IO_TIMEOUT);
             }
             let mut wakeups = Vec::new();
-            let wait_handle = if is_alerted {
-                let wh = procs
+            let wait_handle = if is_alerted || blocking {
+                let wh = match procs
                     .get_mut(cur_pid)
-                    .ok_or(STATUS_INVALID_HANDLE)?
-                    .handles
-                    .alloc(aobj, SYNCHRONIZE, 0)?;
+                    .ok_or(STATUS_INVALID_HANDLE)
+                    .and_then(|p| p.handles.alloc(aobj, SYNCHRONIZE, 0))
+                {
+                    Ok(h) => h,
+                    Err(st) => {
+                        release_async_ref(aobj, async_io, store, sync, select, completions);
+                        return Err(st);
+                    }
+                };
                 store.grab_for_handle(aobj);
                 async_io.set_async_wait_handle(aid, wh);
-                wakeups.extend(async_io.alert_for_direct_result(
-                    aid,
-                    store,
-                    sync,
-                    select,
-                    completions,
-                    procs,
-                    threads,
-                ));
+                if is_alerted {
+                    wakeups.extend(async_io.alert_for_direct_result(
+                        aid,
+                        store,
+                        sync,
+                        select,
+                        completions,
+                        procs,
+                        threads,
+                    ));
+                }
                 wh
             } else {
                 0
@@ -3186,7 +3280,8 @@ impl SocketEngine {
             )
         };
         let options = fds.options(fd_id);
-        let timeout_ns = if !force_async && !nonblocking && fds.is_overlapped(fd_id) && sndtimeo != 0 {
+        let blocking = !fds.is_overlapped(fd_id);
+        let timeout_ns = if !force_async && !nonblocking && !blocking && sndtimeo != 0 {
             Some(clock_monotonic_ns().saturating_add((sndtimeo as i64).saturating_mul(1_000_000)))
         } else {
             None
@@ -3206,6 +3301,11 @@ impl SocketEngine {
             status = STATUS_DEVICE_NOT_READY;
         }
 
+        // `server/async.c:369` resets the caller event on all outcomes, including immediate errors.
+        if let Some(ev) = event_obj {
+            let _ = sync.reset_event_object(store, ev);
+        }
+
         let (wait, wakeups) = if status == STATUS_PENDING || status == STATUS_ALERTED {
             let is_alerted = status == STATUS_ALERTED;
             let (aid, aobj) = async_io.create_async(
@@ -3223,6 +3323,7 @@ impl SocketEngine {
             async_io.set_async_pid(aid, cur_pid);
             if let Some(op) = async_io.get_mut(aid) {
                 op.is_system = is_system;
+                op.blocking = blocking;
             }
             if let Some(ev) = event_obj {
                 async_io.set_async_event(aid, ev, store, sync);
@@ -3231,23 +3332,31 @@ impl SocketEngine {
                 async_io.set_async_timeout(aid, timeout_ns, STATUS_IO_TIMEOUT);
             }
             let mut wakeups = Vec::new();
-            let wait_handle = if is_alerted {
-                let wh = procs
+            let wait_handle = if is_alerted || blocking {
+                let wh = match procs
                     .get_mut(cur_pid)
-                    .ok_or(STATUS_INVALID_HANDLE)?
-                    .handles
-                    .alloc(aobj, SYNCHRONIZE, 0)?;
+                    .ok_or(STATUS_INVALID_HANDLE)
+                    .and_then(|p| p.handles.alloc(aobj, SYNCHRONIZE, 0))
+                {
+                    Ok(h) => h,
+                    Err(st) => {
+                        release_async_ref(aobj, async_io, store, sync, select, completions);
+                        return Err(st);
+                    }
+                };
                 store.grab_for_handle(aobj);
                 async_io.set_async_wait_handle(aid, wh);
-                wakeups.extend(async_io.alert_for_direct_result(
-                    aid,
-                    store,
-                    sync,
-                    select,
-                    completions,
-                    procs,
-                    threads,
-                ));
+                if is_alerted {
+                    wakeups.extend(async_io.alert_for_direct_result(
+                        aid,
+                        store,
+                        sync,
+                        select,
+                        completions,
+                        procs,
+                        threads,
+                    ));
+                }
                 wh
             } else {
                 0
@@ -3633,7 +3742,17 @@ impl SocketEngine {
                             }
                             Err(st) => {
                                 let _ = store.release(accept_obj);
-                                let _ = self.close_socket(accept_id, fds, async_io, store, sync, select, completions);
+                                let _ = self.close_socket(
+                                    accept_id,
+                                    fds,
+                                    async_io,
+                                    store,
+                                    sync,
+                                    select,
+                                    completions,
+                                    procs,
+                                    threads,
+                                );
                                 return Err(st);
                             }
                         };
@@ -3689,7 +3808,9 @@ impl SocketEngine {
                 }
                 let access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | FILE_READ_DATA;
                 let (accept_id, _) = resolve_socket_handle(store, procs, threads, cur_tid, accept_handle, access)?;
-                if self.sockets.get(accept_id).is_some_and(|a| a.accept_recv_req.is_some()) {
+                if self.sockets.get(accept_id).is_some_and(|a| {
+                    a.accept_pending_listener.is_some() || a.accept_recv_req.is_some()
+                }) {
                     return Err(STATUS_INVALID_PARAMETER);
                 }
                 let Some(aid) = async_id else {
@@ -3707,7 +3828,7 @@ impl SocketEngine {
                     out_size: max_reply,
                 };
                 if let Some(a) = self.sockets.get_mut(accept_id) {
-                    a.accept_recv_req = Some(req.clone());
+                    a.accept_pending_listener = Some((sock_id, aid));
                     a.wparam = accept_handle;
                 }
                 if let Some(s) = self.sockets.get_mut(sock_id) {
@@ -4139,6 +4260,9 @@ impl SocketEngine {
                 }
 
                 let wsaddr = &in_buf[4..in_size];
+                if (family == WS_AF_UNIX) != (sa_family == WS_AF_UNIX) {
+                    return Err(STATUS_INVALID_ADDRESS);
+                }
                 let (unix_storage, unix_len) = if family == WS_AF_UNIX {
                     let mut sun: libc::sockaddr_un = unsafe { std::mem::zeroed() };
                     sun.sun_family = libc::AF_UNIX as libc::sa_family_t;
@@ -4307,6 +4431,9 @@ impl SocketEngine {
                 }
                 let handle = read_u32_ne(in_buf, 0);
                 let (def_id, def_obj) = resolve_socket_handle(store, procs, threads, cur_tid, handle, 0)?;
+                if def_id == sock_id {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
                 store.grab(def_obj);
                 let old = self
                     .sockets
@@ -4318,7 +4445,17 @@ impl SocketEngine {
                     && let Some(removed) = store.release(old_obj)
                     && matches!(removed.kind, ObjectKind::Socket(_))
                 {
-                    let _ = self.close_socket(old_id, fds, async_io, store, sync, select, completions);
+                    let _ = self.close_socket(
+                        old_id,
+                        fds,
+                        async_io,
+                        store,
+                        sync,
+                        select,
+                        completions,
+                        procs,
+                        threads,
+                    );
                 }
                 Ok((STATUS_SUCCESS, Vec::new(), Vec::new()))
             }
@@ -4732,7 +4869,7 @@ impl SocketEngine {
                                 events: ev as i16,
                                 revents: 0,
                             };
-                            if unsafe { libc::poll(&mut pfd, 1, 0) } >= 0 && pfd.revents != 0 {
+                            if unsafe { libc::poll(&mut pfd, 1, 0) } >= 0 {
                                 wakeups.extend(self.on_poll_event(
                                     target_id,
                                     pfd.revents as i32,
@@ -4785,7 +4922,12 @@ impl SocketEngine {
                     for tid in target_ids {
                         self.reselect(tid, fds, async_io);
                     }
-                    Ok((STATUS_SUCCESS, out, wakeups))
+                    // Avoid dual completion when caller supplied an async request (`sock.c:3975`).
+                    if async_id.is_some() {
+                        Ok((STATUS_PENDING, Vec::new(), wakeups))
+                    } else {
+                        Ok((STATUS_SUCCESS, out, wakeups))
+                    }
                 } else {
                     if let Some(req) = self.poll_reqs.get_mut(req_id) {
                         req.pending = true;
@@ -4836,6 +4978,7 @@ impl SocketEngine {
             );
             wakeups.extend(w);
         }
+        let mut reselect_listeners = Vec::new();
         if let Some(s) = self.sockets.get_mut(sock_id) {
             let mut release_objs = Vec::new();
             s.read_q.retain(|q| {
@@ -4854,14 +4997,24 @@ impl SocketEngine {
                     true
                 }
             });
+            let mut cleared_accept_socks = Vec::new();
             s.accept_list.retain(|r| {
                 if r.async_id == async_id {
+                    if let Some(aid) = r.accept_sock {
+                        cleared_accept_socks.push(aid);
+                    }
                     release_objs.push(r.async_obj);
                     false
                 } else {
                     true
                 }
             });
+            if let Some((lid, aid)) = s.accept_pending_listener
+                && aid == async_id
+            {
+                s.accept_pending_listener = None;
+                reselect_listeners.push(lid);
+            }
             if s.accept_recv_req.as_ref().is_some_and(|r| r.async_id == async_id)
                 && let Some(r) = s.accept_recv_req.take()
             {
@@ -4871,6 +5024,24 @@ impl SocketEngine {
                 && let Some(r) = s.connect_req.take()
             {
                 release_objs.push(r.async_obj);
+            }
+            for aid in cleared_accept_socks {
+                if let Some(a) = self.sockets.get_mut(aid)
+                    && a.accept_pending_listener == Some((sock_id, async_id))
+                {
+                    a.accept_pending_listener = None;
+                }
+            }
+            for lid in reselect_listeners {
+                if let Some(l) = self.sockets.get_mut(lid)
+                    && let Some(pos) = l.accept_list.iter().position(|r| r.async_id == async_id)
+                    && let Some(r) = l.accept_list.remove(pos)
+                {
+                    release_objs.push(r.async_obj);
+                }
+            }
+            if let Some(op) = async_io.get_mut(async_id) {
+                op.canceled = true;
             }
             wakeups.extend(async_io.terminate_async(
                 async_id,
@@ -4891,12 +5062,14 @@ impl SocketEngine {
         wakeups
     }
 
-    /// Signals `AFD_POLL_CLOSE` on pending `IOCTL_AFD_POLL` requests when the last
-    /// handle to `sock_id` is closing (`sock.c:1671-1710`).
+    /// Signals `AFD_POLL_CLOSE` on pending `IOCTL_AFD_POLL` requests and cancels
+    /// pending accept/connect asyncs when the last handle to `sock_id` closes
+    /// (`sock.c:1671-1710`).
     #[allow(clippy::too_many_arguments)]
     pub fn on_last_handle_close(
         &mut self,
         sock_id: SocketId,
+        fds: &mut FdCore,
         async_io: &mut AsyncEngine,
         store: &mut ObjectStore,
         sync: &mut SyncEngine,
@@ -4906,6 +5079,100 @@ impl SocketEngine {
         threads: &mut ThreadTable,
     ) -> Vec<WaitWakeup> {
         let mut wakeups = Vec::new();
+        let (accept_recv, accepts, pending_listener, connect_req) = match self.sockets.get_mut(sock_id) {
+            Some(s) => (
+                s.accept_recv_req.take(),
+                std::mem::take(&mut s.accept_list),
+                s.accept_pending_listener.take(),
+                s.connect_req.take(),
+            ),
+            None => (None, VecDeque::new(), None, None),
+        };
+        if let Some(req) = accept_recv {
+            if let Some(op) = async_io.get_mut(req.async_id) {
+                op.canceled = true;
+            }
+            wakeups.extend(async_io.terminate_async(
+                req.async_id,
+                STATUS_CANCELLED,
+                0,
+                None,
+                store,
+                sync,
+                select,
+                completions,
+                procs,
+                threads,
+            ));
+            release_async_ref(req.async_obj, async_io, store, sync, select, completions);
+        }
+        for req in accepts {
+            if let Some(aid) = req.accept_sock
+                && let Some(a) = self.sockets.get_mut(aid)
+                && a.accept_pending_listener == Some((sock_id, req.async_id))
+            {
+                a.accept_pending_listener = None;
+            }
+            if let Some(op) = async_io.get_mut(req.async_id) {
+                op.canceled = true;
+            }
+            wakeups.extend(async_io.terminate_async(
+                req.async_id,
+                STATUS_CANCELLED,
+                0,
+                None,
+                store,
+                sync,
+                select,
+                completions,
+                procs,
+                threads,
+            ));
+            release_async_ref(req.async_obj, async_io, store, sync, select, completions);
+        }
+        if let Some((lid, aid)) = pending_listener {
+            if let Some(l) = self.sockets.get_mut(lid)
+                && let Some(pos) = l.accept_list.iter().position(|r| r.async_id == aid)
+                && let Some(req) = l.accept_list.remove(pos)
+            {
+                if let Some(op) = async_io.get_mut(req.async_id) {
+                    op.canceled = true;
+                }
+                wakeups.extend(async_io.terminate_async(
+                    req.async_id,
+                    STATUS_CANCELLED,
+                    0,
+                    None,
+                    store,
+                    sync,
+                    select,
+                    completions,
+                    procs,
+                    threads,
+                ));
+                release_async_ref(req.async_obj, async_io, store, sync, select, completions);
+            }
+            self.reselect(lid, fds, async_io);
+        }
+        if let Some(req) = connect_req {
+            if let Some(op) = async_io.get_mut(req.async_id) {
+                op.canceled = true;
+            }
+            wakeups.extend(async_io.terminate_async(
+                req.async_id,
+                STATUS_CANCELLED,
+                0,
+                None,
+                store,
+                sync,
+                select,
+                completions,
+                procs,
+                threads,
+            ));
+            release_async_ref(req.async_obj, async_io, store, sync, select, completions);
+        }
+
         let mut to_complete = Vec::new();
         for &req_id in &self.poll_order {
             let Some(req) = self.poll_reqs.get_mut(req_id) else {
@@ -4940,8 +5207,9 @@ impl SocketEngine {
         wakeups
     }
 
-    /// Destroys `sock_id`, cancels queued async requests, releases bound address
-    /// entries, drops event/deferred refs, and closes its `FdCore` entry.
+    /// Destroys `sock_id`, terminates any remaining queued async requests with
+    /// `STATUS_CANCELLED`, clears accept back-pointers, releases bound address entries,
+    /// drops event/deferred refs, and closes its `FdCore` entry.
     #[allow(clippy::too_many_arguments)]
     pub fn close_socket(
         &mut self,
@@ -4952,12 +5220,15 @@ impl SocketEngine {
         sync: &mut SyncEngine,
         select: &mut SelectEngine,
         completions: &mut CompletionEngine,
+        procs: &mut ProcessTable,
+        threads: &mut ThreadTable,
     ) -> Vec<WaitWakeup> {
         self.release_bound_addrs(sock_id);
         let Some(sock) = self.sockets.remove(sock_id) else {
             return Vec::new();
         };
 
+        let mut wakeups = Vec::new();
         let stale_polls: Vec<PollReqId> = self
             .poll_order
             .iter()
@@ -4969,45 +5240,158 @@ impl SocketEngine {
             })
             .collect();
         for pid in stale_polls {
-            self.poll_order.retain(|&id| id != pid);
-            if let Some(req) = self.poll_reqs.remove(pid) {
-                for entry in &req.sockets {
-                    if let Some(other) = self.sockets.get_mut(entry.sock_id)
-                        && other.main_poll == Some(pid)
-                    {
-                        other.main_poll = None;
-                    }
-                }
-                if let Some(aobj) = req.async_obj {
-                    release_async_ref(aobj, async_io, store, sync, select, completions);
-                }
-            }
+            let (_, w) = self.complete_poll_req(
+                pid,
+                STATUS_CANCELLED,
+                async_io,
+                store,
+                sync,
+                select,
+                completions,
+                procs,
+                threads,
+            );
+            wakeups.extend(w);
         }
 
         for item in sock.read_q {
+            if let Some(op) = async_io.get_mut(item.async_id) {
+                op.canceled = true;
+            }
+            wakeups.extend(async_io.terminate_async(
+                item.async_id,
+                STATUS_CANCELLED,
+                0,
+                None,
+                store,
+                sync,
+                select,
+                completions,
+                procs,
+                threads,
+            ));
             release_async_ref(item.async_obj, async_io, store, sync, select, completions);
         }
         for item in sock.write_q {
+            if let Some(op) = async_io.get_mut(item.async_id) {
+                op.canceled = true;
+            }
+            wakeups.extend(async_io.terminate_async(
+                item.async_id,
+                STATUS_CANCELLED,
+                0,
+                None,
+                store,
+                sync,
+                select,
+                completions,
+                procs,
+                threads,
+            ));
             release_async_ref(item.async_obj, async_io, store, sync, select, completions);
         }
         for req in sock.accept_list {
+            if let Some(aid) = req.accept_sock
+                && let Some(a) = self.sockets.get_mut(aid)
+                && a.accept_pending_listener == Some((sock_id, req.async_id))
+            {
+                a.accept_pending_listener = None;
+            }
+            if let Some(op) = async_io.get_mut(req.async_id) {
+                op.canceled = true;
+            }
+            wakeups.extend(async_io.terminate_async(
+                req.async_id,
+                STATUS_CANCELLED,
+                0,
+                None,
+                store,
+                sync,
+                select,
+                completions,
+                procs,
+                threads,
+            ));
             release_async_ref(req.async_obj, async_io, store, sync, select, completions);
         }
+        if let Some((lid, aid)) = sock.accept_pending_listener {
+            if let Some(l) = self.sockets.get_mut(lid)
+                && let Some(pos) = l.accept_list.iter().position(|r| r.async_id == aid)
+                && let Some(req) = l.accept_list.remove(pos)
+            {
+                if let Some(op) = async_io.get_mut(req.async_id) {
+                    op.canceled = true;
+                }
+                wakeups.extend(async_io.terminate_async(
+                    req.async_id,
+                    STATUS_CANCELLED,
+                    0,
+                    None,
+                    store,
+                    sync,
+                    select,
+                    completions,
+                    procs,
+                    threads,
+                ));
+                release_async_ref(req.async_obj, async_io, store, sync, select, completions);
+            }
+            self.reselect(lid, fds, async_io);
+        }
         if let Some(req) = sock.accept_recv_req {
+            if let Some(op) = async_io.get_mut(req.async_id) {
+                op.canceled = true;
+            }
+            wakeups.extend(async_io.terminate_async(
+                req.async_id,
+                STATUS_CANCELLED,
+                0,
+                None,
+                store,
+                sync,
+                select,
+                completions,
+                procs,
+                threads,
+            ));
             release_async_ref(req.async_obj, async_io, store, sync, select, completions);
         }
         if let Some(req) = sock.connect_req {
+            if let Some(op) = async_io.get_mut(req.async_id) {
+                op.canceled = true;
+            }
+            wakeups.extend(async_io.terminate_async(
+                req.async_id,
+                STATUS_CANCELLED,
+                0,
+                None,
+                store,
+                sync,
+                select,
+                completions,
+                procs,
+                threads,
+            ));
             release_async_ref(req.async_obj, async_io, store, sync, select, completions);
         }
         if let Some(ev) = sock.event {
             release_event_ref(ev, store, sync);
         }
-        let mut wakeups = Vec::new();
         if let Some((def_id, def_obj)) = sock.deferred
             && let Some(removed) = store.release(def_obj)
             && matches!(removed.kind, ObjectKind::Socket(_))
         {
-            wakeups.extend(self.close_socket(def_id, fds, async_io, store, sync, select, completions));
+            wakeups.extend(self.close_socket(
+                def_id,
+                fds,
+                async_io,
+                store,
+                sync,
+                select,
+                completions,
+                procs,
+                threads,
+            ));
         }
         wakeups.extend(fds.close_fd(sock.fd_id, None, store, sync, select, completions));
         wakeups
@@ -5071,10 +5455,14 @@ mod tests {
         }
 
         fn open_socket_handle(&mut self) -> (u32, SocketId) {
+            self.open_socket_handle_with_opts(FILE_SYNCHRONOUS_IO_NONALERT)
+        }
+
+        fn open_socket_handle_with_opts(&mut self, options: u32) -> (u32, SocketId) {
             let obj = self
                 .socks
                 .open_socket_endpoint(
-                    FILE_SYNCHRONOUS_IO_NONALERT,
+                    options,
                     &mut self.fds,
                     &mut self.store,
                     &mut self.sync,
@@ -5171,6 +5559,8 @@ mod tests {
                     &mut self.sync,
                     &mut self.select,
                     &mut self.completions,
+                    &mut self.procs,
+                    &mut self.threads,
                 );
             }
         }
@@ -5466,7 +5856,7 @@ mod tests {
         assert_eq!(recv_busy.__header.error, STATUS_DEVICE_NOT_READY);
         assert_eq!(recv_busy.wait, 0);
 
-        // Blocking client socket recv_socket returns STATUS_PENDING with wait == 0.
+        // Blocking client socket recv_socket returns STATUS_PENDING with a SYNCHRONIZE wait handle.
         let (recv_pending, _) = env
             .socks
             .handle_recv_socket(
@@ -5488,7 +5878,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(recv_pending.__header.error, STATUS_PENDING);
-        assert_eq!(recv_pending.wait, 0);
+        assert_ne!(recv_pending.wait, 0);
 
         // Send bytes from client to accepted server socket; on_poll_event wakes read_q,
         // and subsequent IOCTL_AFD_POLL reports AFD_POLL_READ.
@@ -5916,5 +6306,679 @@ mod tests {
         env.close_handle_and_socket(uh6);
         env.close_handle_and_socket(uh4);
         env.close_handle_and_socket(th);
+    }
+
+    fn setup_tcp_pair(env: &mut TestEnv, opts: u32) -> (u32, SocketId, u32, SocketId, u32, SocketId, u16) {
+        let (lh, lsid) = env.open_socket_handle_with_opts(opts);
+        let (ch, csid) = env.open_socket_handle_with_opts(opts);
+        let tcp4 = make_create_params(WS_AF_INET, WS_SOCK_STREAM, WS_IPPROTO_TCP);
+        assert_eq!(env.ioctl(lsid, IOCTL_AFD_WINE_CREATE, &tcp4, 0, None).unwrap().0, STATUS_SUCCESS);
+        assert_eq!(env.ioctl(csid, IOCTL_AFD_WINE_CREATE, &tcp4, 0, None).unwrap().0, STATUS_SUCCESS);
+
+        let loop_any = make_sockaddr_in([127, 0, 0, 1], 0);
+        let (bind_in, bind_out) = make_bind_input(&loop_any);
+        let (_, bound, _) = env.ioctl(lsid, IOCTL_AFD_BIND, &bind_in, bind_out, None).unwrap();
+        let port = u16::from_be_bytes([bound[2], bound[3]]);
+        let mut lparams = [0u8; 12];
+        lparams[4..8].copy_from_slice(&8i32.to_ne_bytes());
+        assert_eq!(env.ioctl(lsid, IOCTL_AFD_LISTEN, &lparams, 0, None).unwrap().0, STATUS_SUCCESS);
+
+        let target = make_sockaddr_in([127, 0, 0, 1], port);
+        let conn_in = make_connect_input(&target, true);
+        let (cst, _, _) = env.ioctl(csid, IOCTL_AFD_WINE_CONNECT, &conn_in, 0, None).unwrap();
+        if cst == STATUS_PENDING {
+            let mut pfd = libc::pollfd {
+                fd: env.fds.get_unix_fd(env.socks.sock_fd_id(csid).unwrap()).unwrap(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            assert!(unsafe { libc::poll(&mut pfd, 1, 1000) } > 0);
+            let _ = env.socks.on_poll_event(
+                csid,
+                pfd.revents as i32,
+                &mut env.fds,
+                &mut env.async_io,
+                &mut env.store,
+                &mut env.sync,
+                &mut env.select,
+                &mut env.completions,
+                &mut env.procs,
+                &mut env.threads,
+            );
+        }
+
+        let mut lpfd = libc::pollfd {
+            fd: env.fds.get_unix_fd(env.socks.sock_fd_id(lsid).unwrap()).unwrap(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert!(unsafe { libc::poll(&mut lpfd, 1, 1000) } > 0);
+        let (_, abytes, _) = env.ioctl(lsid, IOCTL_AFD_WINE_ACCEPT, &[], 4, None).unwrap();
+        let ah = read_u32_ne(&abytes, 0);
+        let aobj = env.procs.get(env.pid).unwrap().handles.get(ah).unwrap().obj;
+        let asid = sock_id_from_obj(&env.store, aobj).unwrap();
+        (lh, lsid, ch, csid, ah, asid, port)
+    }
+
+    #[test]
+    fn fix_r1_async_obj_zero_leak_on_poll_get_result_cancel_and_pollerr() {
+        let mut env = TestEnv::new();
+        let (lh, _lsid, ch, csid, ah, asid, _port) = setup_tcp_pair(&mut env, 0);
+
+        // Case A: recv_socket STATUS_PENDING -> POLLIN wake -> get_async_result_with_cleanup releases all refs.
+        let mut ad = make_async_data(ah, 0, 0);
+        ad.user = 0x1111;
+        let (rr, _) = env
+            .socks
+            .handle_recv_socket(
+                env.tid,
+                &RecvSocketRequest {
+                    oob: 0,
+                    r#async: ad,
+                    force_async: 0,
+                    ..Default::default()
+                },
+                &mut env.fds,
+                &mut env.async_io,
+                &mut env.store,
+                &mut env.sync,
+                &mut env.select,
+                &mut env.completions,
+                &mut env.procs,
+                &mut env.threads,
+            )
+            .unwrap();
+        assert_eq!(rr.__header.error, STATUS_PENDING);
+        assert_eq!(rr.wait, 0);
+        let (recv_aobj, recv_iosb_obj) = {
+            let item = env.socks.sockets.get(asid).unwrap().read_q.front().unwrap();
+            let op = env.async_io.get(item.async_id).unwrap();
+            (item.async_obj, op.iosb_obj)
+        };
+        let cfd = env.fds.get_unix_fd(env.socks.sock_fd_id(csid).unwrap()).unwrap();
+        assert_eq!(unsafe { libc::send(cfd, b"x".as_ptr() as *const libc::c_void, 1, 0) }, 1);
+        let _ = env.socks.on_poll_event(
+            asid,
+            libc::POLLIN as i32,
+            &mut env.fds,
+            &mut env.async_io,
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.completions,
+            &mut env.procs,
+            &mut env.threads,
+        );
+        // IOSB must still exist before get_async_result consumes it.
+        assert!(env.store.get(recv_aobj).is_some());
+        assert!(env.store.get(recv_iosb_obj).is_some());
+        let (st, _, _) = env
+            .async_io
+            .handle_get_async_result_with_cleanup(
+                env.tid,
+                0x1111,
+                0,
+                &mut env.store,
+                &mut env.sync,
+                &mut env.select,
+                &mut env.completions,
+            )
+            .unwrap();
+        assert_eq!(st, STATUS_ALERTED);
+        assert!(env.store.get(recv_aobj).is_none());
+        assert!(env.store.get(recv_iosb_obj).is_none());
+
+        // Drain the byte sent above so subsequent recv_socket sees an empty socket buffer.
+        let afd = env.fds.get_unix_fd(env.socks.sock_fd_id(asid).unwrap()).unwrap();
+        let mut drain_buf = [0u8; 4];
+        assert_eq!(unsafe { libc::recv(afd, drain_buf.as_mut_ptr() as *mut libc::c_void, 4, 0) }, 1);
+
+        // Case B: send_socket ALERTED -> set_async_direct_result(STATUS_PENDING) -> POLLOUT wake
+        // -> get_async_result_with_cleanup releases all refs.
+        let mut sad = make_async_data(ch, 0, 0);
+        sad.user = 0x1112;
+        let (sr, _) = env
+            .socks
+            .handle_send_socket(
+                env.tid,
+                &SendSocketRequest {
+                    flags: SERVER_SOCKET_IO_FORCE_ASYNC,
+                    r#async: sad,
+                    ..Default::default()
+                },
+                &mut env.fds,
+                &mut env.async_io,
+                &mut env.store,
+                &mut env.sync,
+                &mut env.select,
+                &mut env.completions,
+                &mut env.procs,
+                &mut env.threads,
+            )
+            .unwrap();
+        assert_eq!(sr.__header.error, STATUS_ALERTED);
+        let (_, _, _) = env
+            .async_io
+            .handle_set_async_direct_result_with_fd(
+                env.tid,
+                &crate::protocol::SetAsyncDirectResultRequest {
+                    handle: sr.wait,
+                    status: STATUS_PENDING,
+                    information: 0,
+                    mark_pending: 0,
+                    ..Default::default()
+                },
+                &mut env.store,
+                &mut env.sync,
+                &mut env.select,
+                &mut env.completions,
+                &mut env.procs,
+                &mut env.threads,
+            )
+            .unwrap();
+        let (send_aobj, send_iosb_obj) = {
+            let item = env.socks.sockets.get(csid).unwrap().write_q.front().unwrap();
+            let op = env.async_io.get(item.async_id).unwrap();
+            (item.async_obj, op.iosb_obj)
+        };
+        let _ = env.socks.on_poll_event(
+            csid,
+            libc::POLLOUT as i32,
+            &mut env.fds,
+            &mut env.async_io,
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.completions,
+            &mut env.procs,
+            &mut env.threads,
+        );
+        let (sst, _, _) = env
+            .async_io
+            .handle_get_async_result_with_cleanup(
+                env.tid,
+                0x1112,
+                0,
+                &mut env.store,
+                &mut env.sync,
+                &mut env.select,
+                &mut env.completions,
+            )
+            .unwrap();
+        assert_eq!(sst, STATUS_ALERTED);
+        assert!(env.store.get(send_aobj).is_none());
+        assert!(env.store.get(send_iosb_obj).is_none());
+
+        // Case C: cancel_async releases async_obj and iosb_obj immediately.
+        let mut cad = make_async_data(ah, 0, 0);
+        cad.user = 0x3333;
+        let (cr, _) = env
+            .socks
+            .handle_recv_socket(
+                env.tid,
+                &RecvSocketRequest {
+                    oob: 0,
+                    r#async: cad,
+                    force_async: SERVER_SOCKET_IO_FORCE_ASYNC as i32,
+                    ..Default::default()
+                },
+                &mut env.fds,
+                &mut env.async_io,
+                &mut env.store,
+                &mut env.sync,
+                &mut env.select,
+                &mut env.completions,
+                &mut env.procs,
+                &mut env.threads,
+            )
+            .unwrap();
+        assert_eq!(cr.__header.error, STATUS_PENDING);
+        let (can_aid, can_aobj, can_iosb_obj) = {
+            let item = env.socks.sockets.get(asid).unwrap().read_q.front().unwrap();
+            let op = env.async_io.get(item.async_id).unwrap();
+            (item.async_id, item.async_obj, op.iosb_obj)
+        };
+        let _ = env.socks.cancel_async(
+            asid,
+            can_aid,
+            &mut env.async_io,
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.completions,
+            &mut env.procs,
+            &mut env.threads,
+        );
+        assert!(env.store.get(can_aobj).is_none());
+        assert!(env.store.get(can_iosb_obj).is_none());
+
+        // Case D: POLLERR preserves IOSB for get_async_result_with_cleanup, then releases cleanly.
+        let mut ead = make_async_data(ah, 0, 0);
+        ead.user = 0x2222;
+        let (er, _) = env
+            .socks
+            .handle_recv_socket(
+                env.tid,
+                &RecvSocketRequest {
+                    oob: 0,
+                    r#async: ead,
+                    force_async: SERVER_SOCKET_IO_FORCE_ASYNC as i32,
+                    ..Default::default()
+                },
+                &mut env.fds,
+                &mut env.async_io,
+                &mut env.store,
+                &mut env.sync,
+                &mut env.select,
+                &mut env.completions,
+                &mut env.procs,
+                &mut env.threads,
+            )
+            .unwrap();
+        assert_eq!(er.__header.error, STATUS_PENDING);
+        let (err_aobj, err_iosb_obj) = {
+            let item = env.socks.sockets.get(asid).unwrap().read_q.front().unwrap();
+            let op = env.async_io.get(item.async_id).unwrap();
+            (item.async_obj, op.iosb_obj)
+        };
+        let _ = env.socks.on_poll_event(
+            asid,
+            libc::POLLERR as i32,
+            &mut env.fds,
+            &mut env.async_io,
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.completions,
+            &mut env.procs,
+            &mut env.threads,
+        );
+        assert!(env.store.get(err_aobj).is_some());
+        assert!(env.store.get(err_iosb_obj).is_some());
+        let _ = env
+            .async_io
+            .handle_get_async_result_with_cleanup(
+                env.tid,
+                0x2222,
+                0,
+                &mut env.store,
+                &mut env.sync,
+                &mut env.select,
+                &mut env.completions,
+            )
+            .unwrap();
+        assert!(env.store.get(err_aobj).is_none());
+        assert!(env.store.get(err_iosb_obj).is_none());
+
+        env.close_handle_and_socket(ah);
+        env.close_handle_and_socket(ch);
+        env.close_handle_and_socket(lh);
+    }
+
+    #[test]
+    fn fix_r1_accept_into_zero_recv_len_no_dangling_req_or_double_release() {
+        let mut env = TestEnv::new();
+        let (lh, lsid) = env.open_socket_handle_with_opts(0);
+        let (ch, csid) = env.open_socket_handle_with_opts(0);
+        let (th, tsid) = env.open_socket_handle_with_opts(0);
+        let (th_cancel, tsid_cancel) = env.open_socket_handle_with_opts(0);
+        let tcp4 = make_create_params(WS_AF_INET, WS_SOCK_STREAM, WS_IPPROTO_TCP);
+        assert_eq!(env.ioctl(lsid, IOCTL_AFD_WINE_CREATE, &tcp4, 0, None).unwrap().0, STATUS_SUCCESS);
+        assert_eq!(env.ioctl(csid, IOCTL_AFD_WINE_CREATE, &tcp4, 0, None).unwrap().0, STATUS_SUCCESS);
+        assert_eq!(env.ioctl(tsid, IOCTL_AFD_WINE_CREATE, &tcp4, 0, None).unwrap().0, STATUS_SUCCESS);
+        assert_eq!(env.ioctl(tsid_cancel, IOCTL_AFD_WINE_CREATE, &tcp4, 0, None).unwrap().0, STATUS_SUCCESS);
+
+        let loop_any = make_sockaddr_in([127, 0, 0, 1], 0);
+        let (bind_in, bind_out) = make_bind_input(&loop_any);
+        let (_, bound, _) = env.ioctl(lsid, IOCTL_AFD_BIND, &bind_in, bind_out, None).unwrap();
+        let port = u16::from_be_bytes([bound[2], bound[3]]);
+        let mut lparams = [0u8; 12];
+        lparams[4..8].copy_from_slice(&8i32.to_ne_bytes());
+        assert_eq!(env.ioctl(lsid, IOCTL_AFD_LISTEN, &lparams, 0, None).unwrap().0, STATUS_SUCCESS);
+
+        // Queue AcceptEx with recv_len == 0, local_len == 20, remote_len == 20.
+        let mut acc_in = [0u8; 12];
+        acc_in[0..4].copy_from_slice(&th.to_ne_bytes());
+        acc_in[4..8].copy_from_slice(&0u32.to_ne_bytes());
+        acc_in[8..12].copy_from_slice(&20u32.to_ne_bytes());
+        let acc_aid = env.new_async(lsid, AsyncQueueType::Read);
+        assert_eq!(
+            env.ioctl(lsid, IOCTL_AFD_WINE_ACCEPT_INTO, &acc_in, 40, Some(acc_aid))
+                .unwrap()
+                .0,
+            STATUS_PENDING
+        );
+        assert!(env.socks.sockets.get(tsid).unwrap().accept_recv_req.is_none());
+        assert!(env.socks.sockets.get(tsid).unwrap().accept_pending_listener.is_some());
+
+        let target = make_sockaddr_in([127, 0, 0, 1], port);
+        let conn_in = make_connect_input(&target, true);
+        let _ = env.ioctl(csid, IOCTL_AFD_WINE_CONNECT, &conn_in, 0, None);
+        let mut lpfd = libc::pollfd {
+            fd: env.fds.get_unix_fd(env.socks.sock_fd_id(lsid).unwrap()).unwrap(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert!(unsafe { libc::poll(&mut lpfd, 1, 1000) } > 0);
+        let _ = env.socks.on_poll_event(
+            lsid,
+            lpfd.revents as i32,
+            &mut env.fds,
+            &mut env.async_io,
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.completions,
+            &mut env.procs,
+            &mut env.threads,
+        );
+        let op = env.async_io.get(acc_aid).unwrap();
+        let iosb = env.async_io.get_iosb(op.iosb_id).unwrap();
+        assert_eq!(iosb.status, STATUS_SUCCESS);
+        assert_eq!(iosb.result, 0);
+        assert!(env.socks.sockets.get(tsid).unwrap().accept_recv_req.is_none());
+        assert!(env.socks.sockets.get(tsid).unwrap().accept_pending_listener.is_none());
+
+        // Subsequent POLLIN must NOT steal stream data or double-release async_obj.
+        let cfd = env.fds.get_unix_fd(env.socks.sock_fd_id(csid).unwrap()).unwrap();
+        assert_eq!(unsafe { libc::send(cfd, b"XYZ".as_ptr() as *const libc::c_void, 3, 0) }, 3);
+        let tfd = env.fds.get_unix_fd(env.socks.sock_fd_id(tsid).unwrap()).unwrap();
+        let mut tpfd = libc::pollfd { fd: tfd, events: libc::POLLIN, revents: 0 };
+        assert!(unsafe { libc::poll(&mut tpfd, 1, 1000) } > 0);
+        let _ = env.socks.on_poll_event(
+            tsid,
+            libc::POLLIN as i32,
+            &mut env.fds,
+            &mut env.async_io,
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.completions,
+            &mut env.procs,
+            &mut env.threads,
+        );
+        let mut peek = [0u8; 3];
+        let n = unsafe { libc::recv(tfd, peek.as_mut_ptr() as *mut libc::c_void, 3, libc::MSG_PEEK) };
+        assert_eq!(n, 3);
+        assert_eq!(&peek, b"XYZ");
+
+        // Closing accept_sock while Phase 1 pending cancels listener's accept_list entry.
+        let mut acc_in2 = [0u8; 12];
+        acc_in2[0..4].copy_from_slice(&th_cancel.to_ne_bytes());
+        acc_in2[8..12].copy_from_slice(&20u32.to_ne_bytes());
+        let acc_aid2 = env.new_async(lsid, AsyncQueueType::Read);
+        assert_eq!(
+            env.ioctl(lsid, IOCTL_AFD_WINE_ACCEPT_INTO, &acc_in2, 40, Some(acc_aid2))
+                .unwrap()
+                .0,
+            STATUS_PENDING
+        );
+        env.close_handle_and_socket(th_cancel);
+        assert!(env.socks.sockets.get(lsid).unwrap().accept_list.is_empty());
+        let op2 = env.async_io.get(acc_aid2).unwrap();
+        assert_eq!(env.async_io.get_iosb(op2.iosb_id).unwrap().status, STATUS_CANCELLED);
+
+        env.close_handle_and_socket(th);
+        env.close_handle_and_socket(ch);
+        env.close_handle_and_socket(lh);
+    }
+
+    #[test]
+    fn fix_r1_blocking_wait_handle_and_event_reset_on_immediate_error() {
+        let mut env = TestEnv::new();
+        let (bh, bsid) = env.open_socket_handle_with_opts(FILE_SYNCHRONOUS_IO_NONALERT);
+        let (oh, osid) = env.open_socket_handle_with_opts(0);
+        let tcp4 = make_create_params(WS_AF_INET, WS_SOCK_STREAM, WS_IPPROTO_TCP);
+        assert_eq!(env.ioctl(bsid, IOCTL_AFD_WINE_CREATE, &tcp4, 0, None).unwrap().0, STATUS_SUCCESS);
+        assert_eq!(env.ioctl(osid, IOCTL_AFD_WINE_CREATE, &tcp4, 0, None).unwrap().0, STATUS_SUCCESS);
+
+        // Blocking socket STATUS_PENDING returns a non-zero SYNCHRONIZE wait handle.
+        let (br, _) = env
+            .socks
+            .handle_recv_socket(
+                env.tid,
+                &RecvSocketRequest {
+                    oob: 0,
+                    r#async: make_async_data(bh, 0, 0),
+                    force_async: 0,
+                    ..Default::default()
+                },
+                &mut env.fds,
+                &mut env.async_io,
+                &mut env.store,
+                &mut env.sync,
+                &mut env.select,
+                &mut env.completions,
+                &mut env.procs,
+                &mut env.threads,
+            )
+            .unwrap();
+        assert_eq!(br.__header.error, STATUS_PENDING);
+        assert_ne!(br.wait, 0);
+
+        // Overlapped socket STATUS_PENDING returns wait == 0.
+        let (or, _) = env
+            .socks
+            .handle_recv_socket(
+                env.tid,
+                &RecvSocketRequest {
+                    oob: 0,
+                    r#async: make_async_data(oh, 0, 0),
+                    force_async: 0,
+                    ..Default::default()
+                },
+                &mut env.fds,
+                &mut env.async_io,
+                &mut env.store,
+                &mut env.sync,
+                &mut env.select,
+                &mut env.completions,
+                &mut env.procs,
+                &mut env.threads,
+            )
+            .unwrap();
+        assert_eq!(or.__header.error, STATUS_PENDING);
+        assert_eq!(or.wait, 0);
+
+        // Immediate error (STATUS_DEVICE_NOT_READY on nonblocking socket with non-empty read_q)
+        // must still reset the caller's pre-signaled event object (`server/async.c:369`).
+        assert_eq!(env.ioctl(osid, IOCTL_AFD_WINE_FIONBIO, &1i32.to_ne_bytes(), 0, None).unwrap().0, STATUS_SUCCESS);
+        let (ev_h, ev_obj) = env.create_event_handle(true, true);
+        assert!(env.sync.is_signaled(ev_obj, &env.store, env.tid));
+        let (er, _) = env
+            .socks
+            .handle_recv_socket(
+                env.tid,
+                &RecvSocketRequest {
+                    oob: 0,
+                    r#async: make_async_data(oh, ev_h, 0),
+                    force_async: 0,
+                    ..Default::default()
+                },
+                &mut env.fds,
+                &mut env.async_io,
+                &mut env.store,
+                &mut env.sync,
+                &mut env.select,
+                &mut env.completions,
+                &mut env.procs,
+                &mut env.threads,
+            )
+            .unwrap();
+        assert_eq!(er.__header.error, STATUS_DEVICE_NOT_READY);
+        assert!(!env.sync.is_signaled(ev_obj, &env.store, env.tid));
+
+        env.close_handle_and_socket(oh);
+        env.close_handle_and_socket(bh);
+    }
+
+    #[test]
+    fn fix_r1_connect_ex_pollout_and_reselect_after_direct_pending() {
+        let mut env = TestEnv::new();
+        let (lh, lsid) = env.open_socket_handle_with_opts(0);
+        let (ch, csid) = env.open_socket_handle_with_opts(0);
+        let tcp4 = make_create_params(WS_AF_INET, WS_SOCK_STREAM, WS_IPPROTO_TCP);
+        assert_eq!(env.ioctl(lsid, IOCTL_AFD_WINE_CREATE, &tcp4, 0, None).unwrap().0, STATUS_SUCCESS);
+        assert_eq!(env.ioctl(csid, IOCTL_AFD_WINE_CREATE, &tcp4, 0, None).unwrap().0, STATUS_SUCCESS);
+        let loop_any = make_sockaddr_in([127, 0, 0, 1], 0);
+        let (bind_in, bind_out) = make_bind_input(&loop_any);
+        let (_, bound, _) = env.ioctl(lsid, IOCTL_AFD_BIND, &bind_in, bind_out, None).unwrap();
+        let port = u16::from_be_bytes([bound[2], bound[3]]);
+        let mut lparams = [0u8; 12];
+        lparams[4..8].copy_from_slice(&8i32.to_ne_bytes());
+        assert_eq!(env.ioctl(lsid, IOCTL_AFD_LISTEN, &lparams, 0, None).unwrap().0, STATUS_SUCCESS);
+
+        // ConnectEx with trailing send_data: get_poll_events must include POLLOUT even if Connected.
+        let target = make_sockaddr_in([127, 0, 0, 1], port);
+        let mut conn_in = make_connect_input(&target, true);
+        conn_in.extend_from_slice(b"hello");
+        let conn_aid = env.new_async(csid, AsyncQueueType::Write);
+        let (cst, _, _) = env
+            .ioctl(csid, IOCTL_AFD_WINE_CONNECT, &conn_in, 0, Some(conn_aid))
+            .unwrap();
+        assert_eq!(cst, STATUS_PENDING);
+        let evs = env.socks.get_poll_events(csid, &env.fds, &env.async_io);
+        assert!(evs >= 0 && (evs & libc::POLLOUT as i32) != 0);
+
+        let mut cpfd = libc::pollfd {
+            fd: env.fds.get_unix_fd(env.socks.sock_fd_id(csid).unwrap()).unwrap(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        assert!(unsafe { libc::poll(&mut cpfd, 1, 1000) } > 0);
+        let _ = env.socks.on_poll_event(
+            csid,
+            cpfd.revents as i32,
+            &mut env.fds,
+            &mut env.async_io,
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.completions,
+            &mut env.procs,
+            &mut env.threads,
+        );
+        let cop = env.async_io.get(conn_aid).unwrap();
+        let ciosb = env.async_io.get_iosb(cop.iosb_id).unwrap();
+        assert_eq!(ciosb.status, STATUS_SUCCESS);
+        assert_eq!(ciosb.result, 5);
+
+        // STATUS_ALERTED -> set_async_direct_result_with_fd(STATUS_PENDING) -> reselect_by_fd arms POLLIN.
+        assert_eq!(env.ioctl(csid, IOCTL_AFD_WINE_FIONBIO, &1i32.to_ne_bytes(), 0, None).unwrap().0, STATUS_SUCCESS);
+        let (rr, _) = env
+            .socks
+            .handle_recv_socket(
+                env.tid,
+                &RecvSocketRequest {
+                    oob: 0,
+                    r#async: make_async_data(ch, 0, 0),
+                    force_async: 0,
+                    ..Default::default()
+                },
+                &mut env.fds,
+                &mut env.async_io,
+                &mut env.store,
+                &mut env.sync,
+                &mut env.select,
+                &mut env.completions,
+                &mut env.procs,
+                &mut env.threads,
+            )
+            .unwrap();
+        assert_eq!(rr.__header.error, STATUS_ALERTED);
+        assert_eq!(env.socks.get_poll_events(csid, &env.fds, &env.async_io) & libc::POLLIN as i32, 0);
+        let (_, requeue_fd, _) = env
+            .async_io
+            .handle_set_async_direct_result_with_fd(
+                env.tid,
+                &crate::protocol::SetAsyncDirectResultRequest {
+                    handle: rr.wait,
+                    status: STATUS_PENDING,
+                    information: 0,
+                    mark_pending: 0,
+                    ..Default::default()
+                },
+                &mut env.store,
+                &mut env.sync,
+                &mut env.select,
+                &mut env.completions,
+                &mut env.procs,
+                &mut env.threads,
+            )
+            .unwrap();
+        let fd_id = requeue_fd.expect("requeue fd_id");
+        env.socks.reselect_by_fd(fd_id, &mut env.fds, &env.async_io);
+        assert_ne!(env.socks.get_poll_events(csid, &env.fds, &env.async_io) & libc::POLLIN as i32, 0);
+
+        env.close_handle_and_socket(ch);
+        env.close_handle_and_socket(lh);
+    }
+
+    #[test]
+    fn fix_r1_afd_poll_immediate_connect_no_dual_completion_and_guards() {
+        let mut env = TestEnv::new();
+        let (lh, lsid, ch, csid, ah, _asid, _port) = setup_tcp_pair(&mut env, 0);
+
+        // IOCTL_AFD_POLL with async_id=Some and AFD_POLL_CONNECT on already-Connected socket:
+        // returns STATUS_PENDING (no dual completion) and completes poll_aid immediately.
+        let poll_in = make_poll_input_64(-10_000_000, false, &[(ch, AFD_POLL_CONNECT)]);
+        let poll_aid = env.new_async(csid, AsyncQueueType::Wait);
+        let (pst, pout, _) = env
+            .ioctl(csid, IOCTL_AFD_POLL, &poll_in, poll_in.len(), Some(poll_aid))
+            .unwrap();
+        assert_eq!(pst, STATUS_PENDING);
+        assert!(pout.is_empty());
+        let pop = env.async_io.get(poll_aid).unwrap();
+        let piosb = env.async_io.get_iosb(pop.iosb_id).unwrap();
+        assert_eq!(piosb.status, STATUS_SUCCESS);
+        assert_eq!(read_u32_ne(&piosb.out_data, 8), 1);
+        assert_eq!(read_u32_ne(&piosb.out_data, 24) & AFD_POLL_CONNECT, AFD_POLL_CONNECT);
+
+        // on_last_handle_close terminates pending accept_list entries with STATUS_CANCELLED.
+        let acc_aid = env.new_async(lsid, AsyncQueueType::Read);
+        assert_eq!(
+            env.ioctl(lsid, IOCTL_AFD_WINE_ACCEPT, &[], 4, Some(acc_aid))
+                .unwrap()
+                .0,
+            STATUS_PENDING
+        );
+        let _ = env.socks.on_last_handle_close(
+            lsid,
+            &mut env.fds,
+            &mut env.async_io,
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.completions,
+            &mut env.procs,
+            &mut env.threads,
+        );
+        let aop = env.async_io.get(acc_aid).unwrap();
+        assert_eq!(env.async_io.get_iosb(aop.iosb_id).unwrap().status, STATUS_CANCELLED);
+
+        // Guard: IOCTL_AFD_WINE_DEFER rejects self-deferral.
+        assert_eq!(
+            env.ioctl(lsid, IOCTL_AFD_WINE_DEFER, &lh.to_ne_bytes(), 0, None)
+                .unwrap_err(),
+            STATUS_INVALID_PARAMETER
+        );
+
+        // Guard: IOCTL_AFD_BIND rejects AF_UNIX sockaddr on AF_INET socket.
+        let (uh, usid) = env.open_socket_handle_with_opts(0);
+        let tcp4 = make_create_params(WS_AF_INET, WS_SOCK_STREAM, WS_IPPROTO_TCP);
+        assert_eq!(env.ioctl(usid, IOCTL_AFD_WINE_CREATE, &tcp4, 0, None).unwrap().0, STATUS_SUCCESS);
+        let mut fake_un = [0u8; WS_SOCKADDR_UN_SIZE];
+        fake_un[0..2].copy_from_slice(&(WS_AF_UNIX as u16).to_ne_bytes());
+        let (bind_in, bind_out) = make_bind_input(&fake_un);
+        assert_eq!(
+            env.ioctl(usid, IOCTL_AFD_BIND, &bind_in, bind_out, None)
+                .unwrap_err(),
+            STATUS_INVALID_ADDRESS
+        );
+
+        env.close_handle_and_socket(uh);
+        env.close_handle_and_socket(ah);
+        env.close_handle_and_socket(ch);
+        env.close_handle_and_socket(lh);
     }
 }

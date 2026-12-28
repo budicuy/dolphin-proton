@@ -1,16 +1,34 @@
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io;
+use std::mem::size_of;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use wineserver_rs::ntsync::{NTSYNC_IOC_EVENT_READ, NtsyncEventArgs};
 use wineserver_rs::protocol::{
+    CloseClipboardReply, CloseClipboardRequest, CreateClassReply, CreateClassRequest,
+    CreateDesktopReply, CreateDesktopRequest, CreateWindowReply, CreateWindowRequest,
+    CreateWinstationReply, CreateWinstationRequest, DestroyClassRequest, EmptyClipboardRequest,
+    EnumClipboardFormatsReply, EnumClipboardFormatsRequest, FinishHookChainRequest,
+    GetClipboardDataReply, GetClipboardDataRequest, GetDesktopWindowReply,
+    GetDesktopWindowRequest, GetMessageReply, GetMessageReplyReply, GetMessageReplyRequest,
+    GetMessageRequest, GetMsgQueueReply, GetMsgQueueRequest, GetRawinputBufferReply,
+    GetRawinputBufferRequest, GetWindowTreeReply, GetWindowTreeRequest, HidInput, HwInput,
+    HwInputHw, HwInputKbd, InitProcessDoneRequest, ObjLocator, OpenClipboardReply,
+    OpenClipboardRequest, Rectangle, RemoveHookRequest, ReplyMessageRequest,
+    SendHardwareMessageReply, SendHardwareMessageRequest, SendMessageRequest, SetClassInfoRequest,
+    SetClipboardDataReply, SetClipboardDataRequest, SetFocusWindowRequest,
+    SetForegroundWindowRequest, SetHookReply,
+    SetHookRequest, SetProcessWinstationRequest, SetThreadDesktopReply, SetThreadDesktopRequest,
+    SetWindowPosReply, SetWindowPosRequest, SetWinstationMonitorsReply,
+    SetWinstationMonitorsRequest, StartHookChainReply, StartHookChainRequest,
     AccessCheckReply, AccessCheckRequest, AddAtomReply, AddAtomRequest, AddUserAtomReply,
     AddUserAtomRequest, AllocateLocallyUniqueIdReply, AllocateLocallyUniqueIdRequest, ApcCall,
     ApcCallVirtualQuery, ApcResult, ApcResultVirtualQuery, ApcType, CancelTimerReply,
@@ -76,12 +94,30 @@ use wineserver_rs::registry::{ascii_to_utf16, bytes_to_utf16, utf16_to_bytes};
 use wineserver_rs::server_dir::{
     SERVER_LOCK_NAME, SERVER_SOCKET_NAME, is_lock_held, server_dir_for_prefix,
 };
+use wineserver_rs::standalone::class::ERROR_CLASS_HAS_WINDOWS;
+use wineserver_rs::standalone::clipboard::{
+    CF_UNICODETEXT, STATUS_INVALID_LOCK_SEQUENCE, WINSTA_ACCESSCLIPBOARD,
+};
 use wineserver_rs::standalone::completion::IO_COMPLETION_ALL_ACCESS;
 use wineserver_rs::standalone::handle::PSEUDO_CURRENT_PROCESS;
-use wineserver_rs::standalone::mapping::{SECTION_ALL_ACCESS, SECTION_MAP_READ};
+use wineserver_rs::standalone::hook::{WH_GETMESSAGE, WH_MINHOOK};
+use wineserver_rs::standalone::mapping::{
+    SECTION_ALL_ACCESS, SECTION_MAP_READ, SESSION_SHM_SIZE, SHARED_OBJECT_HEADER_SIZE,
+};
 use wineserver_rs::standalone::named_pipe::{
     FILE_PIPE_BYTE_STREAM_MODE, FILE_PIPE_QUEUE_OPERATION,
 };
+use wineserver_rs::standalone::process::RawinputDevice;
+use wineserver_rs::standalone::queue::{
+    INPUT_HARDWARE, INPUT_KEYBOARD, MSG_UNICODE, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT,
+    QS_RAWINPUT, RAWHID_HEADER_SIZE, RAWINPUTHEADER_SIZE_64, RIDEV_INPUTSINK, RIM_INPUTSINK,
+    RIM_TYPEHID, SEND_HWMSG_INJECTED, WM_INPUT, WM_KEYDOWN,
+};
+use wineserver_rs::standalone::shm::{
+    ClassShm, DesktopShm, FIRST_USER_HANDLE, MAX_USER_HANDLES, QueueShm, USER_HOOK, USER_WINDOW,
+    UserEntry, WindowShm,
+};
+use wineserver_rs::standalone::winstation::{DESKTOP_ALL_ACCESS, WINSTA_ALL_ACCESS};
 use wineserver_rs::standalone::select::clock_monotonic_ns;
 use wineserver_rs::standalone::sock::{WS_AF_INET, WS_IPPROTO_TCP, WS_SOCK_STREAM};
 use wineserver_rs::wire::{
@@ -2293,4 +2329,1020 @@ fn oracle_wave3b_device_d3dkmt_change_and_object_types() {
     drop(c);
     rs_srv.wait_exit();
     c_srv.wait_exit();
+}
+
+// --- Wave 3C GUI & Session SHM Differential Oracle ---
+
+struct OracleSessionMap {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl OracleSessionMap {
+    fn open(cl: &WineClient) -> Self {
+        let om_r = cl.call(&make_req(
+            RequestCode::OpenMapping,
+            &OpenMappingRequest {
+                access: SECTION_MAP_READ,
+                attributes: OBJ_CASE_INSENSITIVE,
+                rootdir: 0,
+                ..Default::default()
+            },
+            utf16_to_bytes(&ascii_to_utf16(r"\KernelObjects\__wine_session")),
+            0,
+        ));
+        assert_eq!(om_r.error(), STATUS_SUCCESS, "{} open __wine_session", cl.label);
+        let mh = decode_reply::<OpenMappingReply>(&om_r).handle;
+        let mi_r = cl.call(&make_req(
+            RequestCode::GetMappingInfo,
+            &GetMappingInfoRequest {
+                handle: mh,
+                access: SECTION_MAP_READ,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        ));
+        assert_eq!(mi_r.error(), STATUS_SUCCESS, "{} get_mapping_info __wine_session", cl.label);
+        let size = decode_reply::<GetMappingInfoReply>(&mi_r).size;
+        let fd_r = cl.call(&make_req(
+            RequestCode::GetHandleFd,
+            &GetHandleFdRequest {
+                handle: mh,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        ));
+        assert_eq!(fd_r.error(), STATUS_SUCCESS, "{} get_handle_fd __wine_session", cl.label);
+        let (_, mfd) = cl
+            .recv_server_fd_timeout(2000)
+            .expect("expected __wine_session fd");
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size as usize,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                mfd.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED, "{} mmap __wine_session", cl.label);
+        cl.close_handle(mh);
+        Self {
+            ptr: ptr.cast::<u8>(),
+            len: size as usize,
+        }
+    }
+
+    fn read_user_entry(&self, handle: u32) -> UserEntry {
+        let idx = (((handle & 0xFFFF) - FIRST_USER_HANDLE) >> 1) as usize;
+        assert!(idx < MAX_USER_HANDLES && SESSION_SHM_SIZE <= self.len);
+        unsafe {
+            let entry = self.ptr.cast::<UserEntry>().add(idx);
+            let uniq =
+                (*std::ptr::addr_of!((*entry).uniq).cast::<AtomicI64>()).load(Ordering::Acquire);
+            UserEntry {
+                offset: std::ptr::read_volatile(std::ptr::addr_of!((*entry).offset)),
+                tid: std::ptr::read_volatile(std::ptr::addr_of!((*entry).tid)),
+                pid: std::ptr::read_volatile(std::ptr::addr_of!((*entry).pid)),
+                id: std::ptr::read_volatile(std::ptr::addr_of!((*entry).id)),
+                uniq,
+            }
+        }
+    }
+
+    fn read_shared<T: Copy>(&self, loc: ObjLocator) -> T {
+        let off = loc.offset as usize;
+        let end = off + SHARED_OBJECT_HEADER_SIZE + size_of::<T>();
+        assert!(end <= self.len, "shared read OOB: {end} > {}", self.len);
+        unsafe {
+            let hdr = self.ptr.add(off);
+            let seq_ptr = hdr.cast::<AtomicI64>();
+            let id_ptr = hdr.add(8).cast::<AtomicU64>();
+            for _ in 0..1000 {
+                let s1 = (*seq_ptr).load(Ordering::Acquire);
+                if (s1 & 1) != 0 {
+                    core::hint::spin_loop();
+                    continue;
+                }
+                let id = (*id_ptr).load(Ordering::Acquire);
+                let val = core::ptr::read_unaligned(hdr.add(SHARED_OBJECT_HEADER_SIZE).cast::<T>());
+                let s2 = (*seq_ptr).load(Ordering::Acquire);
+                if s1 == s2 {
+                    assert_eq!(id, loc.id, "shared object id mismatch at {off:#x}");
+                    return val;
+                }
+            }
+            panic!("seqlock read timed out");
+        }
+    }
+
+    fn read_bytes(&self, loc: ObjLocator, extra_off: usize, len: usize) -> Vec<u8> {
+        let off = loc.offset as usize;
+        let start = off + SHARED_OBJECT_HEADER_SIZE + extra_off;
+        assert!(start + len <= self.len);
+        unsafe {
+            let hdr = self.ptr.add(off);
+            let seq_ptr = hdr.cast::<AtomicI64>();
+            let id_ptr = hdr.add(8).cast::<AtomicU64>();
+            let mut out = vec![0u8; len];
+            for _ in 0..1000 {
+                let s1 = (*seq_ptr).load(Ordering::Acquire);
+                if (s1 & 1) != 0 {
+                    core::hint::spin_loop();
+                    continue;
+                }
+                let id = (*id_ptr).load(Ordering::Acquire);
+                core::ptr::copy_nonoverlapping(self.ptr.add(start), out.as_mut_ptr(), len);
+                let s2 = (*seq_ptr).load(Ordering::Acquire);
+                if s1 == s2 {
+                    assert_eq!(id, loc.id);
+                    return out;
+                }
+            }
+            panic!("seqlock byte read timed out");
+        }
+    }
+}
+
+impl Drop for OracleSessionMap {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr.cast::<libc::c_void>(), self.len);
+            }
+        }
+    }
+}
+
+fn oracle_setup_gui(cl: &WineClient) -> (u32, u32, ObjLocator, u32) {
+    assert_eq!(
+        cl.call(&make_req(
+            RequestCode::InitProcessDone,
+            &InitProcessDoneRequest::default(),
+            Vec::new(),
+            0,
+        ))
+        .error(),
+        STATUS_SUCCESS
+    );
+    let dir_r = cl.call(&make_req(
+        RequestCode::OpenDirectory,
+        &OpenDirectoryRequest {
+            access: DIRECTORY_QUERY | 0x000C,
+            attributes: OBJ_CASE_INSENSITIVE,
+            rootdir: 0,
+            ..Default::default()
+        },
+        utf16_to_bytes(&ascii_to_utf16(r"\BaseNamedObjects")),
+        0,
+    ));
+    assert_eq!(dir_r.error(), STATUS_SUCCESS, "{} open BaseNamedObjects", cl.label);
+    let ws_root = decode_reply::<OpenDirectoryReply>(&dir_r).handle;
+    let ws_r = cl.call(&make_req(
+        RequestCode::CreateWinstation,
+        &CreateWinstationRequest {
+            flags: 1, // WSF_VISIBLE so set_input_desktop succeeds on send_hardware_message
+            access: WINSTA_ALL_ACCESS | WINSTA_ACCESSCLIPBOARD,
+            attributes: OBJ_CASE_INSENSITIVE,
+            rootdir: ws_root,
+            ..Default::default()
+        },
+        utf16_to_bytes(&ascii_to_utf16("WinSta0")),
+        0,
+    ));
+    cl.close_handle(ws_root);
+    assert_eq!(ws_r.error(), STATUS_SUCCESS, "{} create_winstation", cl.label);
+    let ws_h = decode_reply::<CreateWinstationReply>(&ws_r).handle;
+    assert_eq!(
+        cl.call(&make_req(
+            RequestCode::SetProcessWinstation,
+            &SetProcessWinstationRequest {
+                handle: ws_h,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        ))
+        .error(),
+        STATUS_SUCCESS
+    );
+    let d_r = cl.call(&make_req(
+        RequestCode::CreateDesktop,
+        &CreateDesktopRequest {
+            flags: 0x4000_0000, // DF_WINE_ROOT_DESKTOP (matches first desktop creation in win32u)
+            access: DESKTOP_ALL_ACCESS,
+            attributes: OBJ_CASE_INSENSITIVE,
+            ..Default::default()
+        },
+        utf16_to_bytes(&ascii_to_utf16("Default")),
+        0,
+    ));
+    let desk_h = decode_reply::<CreateDesktopReply>(&d_r).handle;
+    let std_r = cl.call(&make_req(
+        RequestCode::SetThreadDesktop,
+        &SetThreadDesktopRequest {
+            handle: desk_h,
+            ..Default::default()
+        },
+        Vec::new(),
+        0,
+    ));
+    assert_eq!(std_r.error(), STATUS_SUCCESS, "{} set_thread_desktop", cl.label);
+    let desk_loc = decode_reply::<SetThreadDesktopReply>(&std_r).locator;
+    assert_eq!(
+        cl.call(&make_req(
+            RequestCode::CreateClass,
+            &CreateClassRequest {
+                local: 0,
+                atom: 0x8001,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        ))
+        .error(),
+        STATUS_SUCCESS
+    );
+    let msg_bytes = utf16_to_bytes(&ascii_to_utf16("Message"));
+    let msg_atom = decode_reply::<AddUserAtomReply>(&cl.call(&make_req(
+        RequestCode::AddUserAtom,
+        &AddUserAtomRequest::default(),
+        msg_bytes.clone(),
+        0,
+    )))
+    .atom;
+    assert_eq!(
+        cl.call(&make_req(
+            RequestCode::CreateClass,
+            &CreateClassRequest {
+                local: 0,
+                atom: msg_atom,
+                ..Default::default()
+            },
+            msg_bytes,
+            0,
+        ))
+        .error(),
+        STATUS_SUCCESS
+    );
+    let gdw_r = cl.call(&make_req(
+        RequestCode::GetDesktopWindow,
+        &GetDesktopWindowRequest {
+            force: 1,
+            ..Default::default()
+        },
+        Vec::new(),
+        0,
+    ));
+    assert_eq!(gdw_r.error(), STATUS_SUCCESS, "{} get_desktop_window", cl.label);
+    let top_hwnd = decode_reply::<GetDesktopWindowReply>(&gdw_r).top_window;
+    assert_ne!(top_hwnd, 0);
+    (ws_h, desk_h, desk_loc, top_hwnd)
+}
+
+#[test]
+fn diff_winstation_desktop_class_window_and_user_entry_shm() {
+    for tier in [SyncTierMode::Auto, SyncTierMode::Fsync, SyncTierMode::ServerOnly] {
+        let tname = tier.name();
+        let Some((_rp, _cp, mut rs_srv, mut c_srv)) = spawn_pair_tier(tier, &[]) else {
+            return;
+        };
+        let mut rs = WineClient::connect("rust", &rs_srv);
+        let mut c = WineClient::connect("c-oracle", &c_srv);
+        rs.init_first_thread();
+        c.init_first_thread();
+
+        let (r_ws, r_desk, r_dloc, r_top) = oracle_setup_gui(&rs);
+        let (c_ws, c_desk, c_dloc, c_top) = oracle_setup_gui(&c);
+        assert_eq!(r_ws != 0, c_ws != 0, "{tname} winsta handle");
+        assert_eq!(r_desk != 0, c_desk != 0, "{tname} desktop handle");
+        assert_eq!(r_top, c_top, "{tname} top_hwnd parity");
+
+        // Monitor serial bump parity.
+        let r_mon = decode_reply::<SetWinstationMonitorsReply>(&rs.call(&make_req(
+            RequestCode::SetWinstationMonitors,
+            &SetWinstationMonitorsRequest { increment: 1, ..Default::default() },
+            Vec::new(),
+            0,
+        )));
+        let c_mon = decode_reply::<SetWinstationMonitorsReply>(&c.call(&make_req(
+            RequestCode::SetWinstationMonitors,
+            &SetWinstationMonitorsRequest { increment: 1, ..Default::default() },
+            Vec::new(),
+            0,
+        )));
+        assert_eq!(r_mon.serial, c_mon.serial, "{tname} monitor_serial parity");
+
+        // AddUserAtom + CreateClass parity.
+        let cls_name = "OracleGuiCls";
+        let cls_bytes = utf16_to_bytes(&ascii_to_utf16(cls_name));
+        let r_atom = decode_reply::<AddUserAtomReply>(&rs.call(&make_req(
+            RequestCode::AddUserAtom,
+            &AddUserAtomRequest::default(),
+            cls_bytes.clone(),
+            0,
+        )))
+        .atom;
+        let c_atom = decode_reply::<AddUserAtomReply>(&c.call(&make_req(
+            RequestCode::AddUserAtom,
+            &AddUserAtomRequest::default(),
+            cls_bytes.clone(),
+            0,
+        )))
+        .atom;
+        assert_eq!(r_atom, c_atom, "{tname} user atom parity");
+
+        let mk_cls = |cl: &WineClient, atom: u32| {
+            let r = cl.call(&make_req(
+                RequestCode::CreateClass,
+                &CreateClassRequest {
+                    local: 1,
+                    atom,
+                    style: 0x0003,
+                    instance: 0x0040_0000,
+                    client_ptr: 0x0040_1234,
+                    cls_extra: 32,
+                    win_extra: 16,
+                    name_offset: 0,
+                    ..Default::default()
+                },
+                cls_bytes.clone(),
+                0,
+            ));
+            assert_eq!(r.error(), STATUS_SUCCESS, "{tname} {} create_class", cl.label);
+            decode_reply::<CreateClassReply>(&r)
+        };
+        let r_cls = mk_cls(&rs, r_atom);
+        let c_cls = mk_cls(&c, c_atom);
+        assert_eq!(r_cls.atom, c_cls.atom, "{tname} create_class atom");
+
+        // CreateWindow reply fields parity.
+        let mk_win = |cl: &WineClient, parent: u32, atom: u32| {
+            let r = cl.call(&make_req(
+                RequestCode::CreateWindow,
+                &CreateWindowRequest {
+                    parent,
+                    owner: 0,
+                    atom,
+                    class_instance: 0x0040_0000,
+                    instance: 0x0040_0000,
+                    dpi_context: 0x0000_0012,
+                    style: 0x1000_0000,
+                    ex_style: 0x0000_0008,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ));
+            assert_eq!(r.error(), STATUS_SUCCESS, "{tname} {} create_window", cl.label);
+            decode_reply::<CreateWindowReply>(&r)
+        };
+        let r_win = mk_win(&rs, r_top, r_atom);
+        let c_win = mk_win(&c, c_top, c_atom);
+        assert_eq!(r_win.handle, c_win.handle, "{tname} hwnd parity");
+        assert_eq!(r_win.parent, c_win.parent, "{tname} parent parity");
+        assert_eq!(r_win.owner, c_win.owner, "{tname} owner parity");
+        assert_eq!(r_win.extra, c_win.extra, "{tname} win_extra parity");
+        assert_eq!(r_win.class_ptr, c_win.class_ptr, "{tname} class_ptr parity");
+
+        // DestroyClass while window exists must match ERROR_CLASS_HAS_WINDOWS (0xC001_0584).
+        let r_dc = rs.call(&make_req(
+            RequestCode::DestroyClass,
+            &DestroyClassRequest {
+                atom: r_atom,
+                instance: 0x0040_0000,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        ));
+        let c_dc = c.call(&make_req(
+            RequestCode::DestroyClass,
+            &DestroyClassRequest {
+                atom: c_atom,
+                instance: 0x0040_0000,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        ));
+        assert_eq!(r_dc.error(), c_dc.error(), "{tname} destroy_class error parity");
+        assert_eq!(r_dc.error(), 0xC001_0000 | ERROR_CLASS_HAS_WINDOWS);
+
+        // SetClassInfo extra bytes + SetWindowPos + GetWindowTree parity.
+        let extra_val: u64 = 0x1122_3344_5566_7788;
+        assert_eq!(
+            rs.call(&make_req(
+                RequestCode::SetClassInfo,
+                &SetClassInfoRequest {
+                    window: r_win.handle,
+                    offset: 8,
+                    size: 8,
+                    new_info: extra_val,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ))
+            .error(),
+            c.call(&make_req(
+                RequestCode::SetClassInfo,
+                &SetClassInfoRequest {
+                    window: c_win.handle,
+                    offset: 8,
+                    size: 8,
+                    new_info: extra_val,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ))
+            .error(),
+            "{tname} set_class_info extra"
+        );
+        let rect = Rectangle { left: 10, top: 20, right: 210, bottom: 120 };
+        let r_swp: SetWindowPosReply = decode_reply(&rs.call(&make_req(
+            RequestCode::SetWindowPos,
+            &SetWindowPosRequest {
+                swp_flags: 0x0040,
+                monitor_dpi: 96,
+                handle: r_win.handle,
+                previous: 0,
+                window: rect,
+                client: rect,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        )));
+        let c_swp: SetWindowPosReply = decode_reply(&c.call(&make_req(
+            RequestCode::SetWindowPos,
+            &SetWindowPosRequest {
+                swp_flags: 0x0040,
+                monitor_dpi: 96,
+                handle: c_win.handle,
+                previous: 0,
+                window: rect,
+                client: rect,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        )));
+        assert_eq!(r_swp.new_style, c_swp.new_style, "{tname} swp new_style");
+        assert_eq!(r_swp.new_ex_style, c_swp.new_ex_style, "{tname} swp new_ex_style");
+
+        let r_tree: GetWindowTreeReply = decode_reply(&rs.call(&make_req(
+            RequestCode::GetWindowTree,
+            &GetWindowTreeRequest { handle: r_win.handle, ..Default::default() },
+            Vec::new(),
+            0,
+        )));
+        let c_tree: GetWindowTreeReply = decode_reply(&c.call(&make_req(
+            RequestCode::GetWindowTree,
+            &GetWindowTreeRequest { handle: c_win.handle, ..Default::default() },
+            Vec::new(),
+            0,
+        )));
+        assert_eq!(r_tree.parent, c_tree.parent, "{tname} tree.parent");
+        assert_eq!(r_tree.first_sibling, c_tree.first_sibling, "{tname} tree.first_sibling");
+        assert_eq!(r_tree.last_sibling, c_tree.last_sibling, "{tname} tree.last_sibling");
+
+        // Compare live mmap SHM: UserEntry, DesktopShm, ClassShm (+extra), WindowShm.
+        let r_map = OracleSessionMap::open(&rs);
+        let c_map = OracleSessionMap::open(&c);
+
+        let r_ue = r_map.read_user_entry(r_win.handle);
+        let c_ue = c_map.read_user_entry(c_win.handle);
+        assert_eq!(
+            (r_ue.uniq as u32) & 0xFFFF,
+            (c_ue.uniq as u32) & 0xFFFF,
+            "{tname} UserEntry type tag"
+        );
+        assert_eq!((r_ue.uniq as u32) & 0xFFFF, USER_WINDOW as u32);
+        assert_eq!(r_ue.uniq >> 16, c_ue.uniq >> 16, "{tname} UserEntry generation");
+        assert_eq!(r_ue.tid, rs.tid, "{tname} rs UserEntry tid");
+        assert_eq!(c_ue.tid, c.tid, "{tname} c UserEntry tid");
+        assert_eq!(r_ue.pid, rs.pid, "{tname} rs UserEntry pid");
+        assert_eq!(c_ue.pid, c.pid, "{tname} c UserEntry pid");
+
+        let r_dshm: DesktopShm = r_map.read_shared(r_dloc);
+        let c_dshm: DesktopShm = c_map.read_shared(c_dloc);
+        assert_eq!(r_dshm.flags, c_dshm.flags, "{tname} DesktopShm.flags");
+        assert_eq!(
+            r_dshm.monitor_serial, c_dshm.monitor_serial,
+            "{tname} DesktopShm.monitor_serial"
+        );
+
+        let r_cshm: ClassShm = r_map.read_shared(r_cls.locator);
+        let c_cshm: ClassShm = c_map.read_shared(c_cls.locator);
+        // Compare ClassShm defined fields + active UTF-16 name + extra bytes
+        // (C debug wineserver fills unused tail bytes past name_len with 0x55).
+        assert_eq!(r_cshm.atom, c_cshm.atom, "{tname} ClassShm.atom");
+        assert_eq!(r_cshm.style, c_cshm.style, "{tname} ClassShm.style");
+        assert_eq!(r_cshm.cls_extra, c_cshm.cls_extra, "{tname} ClassShm.cls_extra");
+        assert_eq!(r_cshm.win_extra, c_cshm.win_extra, "{tname} ClassShm.win_extra");
+        assert_eq!(r_cshm.instance, c_cshm.instance, "{tname} ClassShm.instance");
+        assert_eq!(r_cshm.name_offset, c_cshm.name_offset, "{tname} ClassShm.name_offset");
+        assert_eq!(r_cshm.name_len, c_cshm.name_len, "{tname} ClassShm.name_len");
+        let name_units = (r_cshm.name_len as usize) / 2;
+        assert_eq!(&r_cshm.name[..name_units], &c_cshm.name[..name_units], "{tname} ClassShm.name");
+        assert_eq!(
+            r_map.read_bytes(r_cls.locator, size_of::<ClassShm>() + 8, 8),
+            c_map.read_bytes(c_cls.locator, size_of::<ClassShm>() + 8, 8),
+            "{tname} ClassShm.extra parity"
+        );
+
+        let r_wshm: WindowShm = r_map.read_shared(ObjLocator {
+            id: r_ue.id,
+            offset: r_ue.offset,
+        });
+        let c_wshm: WindowShm = c_map.read_shared(ObjLocator {
+            id: c_ue.id,
+            offset: c_ue.offset,
+        });
+        assert_eq!(r_wshm.class, r_cls.locator, "{tname} rs WindowShm.class");
+        assert_eq!(c_wshm.class, c_cls.locator, "{tname} c WindowShm.class");
+        assert_eq!(r_wshm.dpi_context, c_wshm.dpi_context, "{tname} WindowShm.dpi_context");
+
+        drop(r_map);
+        drop(c_map);
+        drop(rs);
+        drop(c);
+        rs_srv.wait_exit();
+        c_srv.wait_exit();
+    }
+}
+
+#[test]
+fn diff_queue_messages_hooks_clipboard_and_hid_rawinput() {
+    for tier in [SyncTierMode::Auto, SyncTierMode::Fsync, SyncTierMode::ServerOnly] {
+        let tname = tier.name();
+        let Some((_rp, _cp, mut rs_srv, mut c_srv)) = spawn_pair_tier(tier, &[]) else {
+            return;
+        };
+        let mut rs = WineClient::connect("rust", &rs_srv);
+        let mut c = WineClient::connect("c-oracle", &c_srv);
+        rs.init_first_thread();
+        c.init_first_thread();
+
+        let (r_ws, r_desk, _, r_top) = oracle_setup_gui(&rs);
+        let (c_ws, c_desk, _, c_top) = oracle_setup_gui(&c);
+
+        // Spawn 2nd process in each server for cross-process foreground / RIM_INPUTSINK / clipboard.
+        let (r_p2, rs2) = rs.spawn_child_process();
+        let (c_p2, c2) = c.spawn_child_process();
+        let dup_to = |src: &WineClient, dst_p: u32, h: u32| {
+            let r = src.call(&make_req(
+                RequestCode::DupHandle,
+                &DupHandleRequest {
+                    src_process: PSEUDO_CURRENT_PROCESS,
+                    src_handle: h,
+                    dst_process: dst_p,
+                    options: DUPLICATE_SAME_ACCESS,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ));
+            assert_eq!(r.error(), STATUS_SUCCESS, "{} dup_handle", src.label);
+            decode_reply::<DupHandleReply>(&r).handle
+        };
+        let r_ws2 = dup_to(&rs, r_p2.handle, r_ws);
+        let r_desk2 = dup_to(&rs, r_p2.handle, r_desk);
+        let c_ws2 = dup_to(&c, c_p2.handle, c_ws);
+        let c_desk2 = dup_to(&c, c_p2.handle, c_desk);
+        for (cl, ws, dk) in [(&rs2, r_ws2, r_desk2), (&c2, c_ws2, c_desk2)] {
+            assert_eq!(
+                cl.call(&make_req(
+                    RequestCode::SetProcessWinstation,
+                    &SetProcessWinstationRequest { handle: ws, ..Default::default() },
+                    Vec::new(),
+                    0,
+                ))
+                .error(),
+                STATUS_SUCCESS
+            );
+            assert_eq!(
+                cl.call(&make_req(
+                    RequestCode::SetThreadDesktop,
+                    &SetThreadDesktopRequest { handle: dk, ..Default::default() },
+                    Vec::new(),
+                    0,
+                ))
+                .error(),
+                STATUS_SUCCESS
+            );
+        }
+
+        let mk_cls_win = |cl: &WineClient, top: u32, name: &str| {
+            let nb = utf16_to_bytes(&ascii_to_utf16(name));
+            let atom = decode_reply::<AddUserAtomReply>(&cl.call(&make_req(
+                RequestCode::AddUserAtom,
+                &AddUserAtomRequest::default(),
+                nb.clone(),
+                0,
+            )))
+            .atom;
+            assert_eq!(
+                cl.call(&make_req(
+                    RequestCode::CreateClass,
+                    &CreateClassRequest {
+                        local: 1,
+                        atom,
+                        instance: 0x0040_0000,
+                        ..Default::default()
+                    },
+                    nb,
+                    0,
+                ))
+                .error(),
+                STATUS_SUCCESS
+            );
+            decode_reply::<CreateWindowReply>(&cl.call(&make_req(
+                RequestCode::CreateWindow,
+                &CreateWindowRequest {
+                    parent: top,
+                    atom,
+                    class_instance: 0x0040_0000,
+                    instance: 0x0040_0000,
+                    style: 0x1000_0000,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            )))
+            .handle
+        };
+        let r_win1 = mk_cls_win(&rs, r_top, "DiffQCls1");
+        let c_win1 = mk_cls_win(&c, c_top, "DiffQCls1");
+        let r_win2 = mk_cls_win(&rs2, r_top, "DiffQCls2");
+        let c_win2 = mk_cls_win(&c2, c_top, "DiffQCls2");
+
+        // 1. get_msg_queue parity.
+        let r_qloc = decode_reply::<GetMsgQueueReply>(&rs.call(&make_req(
+            RequestCode::GetMsgQueue,
+            &GetMsgQueueRequest::default(),
+            Vec::new(),
+            0,
+        )))
+        .locator;
+        let c_qloc = decode_reply::<GetMsgQueueReply>(&c.call(&make_req(
+            RequestCode::GetMsgQueue,
+            &GetMsgQueueRequest::default(),
+            Vec::new(),
+            0,
+        )))
+        .locator;
+        assert_ne!(r_qloc.id, 0);
+        assert_ne!(c_qloc.id, 0);
+
+        // 2. send_message / get_message / reply_message / get_message_reply parity.
+        let msg_data = utf16_to_bytes(&ascii_to_utf16("OracleMsg"));
+        let r_sm = rs2.call(&make_req(
+            RequestCode::SendMessage,
+            &SendMessageRequest {
+                id: rs.tid,
+                r#type: MSG_UNICODE,
+                win: r_win1,
+                msg: 0x0410,
+                wparam: 0xAA,
+                lparam: 0xBB,
+                timeout: i64::MAX, // TIMEOUT_INFINITE
+                ..Default::default()
+            },
+            msg_data.clone(),
+            0,
+        ));
+        let c_sm = c2.call(&make_req(
+            RequestCode::SendMessage,
+            &SendMessageRequest {
+                id: c.tid,
+                r#type: MSG_UNICODE,
+                win: c_win1,
+                msg: 0x0410,
+                wparam: 0xAA,
+                lparam: 0xBB,
+                timeout: i64::MAX, // TIMEOUT_INFINITE
+                ..Default::default()
+            },
+            msg_data.clone(),
+            0,
+        ));
+        assert_eq!(r_sm.error(), c_sm.error(), "{tname} send_message");
+
+        let r_gm = rs.call(&make_req(
+            RequestCode::GetMessage,
+            &GetMessageRequest {
+                flags: PM_REMOVE,
+                get_last: u32::MAX,
+                wake_mask: QS_ALLINPUT,
+                changed_mask: QS_ALLINPUT,
+                ..Default::default()
+            },
+            Vec::new(),
+            256,
+        ));
+        let c_gm = c.call(&make_req(
+            RequestCode::GetMessage,
+            &GetMessageRequest {
+                flags: PM_REMOVE,
+                get_last: u32::MAX,
+                wake_mask: QS_ALLINPUT,
+                changed_mask: QS_ALLINPUT,
+                ..Default::default()
+            },
+            Vec::new(),
+            256,
+        ));
+        assert_eq!(r_gm.error(), c_gm.error(), "{tname} get_message");
+        let r_gmb: GetMessageReply = decode_reply(&r_gm);
+        let c_gmb: GetMessageReply = decode_reply(&c_gm);
+        assert_eq!((r_gmb.win, r_gmb.msg, r_gmb.wparam, r_gmb.lparam, r_gmb.r#type), (c_gmb.win, c_gmb.msg, c_gmb.wparam, c_gmb.lparam, c_gmb.r#type), "{tname} get_message fields");
+        assert_eq!(r_gm.data, c_gm.data, "{tname} get_message payload");
+
+        assert_eq!(
+            rs.call(&make_req(
+                RequestCode::ReplyMessage,
+                &ReplyMessageRequest { remove: 1, result: 0x4242, ..Default::default() },
+                Vec::new(),
+                0,
+            ))
+            .error(),
+            c.call(&make_req(
+                RequestCode::ReplyMessage,
+                &ReplyMessageRequest { remove: 1, result: 0x4242, ..Default::default() },
+                Vec::new(),
+                0,
+            ))
+            .error(),
+            "{tname} reply_message"
+        );
+        let r_gmr: GetMessageReplyReply = decode_reply(&rs2.call(&make_req(
+            RequestCode::GetMessageReply,
+            &GetMessageReplyRequest { cancel: 0, ..Default::default() },
+            Vec::new(),
+            0,
+        )));
+        let c_gmr: GetMessageReplyReply = decode_reply(&c2.call(&make_req(
+            RequestCode::GetMessageReply,
+            &GetMessageReplyRequest { cancel: 0, ..Default::default() },
+            Vec::new(),
+            0,
+        )));
+        assert_eq!(r_gmr.result, c_gmr.result, "{tname} get_message_reply result");
+
+        // 3. set_hook / USER_HOOK (0x0f) / QueueShm::hooks_count / start_hook_chain / finish_hook_chain parity.
+        let r_map = OracleSessionMap::open(&rs);
+        let c_map = OracleSessionMap::open(&c);
+        let r_hk = decode_reply::<SetHookReply>(&rs.call(&make_req(
+            RequestCode::SetHook,
+            &SetHookRequest {
+                id: WH_GETMESSAGE,
+                pid: rs.pid,
+                tid: rs.tid,
+                proc: 0x0040_7777,
+                flags: 4, // WINEVENT_INCONTEXT (standard for WH_GETMESSAGE)
+                unicode: 1,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        )))
+        .handle;
+        let c_hk = decode_reply::<SetHookReply>(&c.call(&make_req(
+            RequestCode::SetHook,
+            &SetHookRequest {
+                id: WH_GETMESSAGE,
+                pid: c.pid,
+                tid: c.tid,
+                proc: 0x0040_7777,
+                flags: 4, // WINEVENT_INCONTEXT (standard for WH_GETMESSAGE)
+                unicode: 1,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        )))
+        .handle;
+        let r_he = r_map.read_user_entry(r_hk);
+        let c_he = c_map.read_user_entry(c_hk);
+        assert_eq!((r_he.uniq as u32) & 0xFFFF, (c_he.uniq as u32) & 0xFFFF, "{tname} hook user_entry type");
+        assert_eq!((r_he.uniq as u32) & 0xFFFF, USER_HOOK as u32);
+        let r_qshm: QueueShm = r_map.read_shared(r_qloc);
+        let c_qshm: QueueShm = c_map.read_shared(c_qloc);
+        assert_eq!(
+            r_qshm.hooks_count[(WH_GETMESSAGE - WH_MINHOOK) as usize],
+            c_qshm.hooks_count[(WH_GETMESSAGE - WH_MINHOOK) as usize],
+            "{tname} QueueShm::hooks_count parity"
+        );
+        let r_shc: StartHookChainReply = decode_reply(&rs.call(&make_req(
+            RequestCode::StartHookChain,
+            &StartHookChainRequest { id: WH_GETMESSAGE, ..Default::default() },
+            Vec::new(),
+            0,
+        )));
+        let c_shc: StartHookChainReply = decode_reply(&c.call(&make_req(
+            RequestCode::StartHookChain,
+            &StartHookChainRequest { id: WH_GETMESSAGE, ..Default::default() },
+            Vec::new(),
+            0,
+        )));
+        assert_eq!((r_shc.proc, r_shc.unicode), (c_shc.proc, c_shc.unicode), "{tname} start_hook_chain");
+        assert_eq!(
+            rs.call(&make_req(
+                RequestCode::FinishHookChain,
+                &FinishHookChainRequest { id: WH_GETMESSAGE, ..Default::default() },
+                Vec::new(),
+                0,
+            ))
+            .error(),
+            c.call(&make_req(
+                RequestCode::FinishHookChain,
+                &FinishHookChainRequest { id: WH_GETMESSAGE, ..Default::default() },
+                Vec::new(),
+                0,
+            ))
+            .error(),
+            "{tname} finish_hook_chain"
+        );
+        rs.call(&make_req(RequestCode::RemoveHook, &RemoveHookRequest { handle: r_hk, proc: 0x0040_7777, id: WH_GETMESSAGE, ..Default::default() }, Vec::new(), 0));
+        c.call(&make_req(RequestCode::RemoveHook, &RemoveHookRequest { handle: c_hk, proc: 0x0040_7777, id: WH_GETMESSAGE, ..Default::default() }, Vec::new(), 0));
+
+        // 4. Clipboard parity (including STATUS_INVALID_LOCK_SEQUENCE on concurrent open).
+        let r_oc1 = rs.call(&make_req(RequestCode::OpenClipboard, &OpenClipboardRequest { window: r_win1, ..Default::default() }, Vec::new(), 0));
+        let c_oc1 = c.call(&make_req(RequestCode::OpenClipboard, &OpenClipboardRequest { window: c_win1, ..Default::default() }, Vec::new(), 0));
+        assert_eq!(r_oc1.error(), c_oc1.error(), "{tname} open_clipboard");
+        let _: OpenClipboardReply = decode_reply(&r_oc1);
+        let _: OpenClipboardReply = decode_reply(&c_oc1);
+        let r_oc2 = rs2.call(&make_req(RequestCode::OpenClipboard, &OpenClipboardRequest { window: r_win2, ..Default::default() }, Vec::new(), 0));
+        let c_oc2 = c2.call(&make_req(RequestCode::OpenClipboard, &OpenClipboardRequest { window: c_win2, ..Default::default() }, Vec::new(), 0));
+        assert_eq!(r_oc2.error(), c_oc2.error(), "{tname} concurrent open_clipboard");
+        assert_eq!(r_oc2.error(), STATUS_INVALID_LOCK_SEQUENCE);
+        rs.call(&make_req(RequestCode::EmptyClipboard, &EmptyClipboardRequest::default(), Vec::new(), 0));
+        c.call(&make_req(RequestCode::EmptyClipboard, &EmptyClipboardRequest::default(), Vec::new(), 0));
+        let clip_data = utf16_to_bytes(&ascii_to_utf16("OracleClip\0"));
+        let r_scd: SetClipboardDataReply = decode_reply(&rs.call(&make_req(
+            RequestCode::SetClipboardData,
+            &SetClipboardDataRequest { format: CF_UNICODETEXT, lcid: 0x0409, ..Default::default() },
+            clip_data.clone(),
+            0,
+        )));
+        let c_scd: SetClipboardDataReply = decode_reply(&c.call(&make_req(
+            RequestCode::SetClipboardData,
+            &SetClipboardDataRequest { format: CF_UNICODETEXT, lcid: 0x0409, ..Default::default() },
+            clip_data.clone(),
+            0,
+        )));
+        assert_eq!(r_scd.seqno, c_scd.seqno, "{tname} set_clipboard_data seqno");
+        let r_ef: EnumClipboardFormatsReply = decode_reply(&rs.call(&make_req(
+            RequestCode::EnumClipboardFormats,
+            &EnumClipboardFormatsRequest { previous: 0, ..Default::default() },
+            Vec::new(),
+            0,
+        )));
+        let c_ef: EnumClipboardFormatsReply = decode_reply(&c.call(&make_req(
+            RequestCode::EnumClipboardFormats,
+            &EnumClipboardFormatsRequest { previous: 0, ..Default::default() },
+            Vec::new(),
+            0,
+        )));
+        assert_eq!(r_ef.format, c_ef.format, "{tname} enum_clipboard_formats");
+        let r_gcd = rs.call(&make_req(
+            RequestCode::GetClipboardData,
+            &GetClipboardDataRequest { format: CF_UNICODETEXT, ..Default::default() },
+            Vec::new(),
+            256,
+        ));
+        let c_gcd = c.call(&make_req(
+            RequestCode::GetClipboardData,
+            &GetClipboardDataRequest { format: CF_UNICODETEXT, ..Default::default() },
+            Vec::new(),
+            256,
+        ));
+        assert_eq!(r_gcd.error(), c_gcd.error(), "{tname} get_clipboard_data");
+        assert_eq!(
+            decode_reply::<GetClipboardDataReply>(&r_gcd).total,
+            decode_reply::<GetClipboardDataReply>(&c_gcd).total,
+            "{tname} get_clipboard_data total"
+        );
+        assert_eq!(r_gcd.data, c_gcd.data, "{tname} get_clipboard_data bytes");
+        let _: CloseClipboardReply = decode_reply(&rs.call(&make_req(RequestCode::CloseClipboard, &CloseClipboardRequest::default(), Vec::new(), 0)));
+        let _: CloseClipboardReply = decode_reply(&c.call(&make_req(RequestCode::CloseClipboard, &CloseClipboardRequest::default(), Vec::new(), 0)));
+
+        // 5. send_hardware_message (INPUT_KEYBOARD + INPUT_HARDWARE HidInput) + get_rawinput_buffer parity.
+        let r_dev = RawinputDevice { usage: 0x0001_0005, flags: RIDEV_INPUTSINK, target: r_win1 };
+        let c_dev = RawinputDevice { usage: 0x0001_0005, flags: RIDEV_INPUTSINK, target: c_win1 };
+        assert_eq!(
+            rs.call(&make_req(RequestCode::UpdateRawinputDevices, &0u32, struct_to_bytes(&r_dev), 0)).error(),
+            c.call(&make_req(RequestCode::UpdateRawinputDevices, &0u32, struct_to_bytes(&c_dev), 0)).error(),
+            "{tname} update_rawinput_devices"
+        );
+        assert_eq!(
+            rs2.call(&make_req(RequestCode::SetForegroundWindow, &SetForegroundWindowRequest { handle: r_win2, internal: 1, ..Default::default() }, Vec::new(), 0)).error(),
+            c2.call(&make_req(RequestCode::SetForegroundWindow, &SetForegroundWindowRequest { handle: c_win2, internal: 1, ..Default::default() }, Vec::new(), 0)).error(),
+            "{tname} set_foreground_window"
+        );
+        assert_eq!(
+            rs2.call(&make_req(RequestCode::SetFocusWindow, &SetFocusWindowRequest { handle: r_win2, ..Default::default() }, Vec::new(), 0)).error(),
+            c2.call(&make_req(RequestCode::SetFocusWindow, &SetFocusWindowRequest { handle: c_win2, ..Default::default() }, Vec::new(), 0)).error(),
+            "{tname} set_focus_window"
+        );
+
+        let mut kbd = HwInput::default();
+        kbd.kbd = HwInputKbd { r#type: INPUT_KEYBOARD, vkey: 0x41, scan: 0x1E, flags: 0, time: 100, info: 0 };
+        let r_sk: SendHardwareMessageReply = decode_reply(&rs2.call(&make_req(
+            RequestCode::SendHardwareMessage,
+            &SendHardwareMessageRequest { win: r_win2, input: kbd, flags: SEND_HWMSG_INJECTED, ..Default::default() },
+            Vec::new(),
+            0,
+        )));
+        let c_sk: SendHardwareMessageReply = decode_reply(&c2.call(&make_req(
+            RequestCode::SendHardwareMessage,
+            &SendHardwareMessageRequest { win: c_win2, input: kbd, flags: SEND_HWMSG_INJECTED, ..Default::default() },
+            Vec::new(),
+            0,
+        )));
+        assert_eq!(r_sk.wait, c_sk.wait, "{tname} send_hardware_message kbd wait");
+        let r_kgm_r = rs2.call(&make_req(
+            RequestCode::GetMessage,
+            &GetMessageRequest { flags: PM_REMOVE, get_last: u32::MAX, wake_mask: QS_ALLINPUT, changed_mask: QS_ALLINPUT, ..Default::default() },
+            Vec::new(),
+            256,
+        ));
+        let c_kgm_r = c2.call(&make_req(
+            RequestCode::GetMessage,
+            &GetMessageRequest { flags: PM_REMOVE, get_last: u32::MAX, wake_mask: QS_ALLINPUT, changed_mask: QS_ALLINPUT, ..Default::default() },
+            Vec::new(),
+            256,
+        ));
+        assert_eq!(r_kgm_r.error(), STATUS_SUCCESS, "{tname} rs2 kbd get_message");
+        assert_eq!(c_kgm_r.error(), STATUS_SUCCESS, "{tname} c2 kbd get_message");
+        let r_kgm: GetMessageReply = decode_reply(&r_kgm_r);
+        let c_kgm: GetMessageReply = decode_reply(&c_kgm_r);
+        assert_eq!(r_kgm.msg, WM_KEYDOWN, "{tname} rs kbd WM_KEYDOWN");
+        assert_eq!(r_kgm.msg, c_kgm.msg, "{tname} kbd msg parity");
+        assert_eq!(r_kgm.wparam, c_kgm.wparam, "{tname} kbd wparam parity");
+
+        let hid_payload: Vec<u8> = (0u8..12).map(|i| 0xB0 + i).collect();
+        let mut hid = HwInput::default();
+        hid.hw = HwInputHw {
+            r#type: INPUT_HARDWARE,
+            msg: WM_INPUT,
+            wparam: 0,
+            lparam: 0,
+            hid: HidInput { device: 9, usage: 0x0001_0005, count: 1, length: hid_payload.len() as u32 },
+        };
+        assert_eq!(
+            rs2.call(&make_req(RequestCode::SendHardwareMessage, &SendHardwareMessageRequest { win: r_win2, input: hid, flags: SEND_HWMSG_INJECTED, ..Default::default() }, hid_payload.clone(), 0)).error(),
+            c2.call(&make_req(RequestCode::SendHardwareMessage, &SendHardwareMessageRequest { win: c_win2, input: hid, flags: SEND_HWMSG_INJECTED, ..Default::default() }, hid_payload.clone(), 0)).error(),
+            "{tname} send_hardware_message hid"
+        );
+        let r_hgm_r = rs.call(&make_req(
+            RequestCode::GetMessage,
+            &GetMessageRequest { flags: PM_NOREMOVE, get_last: u32::MAX, wake_mask: QS_RAWINPUT | QS_ALLINPUT, changed_mask: QS_ALLINPUT, ..Default::default() },
+            Vec::new(),
+            512,
+        ));
+        let c_hgm_r = c.call(&make_req(
+            RequestCode::GetMessage,
+            &GetMessageRequest { flags: PM_NOREMOVE, get_last: u32::MAX, wake_mask: QS_RAWINPUT | QS_ALLINPUT, changed_mask: QS_ALLINPUT, ..Default::default() },
+            Vec::new(),
+            512,
+        ));
+        assert_eq!(r_hgm_r.error(), STATUS_SUCCESS, "{tname} rs hid get_message");
+        assert_eq!(c_hgm_r.error(), STATUS_SUCCESS, "{tname} c hid get_message");
+        let r_hgm: GetMessageReply = decode_reply(&r_hgm_r);
+        let c_hgm: GetMessageReply = decode_reply(&c_hgm_r);
+        assert_eq!((r_hgm.msg, r_hgm.wparam), (WM_INPUT, RIM_INPUTSINK as u64), "{tname} rs hid WM_INPUT");
+        assert_eq!((r_hgm.msg, r_hgm.wparam), (c_hgm.msg, c_hgm.wparam), "{tname} hid WM_INPUT parity");
+
+        let r_buf = rs.call(&make_req(RequestCode::GetRawinputBuffer, &GetRawinputBufferRequest { header_size: RAWINPUTHEADER_SIZE_64, read_data: 1, ..Default::default() }, Vec::new(), 256));
+        let c_buf = c.call(&make_req(RequestCode::GetRawinputBuffer, &GetRawinputBufferRequest { header_size: RAWINPUTHEADER_SIZE_64, read_data: 1, ..Default::default() }, Vec::new(), 256));
+        assert_eq!(r_buf.error(), c_buf.error(), "{tname} get_rawinput_buffer");
+        let r_br: GetRawinputBufferReply = decode_reply(&r_buf);
+        let c_br: GetRawinputBufferReply = decode_reply(&c_buf);
+        assert_eq!(r_br.count, c_br.count, "{tname} rawinput count parity");
+        assert_eq!(r_br.next_size, c_br.next_size, "{tname} rawinput next_size parity");
+        assert_eq!(u32::from_ne_bytes(r_buf.data[0..4].try_into().unwrap()), RIM_TYPEHID as u32);
+        assert_eq!(r_buf.data[0..4], c_buf.data[0..4], "{tname} RAWHID dwType");
+        assert_eq!(r_buf.data[4..8], c_buf.data[4..8], "{tname} RAWHID dwSize");
+        assert_eq!(r_buf.data[24..44], c_buf.data[24..44], "{tname} RAWHID payload parity");
+        assert_eq!(
+            r_buf.data.len() >= (RAWINPUTHEADER_SIZE_64 as usize + RAWHID_HEADER_SIZE + hid_payload.len()),
+            true
+        );
+
+        drop(r_map);
+        drop(c_map);
+        drop(rs2);
+        drop(c2);
+        drop(rs);
+        drop(c);
+        rs_srv.wait_exit();
+        c_srv.wait_exit();
+    }
 }

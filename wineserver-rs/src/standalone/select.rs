@@ -864,7 +864,7 @@ impl SelectEngine {
         now_mono_ns: i64,
         now_real_ns: i64,
     ) -> SelectOutcome {
-        if cookie == 0 || op_size < 4 || (op_size & 3) != 0 {
+        if cookie == 0 || (op_size & 3) != 0 {
             return SelectOutcome::err(STATUS_INVALID_PARAMETER);
         }
 
@@ -903,6 +903,9 @@ impl SelectEngine {
                 );
             }
             SelectOpcode::Wait | SelectOpcode::WaitAll => {
+                if op_size < 4 {
+                    return SelectOutcome::completed(STATUS_INVALID_PARAMETER, wakeups);
+                }
                 let count = (op_size - 4) / 4;
                 if count > MAXIMUM_WAIT_OBJECTS {
                     return SelectOutcome::completed(STATUS_INVALID_PARAMETER, wakeups);
@@ -2033,5 +2036,55 @@ mod tests {
         assert_eq!(wakeups[0].tid, tid);
         assert_eq!(wakeups[0].reply.signaled, STATUS_THREAD_WAS_SUSPENDED as i32);
         assert!(env.select.is_thread_cooperative(tid));
+    }
+
+    #[test]
+    fn select_op_accepts_zero_size_as_select_none() {
+        let mut env = TestEnv::new();
+        let mut handles = HandleTable::new();
+        let now_mono = 8_000_000_000i64;
+        let now_real = 1_700_000_000_000_000_000i64;
+        let tid = 81u32;
+
+        // Wine C server/thread.c:2104 accepts req->size == 0 as SELECT_NONE.
+        let res = env.select.select_op(
+            1,
+            tid,
+            810,
+            SELECT_ALERTABLE,
+            0,
+            &SelectOp::default(),
+            0,
+            0,
+            ApcResult::default(),
+            &mut env.store,
+            &mut handles,
+            &mut env.sync,
+            now_mono,
+            now_real,
+        );
+        assert_eq!(res.status, crate::protocol::STATUS_TIMEOUT);
+
+        // Passing SelectOpcode::Wait with truncated op_size < 4 must return STATUS_INVALID_PARAMETER.
+        let wait_op = SelectOp {
+            op: SelectOpcode::Wait as i32,
+        };
+        let bad = env.select.select_op(
+            1,
+            tid,
+            811,
+            0,
+            0,
+            &wait_op,
+            0,
+            0,
+            ApcResult::default(),
+            &mut env.store,
+            &mut handles,
+            &mut env.sync,
+            now_mono,
+            now_real,
+        );
+        assert_eq!(bad.status, crate::protocol::STATUS_INVALID_PARAMETER);
     }
 }

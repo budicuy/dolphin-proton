@@ -963,7 +963,16 @@ fn handle_get_object_name(server: &StandaloneServer, tid: u32, req: &RawRequest,
     };
     let name_utf16 = match hdr.kind {
         ObjectKind::Key(kid) => server.registry.query_key_full_name_utf16(kid),
-        _ => server.ns.full_object_name(&server.store, obj),
+        _ => {
+            let ns_name = server.ns.full_object_name(&server.store, obj);
+            if !ns_name.is_empty() {
+                ns_name
+            } else if let Some(fd_id) = resolve_obj_fd_id(server, obj) {
+                server.fds.get_nt_name(fd_id).to_vec()
+            } else {
+                ns_name
+            }
+        }
     };
     let mut bytes = utf16_to_bytes(&name_utf16);
     let total = bytes.len() as u32;
@@ -1269,11 +1278,11 @@ fn handle_select(server: &mut StandaloneServer, tid: u32, req: &RawRequest, repl
     if req.data.len() < apc_res_sz
         || req.data.len() - apc_res_sz < op_sz
         || (op_sz & 3) != 0
-        || op_sz > core::mem::size_of::<SelectOp>()
     {
         write_err(reply, STATUS_INVALID_PARAMETER);
         return;
     }
+    let copy_sz = op_sz.min(core::mem::size_of::<SelectOp>());
     let mut prev_result = ApcResult::default();
     unsafe {
         core::ptr::copy_nonoverlapping(
@@ -1283,12 +1292,12 @@ fn handle_select(server: &mut StandaloneServer, tid: u32, req: &RawRequest, repl
         );
     }
     let mut op = SelectOp::default();
-    if op_sz > 0 {
+    if copy_sz > 0 {
         unsafe {
             core::ptr::copy_nonoverlapping(
                 req.data[apc_res_sz..].as_ptr(),
                 (&mut op as *mut SelectOp).cast::<u8>(),
-                op_sz,
+                copy_sz,
             );
         }
     }
@@ -1302,7 +1311,7 @@ fn handle_select(server: &mut StandaloneServer, tid: u32, req: &RawRequest, repl
         body.flags as u32,
         body.timeout,
         &op,
-        op_sz,
+        copy_sz,
         body.prev_apc,
         prev_result,
         ctx_bytes,
@@ -3057,6 +3066,58 @@ fn handle_ioctl_dispatch(
             write_err(reply, STATUS_NOT_SUPPORTED);
         }
     }
+}
+
+/// Runs a `TokenStore` request handler whose target handle is at offset 12,
+/// resolving Wine `v932` magic pseudo-handles (`0xfffffffa`/`0xfffffffb`/`0xfffffffc`,
+/// etc.) to match `server/handle.c` `get_magic_handle()`.
+fn dispatch_token_handle_req<F>(
+    server: &mut StandaloneServer,
+    tid: u32,
+    req: &RawRequest,
+    reply: &mut RawReply,
+    f: F,
+) where
+    F: FnOnce(
+        &mut crate::standalone::TokenStore,
+        &mut crate::standalone::ObjectStore,
+        &mut crate::standalone::handle::HandleTable,
+        &RawRequest,
+    ) -> RawReply,
+{
+    let Some((pid, pctx)) = pseudo_ctx(&server.procs, &server.threads, tid) else {
+        write_err(reply, STATUS_INVALID_HANDLE);
+        return;
+    };
+    let handle = req.read_u32(12);
+    if is_pseudo_handle(handle) {
+        let Some(obj) = resolve_pseudo_handle(handle, &pctx) else {
+            write_err(reply, STATUS_INVALID_HANDLE);
+            return;
+        };
+        let Some(proc) = server.procs.processes.get_mut(&pid) else {
+            write_err(reply, STATUS_INVALID_HANDLE);
+            return;
+        };
+        let Ok(tmp_h) = proc.handles.alloc(obj, u32::MAX, 0) else {
+            write_err(reply, crate::protocol::STATUS_NO_MEMORY);
+            return;
+        };
+        let mut patched = req.clone();
+        patched.write_u32(12, tmp_h);
+        let out = f(&mut server.tokens, &mut server.store, &mut proc.handles, &patched);
+        let _ = proc.handles.close(tmp_h);
+        assign_reply(reply, out);
+        return;
+    }
+    let Some(proc) = server.procs.processes.get_mut(&pid) else {
+        write_err(reply, STATUS_INVALID_HANDLE);
+        return;
+    };
+    assign_reply(
+        reply,
+        f(&mut server.tokens, &mut server.store, &mut proc.handles, req),
+    );
 }
 
 /// Dispatches a single Wine `v932` request into the Wave 3A + 3B standalone subsystems.
@@ -4892,173 +4953,63 @@ pub fn dispatch_request(
         }
         RequestCode::AdjustTokenPrivileges => {
             server.stats.record_rust(code);
-            let Ok(pid) = current_pid(server, tid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            let Some(proc) = server.procs.get(pid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            assign_reply(
-                reply,
-                server
-                    .tokens
-                    .handle_adjust_token_privileges(&server.store, &proc.handles, req),
-            );
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
+                tokens.handle_adjust_token_privileges(store, handles, r)
+            });
         }
         RequestCode::GetTokenPrivileges => {
             server.stats.record_rust(code);
-            let Ok(pid) = current_pid(server, tid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            let Some(proc) = server.procs.get(pid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            assign_reply(
-                reply,
-                server
-                    .tokens
-                    .handle_get_token_privileges(&server.store, &proc.handles, req),
-            );
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
+                tokens.handle_get_token_privileges(store, handles, r)
+            });
         }
         RequestCode::CheckTokenPrivileges => {
             server.stats.record_rust(code);
-            let Ok(pid) = current_pid(server, tid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            let Some(proc) = server.procs.get(pid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            assign_reply(
-                reply,
-                server
-                    .tokens
-                    .handle_check_token_privileges(&server.store, &proc.handles, req),
-            );
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
+                tokens.handle_check_token_privileges(store, handles, r)
+            });
         }
         RequestCode::DuplicateToken => {
             server.stats.record_rust(code);
-            let Ok(pid) = current_pid(server, tid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            let Some(proc) = server.procs.processes.get_mut(&pid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            assign_reply(
-                reply,
-                server
-                    .tokens
-                    .handle_duplicate_token(&mut server.store, &mut proc.handles, req),
-            );
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
+                tokens.handle_duplicate_token(store, handles, r)
+            });
         }
         RequestCode::FilterToken => {
             server.stats.record_rust(code);
-            let Ok(pid) = current_pid(server, tid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            let Some(proc) = server.procs.processes.get_mut(&pid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            assign_reply(
-                reply,
-                server
-                    .tokens
-                    .handle_filter_token(&mut server.store, &mut proc.handles, req),
-            );
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
+                tokens.handle_filter_token(store, handles, r)
+            });
         }
         RequestCode::AccessCheck => {
             server.stats.record_rust(code);
-            let Ok(pid) = current_pid(server, tid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            let Some(proc) = server.procs.get(pid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            assign_reply(
-                reply,
-                server
-                    .tokens
-                    .handle_access_check(&server.store, &proc.handles, req),
-            );
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
+                tokens.handle_access_check(store, handles, r)
+            });
         }
         RequestCode::GetTokenSid => {
             server.stats.record_rust(code);
-            let Ok(pid) = current_pid(server, tid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            let Some(proc) = server.procs.get(pid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            assign_reply(
-                reply,
-                server
-                    .tokens
-                    .handle_get_token_sid(&server.store, &proc.handles, req),
-            );
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
+                tokens.handle_get_token_sid(store, handles, r)
+            });
         }
         RequestCode::GetTokenGroups => {
             server.stats.record_rust(code);
-            let Ok(pid) = current_pid(server, tid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            let Some(proc) = server.procs.get(pid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            assign_reply(
-                reply,
-                server
-                    .tokens
-                    .handle_get_token_groups(&server.store, &proc.handles, req),
-            );
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
+                tokens.handle_get_token_groups(store, handles, r)
+            });
         }
         RequestCode::GetTokenDefaultDacl => {
             server.stats.record_rust(code);
-            let Ok(pid) = current_pid(server, tid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            let Some(proc) = server.procs.get(pid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            assign_reply(
-                reply,
-                server
-                    .tokens
-                    .handle_get_token_default_dacl(&server.store, &proc.handles, req),
-            );
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
+                tokens.handle_get_token_default_dacl(store, handles, r)
+            });
         }
         RequestCode::SetTokenDefaultDacl => {
             server.stats.record_rust(code);
-            let Ok(pid) = current_pid(server, tid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            let Some(proc) = server.procs.get(pid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            assign_reply(
-                reply,
-                server
-                    .tokens
-                    .handle_set_token_default_dacl(&server.store, &proc.handles, req),
-            );
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
+                tokens.handle_set_token_default_dacl(store, handles, r)
+            });
         }
         RequestCode::AllocateLocallyUniqueId => {
             server.stats.record_rust(code);
@@ -5066,37 +5017,15 @@ pub fn dispatch_request(
         }
         RequestCode::GetTokenInfo => {
             server.stats.record_rust(code);
-            let Ok(pid) = current_pid(server, tid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            let Some(proc) = server.procs.get(pid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            assign_reply(
-                reply,
-                server
-                    .tokens
-                    .handle_get_token_info(&server.store, &proc.handles, req),
-            );
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
+                tokens.handle_get_token_info(store, handles, r)
+            });
         }
         RequestCode::CreateLinkedToken => {
             server.stats.record_rust(code);
-            let Ok(pid) = current_pid(server, tid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            let Some(proc) = server.procs.processes.get_mut(&pid) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
-            };
-            assign_reply(
-                reply,
-                server
-                    .tokens
-                    .handle_create_linked_token(&mut server.store, &mut proc.handles, req),
-            );
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
+                tokens.handle_create_linked_token(store, handles, r)
+            });
         }
 
         // --- Atom (6) ---
@@ -8012,5 +7941,123 @@ mod tests {
             );
             dispatch_request(&mut server, tid, &close, &mut reply);
         }
+    }
+
+    #[test]
+    fn real_ntdll_compat_select_zero_token_pseudo_and_file_object_name() {
+        use crate::protocol::STATUS_TIMEOUT;
+        use crate::protocol_gen::GetTokenSidRequest;
+        use crate::standalone::handle::{
+            PSEUDO_CURRENT_EFFECTIVE_TOKEN, PSEUDO_CURRENT_PROCESS_TOKEN,
+            PSEUDO_CURRENT_THREAD_TOKEN,
+        };
+        let mut server = StandaloneServer::new_for_test();
+        let tid = server.spawn_test_thread();
+        let pid = server.threads.get(tid).unwrap().pid;
+        let mut reply = RawReply::zeroed();
+
+        // 1. Select with body.size == 0 (SELECT_NONE with trailing ApcResult only) must not
+        // return STATUS_INVALID_PARAMETER (matches Wine C server/thread.c:2104).
+        let sel_req = make_req(
+            RequestCode::Select,
+            &SelectRequest {
+                flags: 0,
+                cookie: 0x1234,
+                timeout: 0,
+                size: 0,
+                prev_apc: 0,
+                ..Default::default()
+            },
+            vec![0u8; core::mem::size_of::<ApcResult>()],
+            0,
+        );
+        dispatch_request(&mut server, tid, &sel_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_TIMEOUT);
+
+        // 2. GetTokenSid accepts Wine v932 magic pseudo-handles (0xfffffffc, 0xfffffffa)
+        // and rejects 0xfffffffb when the thread has no impersonation token.
+        let tok_idx = server.tokens.create_admin_token(true, 0, 1, 1);
+        let tok_obj = server.store.insert(
+            ObjectKind::Token(tok_idx),
+            crate::standalone::object::ObjectTypeId::Token,
+            false,
+            Vec::new(),
+        );
+        server.procs.processes.get_mut(&pid).unwrap().token = Some(tok_obj);
+        for pseudo_h in [PSEUDO_CURRENT_PROCESS_TOKEN, PSEUDO_CURRENT_EFFECTIVE_TOKEN] {
+            let sid_req = make_req(
+                RequestCode::GetTokenSid,
+                &GetTokenSidRequest {
+                    handle: pseudo_h,
+                    which_sid: 1, // TokenUser
+                    ..Default::default()
+                },
+                Vec::new(),
+                128,
+            );
+            dispatch_request(&mut server, tid, &sid_req, &mut reply);
+            assert_eq!(reply.error(), STATUS_SUCCESS, "GetTokenSid pseudo={pseudo_h:#x}");
+            assert!(!reply.data.is_empty(), "GetTokenSid pseudo={pseudo_h:#x} returned empty SID");
+        }
+        let thr_tok_req = make_req(
+            RequestCode::GetTokenSid,
+            &GetTokenSidRequest {
+                handle: PSEUDO_CURRENT_THREAD_TOKEN,
+                which_sid: 1,
+                ..Default::default()
+            },
+            Vec::new(),
+            128,
+        );
+        dispatch_request(&mut server, tid, &thr_tok_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_INVALID_HANDLE);
+
+        // 3. GetObjectName on an open File object returns its fd.nt_name (matches Wine C
+        // server/fd.c:2245 default_fd_get_full_name).
+        let nt_name = r"\??\Z:\tmp";
+        let mut cf_data = make_obj_attr(0, OBJ_CASE_INSENSITIVE, nt_name);
+        cf_data.extend_from_slice(b"/tmp");
+        let cf_req = make_req(
+            RequestCode::CreateFile,
+            &CreateFileRequest {
+                access: FILE_READ_DATA,
+                sharing: 7,
+                create: 1, // FILE_OPEN
+                options: 0,
+                ..Default::default()
+            },
+            cf_data,
+            0,
+        );
+        dispatch_request(&mut server, tid, &cf_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let file_h = decode_req::<CreateFileReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .handle;
+        let name_req = make_req(
+            RequestCode::GetObjectName,
+            &GetObjectNameRequest { handle: file_h, ..Default::default() },
+            Vec::new(),
+            512,
+        );
+        dispatch_request(&mut server, tid, &name_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let expected_bytes = utf16_to_bytes(&crate::standalone::ascii_to_utf16(nt_name));
+        let gon_rep = decode_req::<GetObjectNameReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        });
+        assert_eq!(gon_rep.total as usize, expected_bytes.len());
+        assert_eq!(reply.data, expected_bytes);
+
+        let close = make_req(
+            RequestCode::CloseHandle,
+            &CloseHandleRequest { handle: file_h, ..Default::default() },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &close, &mut reply);
     }
 }

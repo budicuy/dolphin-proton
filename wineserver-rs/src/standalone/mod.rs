@@ -34,7 +34,9 @@ use crate::standalone::process::{
 };
 use crate::standalone::select::{SelectEngine, WaitWakeup, clock_monotonic_ns};
 use crate::standalone::sync::SyncEngine;
-use crate::standalone::thread::{ThreadState, ThreadTable, cleanup_exiting_thread};
+use crate::standalone::thread::{
+    ThreadState, ThreadTable, cleanup_exiting_thread, release_object_ref,
+};
 use crate::standalone::token::TokenStore;
 use crate::wire::{create_pipe_cloexec, send_fd_msg, set_nonblocking};
 
@@ -314,7 +316,10 @@ fn write_all_fd_timeout(fd: RawFd, buf: &[u8], timeout: Duration) -> io::Result<
                         "timed out waiting for POLLOUT",
                     ));
                 };
-                let timeout_ms = rem.as_millis().min(i32::MAX as u128) as i32;
+                let timeout_ms = rem
+                    .as_nanos()
+                    .div_ceil(1_000_000)
+                    .min(i32::MAX as u128) as i32;
                 let mut pfd = libc::pollfd {
                     fd,
                     events: libc::POLLOUT,
@@ -973,7 +978,7 @@ impl StandaloneServer {
             drop(req_w);
 
             let machine = self.procs.native_machine;
-            let (pid, _proc_obj) = self.procs.create_bootstrap_process(
+            let (pid, proc_obj) = self.procs.create_bootstrap_process(
                 &mut self.store,
                 &mut self.sync,
                 &mut self.tokens,
@@ -994,6 +999,15 @@ impl StandaloneServer {
                 false,
                 false,
             ) else {
+                release_object_ref(
+                    proc_obj,
+                    &mut self.store,
+                    &mut self.procs,
+                    &mut self.threads,
+                    &mut self.sync,
+                    &mut self.select,
+                    &mut self.tokens,
+                );
                 continue;
             };
             self.had_client = true;
@@ -1417,5 +1431,6 @@ mod tests {
         // Verify thread 2 still alive and no APC was delivered to terminated tid1.
         assert!(server.threads.get(tid2).is_some());
         assert!(server.select.pending_wait(tid1).is_none());
+        assert_eq!(server.select.user_apc_count(tid1), 0);
     }
 }

@@ -1435,20 +1435,33 @@ fn oracle_apc_job_atom_registry_and_token() {
         rs.call(&make_req(RequestCode::SetKeyValue, &SetKeyValueRequest { hkey: rhk, r#type: REG_DWORD as i32, namelen: vname.len() as u32, ..Default::default() }, sv_data.clone(), 0)).error(),
         c.call(&make_req(RequestCode::SetKeyValue, &SetKeyValueRequest { hkey: chk, r#type: REG_DWORD as i32, namelen: vname.len() as u32, ..Default::default() }, sv_data, 0)).error()
     );
-    // QueryEvent is invalid on inproc syncs (Wine C asserts in server/event.c:448);
-    // verify the real /dev/ntsync event fd received via SCM_RIGHTS is signaled on both servers.
-    let rs_sf = rs.call(&make_req(RequestCode::GetInprocSyncFd, &GetInprocSyncFdRequest { handle: rev, ..Default::default() }, Vec::new(), 0));
-    let c_sf = c.call(&make_req(RequestCode::GetInprocSyncFd, &GetInprocSyncFdRequest { handle: cev, ..Default::default() }, Vec::new(), 0));
-    assert_eq!(rs_sf.error(), STATUS_SUCCESS);
-    assert_eq!(c_sf.error(), STATUS_SUCCESS);
-    let (_, rs_ev_fd) = rs.recv_server_fd_timeout(2000).expect("rust notify ntsync fd");
-    let (_, c_ev_fd) = c.recv_server_fd_timeout(2000).expect("c notify ntsync fd");
-    let mut rs_ev_args = NtsyncEventArgs::default();
-    let mut c_ev_args = NtsyncEventArgs::default();
-    assert_eq!(unsafe { libc::ioctl(rs_ev_fd.as_raw_fd(), NTSYNC_IOC_EVENT_READ, &mut rs_ev_args) }, 0);
-    assert_eq!(unsafe { libc::ioctl(c_ev_fd.as_raw_fd(), NTSYNC_IOC_EVENT_READ, &mut c_ev_args) }, 0);
-    assert_eq!(rs_ev_args.signaled, c_ev_args.signaled);
-    assert_eq!(rs_ev_args.signaled, 1);
+    let rs_ntsync = rs.inproc_device != 0 && rs.inproc_device != FSYNC_USED_BY_SERVER;
+    let c_ntsync = c.inproc_device != 0 && c.inproc_device != FSYNC_USED_BY_SERVER;
+    if rs_ntsync && c_ntsync {
+        // QueryEvent is invalid on inproc syncs (Wine C asserts in server/event.c:448);
+        // verify the real /dev/ntsync event fd received via SCM_RIGHTS is signaled on both servers.
+        let rs_sf = rs.call(&make_req(RequestCode::GetInprocSyncFd, &GetInprocSyncFdRequest { handle: rev, ..Default::default() }, Vec::new(), 0));
+        let c_sf = c.call(&make_req(RequestCode::GetInprocSyncFd, &GetInprocSyncFdRequest { handle: cev, ..Default::default() }, Vec::new(), 0));
+        assert_eq!(rs_sf.error(), STATUS_SUCCESS);
+        assert_eq!(c_sf.error(), STATUS_SUCCESS);
+        let (_, rs_ev_fd) = rs.recv_server_fd_timeout(2000).expect("rust notify ntsync fd");
+        let (_, c_ev_fd) = c.recv_server_fd_timeout(2000).expect("c notify ntsync fd");
+        let mut rs_ev_args = NtsyncEventArgs::default();
+        let mut c_ev_args = NtsyncEventArgs::default();
+        assert_eq!(unsafe { libc::ioctl(rs_ev_fd.as_raw_fd(), NTSYNC_IOC_EVENT_READ, &mut rs_ev_args) }, 0);
+        assert_eq!(unsafe { libc::ioctl(c_ev_fd.as_raw_fd(), NTSYNC_IOC_EVENT_READ, &mut c_ev_args) }, 0);
+        assert_eq!(rs_ev_args.signaled, c_ev_args.signaled);
+        assert_eq!(rs_ev_args.signaled, 1);
+    } else if rs.inproc_device == 0 && c.inproc_device == 0 {
+        let rs_qe = rs.call(&make_req(RequestCode::QueryEvent, &QueryEventRequest { handle: rev, ..Default::default() }, Vec::new(), 0));
+        let c_qe = c.call(&make_req(RequestCode::QueryEvent, &QueryEventRequest { handle: cev, ..Default::default() }, Vec::new(), 0));
+        assert_eq!(rs_qe.error(), STATUS_SUCCESS);
+        assert_eq!(c_qe.error(), STATUS_SUCCESS);
+        let rs_state = decode_reply::<QueryEventReply>(&rs_qe).state;
+        let c_state = decode_reply::<QueryEventReply>(&c_qe).state;
+        assert_eq!(rs_state, c_state);
+        assert_eq!(rs_state, 1);
+    }
 
     let rgv = rs.call(&make_req(RequestCode::GetKeyValue, &GetKeyValueRequest { hkey: rhk, ..Default::default() }, vname.clone(), 64));
     let cgv = c.call(&make_req(RequestCode::GetKeyValue, &GetKeyValueRequest { hkey: chk, ..Default::default() }, vname.clone(), 64));

@@ -648,23 +648,16 @@ fn token_access_check(
             ACCESS_DENIED_ACE_TYPE => {
                 if token.sid_present(&ace.sid, true) {
                     let access = map_generic_mask(ace.mask, mapping);
-                    if (desired_access & MAXIMUM_ALLOWED) != 0 {
-                        denied_access |= access;
-                    } else {
-                        denied_access |= access & !current_access;
-                        if (desired_access & denied_access) != 0 {
-                            break;
-                        }
+                    denied_access |= access & !current_access;
+                    if (desired_access & MAXIMUM_ALLOWED) == 0 && (desired_access & denied_access) != 0
+                    {
+                        break;
                     }
                 }
             }
             ACCESS_ALLOWED_ACE_TYPE if token.sid_present(&ace.sid, false) => {
                 let access = map_generic_mask(ace.mask, mapping);
-                if (desired_access & MAXIMUM_ALLOWED) != 0 {
-                    current_access |= access;
-                } else {
-                    current_access |= access & !denied_access;
-                }
+                current_access |= access & !denied_access;
             }
             _ => {}
         }
@@ -2816,5 +2809,202 @@ mod tests {
         let remaining = decode_luid_attrs(&max_privs.data);
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].luid, SE_CHANGE_NOTIFY_PRIVILEGE);
+    }
+
+    #[test]
+    fn maximum_allowed_respects_nt_ace_ordering() {
+        let mut tokens = TokenStore::new();
+        let mut objects = ObjectStore::new();
+        let mut handles = HandleTable::new();
+
+        let admin_idx = tokens.create_default_admin_token();
+        let admin_obj = objects.insert(
+            ObjectKind::Token(admin_idx),
+            ObjectTypeId::Token,
+            false,
+            Vec::new(),
+        );
+        let admin_h = handles.alloc(admin_obj, TOKEN_ALL_ACCESS, 0).unwrap();
+        assert!(objects.grab_for_handle(admin_obj));
+
+        let dup_rep = tokens.handle_duplicate_token(
+            &mut objects,
+            &mut handles,
+            &make_req(
+                RequestCode::DuplicateToken,
+                &DuplicateTokenRequest {
+                    handle: admin_h,
+                    access: TOKEN_ALL_ACCESS,
+                    primary: 0,
+                    impersonation_level: SECURITY_IMPERSONATION,
+                    ..Default::default()
+                },
+                empty_objattr(0),
+                0,
+            ),
+        );
+        assert_eq!(dup_rep.error(), STATUS_SUCCESS);
+        let imp_h = decode_rep::<DuplicateTokenReply>(&dup_rep).new_handle;
+
+        let mapping = GenericMap {
+            read: 0x0002_0001,
+            write: 0x0002_0002,
+            exec: 0x0002_0004,
+            all: 0x001F_0007,
+        };
+
+        // 1. Non-canonical [ALLOW 0x1, DENY 0x1|0x4, ALLOW 0x2|0x4] with MAXIMUM_ALLOWED grants 0x3.
+        let non_canon_dacl = encode_acl(&[
+            Ace {
+                ace_type: ACCESS_ALLOWED_ACE_TYPE,
+                flags: 0,
+                mask: 0x1,
+                sid: Sid::world(),
+            },
+            Ace {
+                ace_type: ACCESS_DENIED_ACE_TYPE,
+                flags: 0,
+                mask: 0x1 | 0x4,
+                sid: Sid::builtin_admins(),
+            },
+            Ace {
+                ace_type: ACCESS_ALLOWED_ACE_TYPE,
+                flags: 0,
+                mask: 0x2 | 0x4,
+                sid: Sid::world(),
+            },
+        ]);
+        let non_canon_sd = encode_sd(
+            SE_DACL_PRESENT,
+            Some(&Sid::local_system()),
+            Some(&Sid::builtin_admins()),
+            None,
+            Some(&non_canon_dacl),
+        );
+        let ac_nc = decode_rep::<AccessCheckReply>(&tokens.handle_access_check(
+            &objects,
+            &handles,
+            &make_req(
+                RequestCode::AccessCheck,
+                &AccessCheckRequest {
+                    handle: imp_h,
+                    desired_access: MAXIMUM_ALLOWED,
+                    mapping,
+                    ..Default::default()
+                },
+                non_canon_sd,
+                64,
+            ),
+        ));
+        assert_eq!(ac_nc.access_status, STATUS_SUCCESS);
+        assert_eq!(ac_nc.access_granted, 0x3);
+
+        // 2. DENY ACE must not strip owner rights (READ_CONTROL | WRITE_DAC).
+        let owner_dacl = encode_acl(&[
+            Ace {
+                ace_type: ACCESS_DENIED_ACE_TYPE,
+                flags: 0,
+                mask: READ_CONTROL | WRITE_DAC | 0x4,
+                sid: Sid::builtin_admins(),
+            },
+            Ace {
+                ace_type: ACCESS_ALLOWED_ACE_TYPE,
+                flags: 0,
+                mask: 0x2 | 0x4,
+                sid: Sid::world(),
+            },
+        ]);
+        let owner_sd = encode_sd(
+            SE_DACL_PRESENT,
+            Some(&Sid::local_user()),
+            Some(&Sid::builtin_admins()),
+            None,
+            Some(&owner_dacl),
+        );
+        let ac_owner = decode_rep::<AccessCheckReply>(&tokens.handle_access_check(
+            &objects,
+            &handles,
+            &make_req(
+                RequestCode::AccessCheck,
+                &AccessCheckRequest {
+                    handle: imp_h,
+                    desired_access: MAXIMUM_ALLOWED,
+                    mapping,
+                    ..Default::default()
+                },
+                owner_sd,
+                64,
+            ),
+        ));
+        assert_eq!(ac_owner.access_status, STATUS_SUCCESS);
+        assert_eq!(ac_owner.access_granted, READ_CONTROL | WRITE_DAC | 0x2);
+
+        // 3. DENY ACE must not strip ACCESS_SYSTEM_SECURITY granted via SeSecurityPrivilege.
+        let mut ct_data = empty_objattr(0);
+        ct_data.extend_from_slice(&Sid::local_user().to_bytes());
+        ct_data.extend_from_slice(&(SE_GROUP_ENABLED | SE_GROUP_MANDATORY).to_ne_bytes());
+        ct_data.extend_from_slice(&Sid::world().to_bytes());
+        ct_data.extend_from_slice(&encode_luid_attrs(&[LuidAttr {
+            luid: SE_SECURITY_PRIVILEGE,
+            attrs: SE_PRIVILEGE_ENABLED,
+        }]));
+        let ct_rep = tokens.handle_create_token(
+            &mut objects,
+            &mut handles,
+            &make_req(
+                RequestCode::CreateToken,
+                &CreateTokenRequest {
+                    access: TOKEN_ALL_ACCESS,
+                    primary: 0,
+                    impersonation_level: SECURITY_IMPERSONATION,
+                    group_count: 1,
+                    primary_group: 0,
+                    priv_count: 1,
+                    ..Default::default()
+                },
+                ct_data,
+                0,
+            ),
+        );
+        assert_eq!(ct_rep.error(), STATUS_SUCCESS);
+        let sec_h = decode_rep::<CreateTokenReply>(&ct_rep).token;
+        let sec_dacl = encode_acl(&[
+            Ace {
+                ace_type: ACCESS_DENIED_ACE_TYPE,
+                flags: 0,
+                mask: ACCESS_SYSTEM_SECURITY | 0x4,
+                sid: Sid::world(),
+            },
+            Ace {
+                ace_type: ACCESS_ALLOWED_ACE_TYPE,
+                flags: 0,
+                mask: 0x1 | 0x4,
+                sid: Sid::world(),
+            },
+        ]);
+        let sec_sd = encode_sd(
+            SE_DACL_PRESENT,
+            Some(&Sid::local_system()),
+            Some(&Sid::builtin_admins()),
+            None,
+            Some(&sec_dacl),
+        );
+        let ac_sec = decode_rep::<AccessCheckReply>(&tokens.handle_access_check(
+            &objects,
+            &handles,
+            &make_req(
+                RequestCode::AccessCheck,
+                &AccessCheckRequest {
+                    handle: sec_h,
+                    desired_access: MAXIMUM_ALLOWED | ACCESS_SYSTEM_SECURITY,
+                    mapping,
+                    ..Default::default()
+                },
+                sec_sd,
+                64,
+            ),
+        ));
+        assert_eq!(ac_sec.access_status, STATUS_SUCCESS);
+        assert_eq!(ac_sec.access_granted, ACCESS_SYSTEM_SECURITY | 0x1);
     }
 }

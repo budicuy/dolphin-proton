@@ -343,6 +343,11 @@ impl SelectEngine {
         self.waits.get(&tid)
     }
 
+    #[cfg(test)]
+    pub fn user_apc_count(&self, tid: u32) -> usize {
+        self.user_apcs.get(&tid).map_or(0, VecDeque::len)
+    }
+
     fn is_object_signaled(
         &self,
         obj: ObjectId,

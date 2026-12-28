@@ -184,7 +184,7 @@ impl FsyncShm {
             libc::shm_open(
                 name.as_ptr(),
                 libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
-                0o644,
+                0o600,
             )
         };
         if raw_fd < 0 {
@@ -2845,7 +2845,12 @@ mod tests {
         let direct_ino = unique_ino();
         let direct_path = format!("/dev/shm{}", format_fsync_shm_name(direct_ino));
         if let Ok(mut shm) = FsyncShm::open(direct_ino) {
+            use std::os::unix::fs::PermissionsExt;
             assert!(Path::new(&direct_path).exists());
+            assert_eq!(
+                std::fs::metadata(&direct_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
 
             // (a) Process A grabs, frees, and exits while server object stays live.
             let idx = shm.alloc_slot(0, 0xdead_beef_u32 as i32).unwrap();

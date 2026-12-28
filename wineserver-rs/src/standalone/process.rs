@@ -2896,7 +2896,13 @@ pub fn handle_resume_process(
     let now_mono = crate::standalone::select::clock_monotonic_ns();
     let tids = match procs.get_mut(pid) {
         Some(p) => {
-            p.suspend = p.suspend.saturating_sub(1);
+            if p.suspend == 0 {
+                return (
+                    encode_reply(&ResumeProcessReply::default(), Vec::new()),
+                    Vec::new(),
+                );
+            }
+            p.suspend -= 1;
             p.threads.clone()
         }
         None => return (err_reply(STATUS_INVALID_HANDLE), Vec::new()),
@@ -4194,5 +4200,84 @@ mod tests {
         );
         assert_eq!(res_rep2.error(), STATUS_SUCCESS);
         assert_eq!(h.procs.get(child_pid).unwrap().suspend, 0);
+    }
+
+    #[test]
+    fn unmatched_resume_process_leaves_suspended_thread_paused() {
+        let mut h = Harness::new();
+        let (_cs, ss) = create_unix_socketpair().unwrap();
+        h.procs.get_mut(h.parent_pid).unwrap().push_pending_fd(71, ss);
+        let (np, _) = handle_new_process(
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::NewProcess,
+                &NewProcessRequest {
+                    socket_fd: 71,
+                    access: PROCESS_ALL_ACCESS,
+                    machine: IMAGE_FILE_MACHINE_AMD64,
+                    ..Default::default()
+                },
+                encode_obj_attr(0, 0, &[]),
+            ),
+        );
+        let child_pid = np.read_u32(12);
+        let child_h = np.read_u32(16);
+
+        let (nt, _) = crate::standalone::thread::handle_new_thread(
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::NewThread,
+                &crate::protocol::NewThreadRequest {
+                    process: child_h,
+                    access: crate::standalone::thread::THREAD_ALL_ACCESS,
+                    request_fd: -1,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        let child_tid = nt.read_u32(8);
+        assert_eq!(h.procs.get(child_pid).unwrap().suspend, 0);
+
+        let old = h.select.suspend_thread_state(child_tid, false).unwrap();
+        h.threads.get_mut(child_tid).unwrap().suspend_count = old + 1;
+        assert_eq!(h.threads.get(child_tid).unwrap().suspend_count, 1);
+
+        let (res_rep, wakeups) = handle_resume_process(
+            &mut h.procs,
+            &mut h.threads,
+            &h.store,
+            &mut h.sync,
+            &mut h.select,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::ResumeProcess,
+                &ResumeProcessRequest {
+                    handle: child_h,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        assert_eq!(res_rep.error(), STATUS_SUCCESS);
+        assert!(wakeups.is_empty());
+        assert_eq!(h.procs.get(child_pid).unwrap().suspend, 0);
+        assert_eq!(h.threads.get(child_tid).unwrap().suspend_count, 1);
+        let (prev_count, _) = h
+            .select
+            .resume_thread_state(child_tid, &h.store, &mut h.sync, 0);
+        assert_eq!(prev_count, 1);
     }
 }

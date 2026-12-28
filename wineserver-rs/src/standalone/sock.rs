@@ -3825,6 +3825,9 @@ impl SocketEngine {
                 }
                 let access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | FILE_READ_DATA;
                 let (accept_id, _) = resolve_socket_handle(store, procs, threads, cur_tid, accept_handle, access)?;
+                if accept_id == sock_id {
+                    return Err(STATUS_INVALID_PARAMETER);
+                }
                 if self.sockets.get(accept_id).is_some_and(|a| {
                     a.accept_pending_listener.is_some() || a.accept_recv_req.is_some()
                 }) {
@@ -6976,6 +6979,18 @@ mod tests {
         // Guard: IOCTL_AFD_WINE_DEFER rejects self-deferral.
         assert_eq!(
             env.ioctl(lsid, IOCTL_AFD_WINE_DEFER, &lh.to_ne_bytes(), 0, None)
+                .unwrap_err(),
+            STATUS_INVALID_PARAMETER
+        );
+
+        // Guard: IOCTL_AFD_WINE_ACCEPT_INTO rejects accept_id == sock_id.
+        let mut self_acc = [0u8; AFD_ACCEPT_INTO_PARAMS_SIZE];
+        self_acc[0..4].copy_from_slice(&lh.to_ne_bytes());
+        self_acc[4..8].copy_from_slice(&0u32.to_ne_bytes());
+        self_acc[8..12].copy_from_slice(&20u32.to_ne_bytes());
+        let self_acc_aid = env.new_async(lsid, AsyncQueueType::Read);
+        assert_eq!(
+            env.ioctl(lsid, IOCTL_AFD_WINE_ACCEPT_INTO, &self_acc, 40, Some(self_acc_aid))
                 .unwrap_err(),
             STATUS_INVALID_PARAMETER
         );

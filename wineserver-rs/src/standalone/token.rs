@@ -716,6 +716,27 @@ fn err_reply(status: u32) -> RawReply {
     reply
 }
 
+fn resolve_token_handle_with_pseudo(
+    objects: &ObjectStore,
+    handles: &HandleTable,
+    handle: u32,
+    access: u32,
+    pseudo: Option<(ObjectId, u32)>,
+) -> Result<(usize, u32), u32> {
+    if let Some((obj, pseudo_access)) = pseudo {
+        let hdr = objects.get(obj).ok_or(STATUS_INVALID_HANDLE)?;
+        let ObjectKind::Token(token_idx) = hdr.kind else {
+            return Err(STATUS_OBJECT_TYPE_MISMATCH);
+        };
+        let capped = pseudo_access & ObjectTypeId::Token.valid_access();
+        if (capped & access) != access {
+            return Err(STATUS_ACCESS_DENIED);
+        }
+        return Ok((token_idx, capped));
+    }
+    resolve_token_handle(objects, handles, handle, access)
+}
+
 fn resolve_token_handle(
     objects: &ObjectStore,
     handles: &HandleTable,
@@ -1123,15 +1144,26 @@ impl TokenStore {
         handles: &HandleTable,
         req: &RawRequest,
     ) -> RawReply {
+        self.handle_adjust_token_privileges_with_pseudo(objects, handles, req, None)
+    }
+
+    pub fn handle_adjust_token_privileges_with_pseudo(
+        &mut self,
+        objects: &ObjectStore,
+        handles: &HandleTable,
+        req: &RawRequest,
+        pseudo: Option<(ObjectId, u32)>,
+    ) -> RawReply {
         let body: AdjustTokenPrivilegesRequest = decode_req(req);
         let mut needed = TOKEN_ADJUST_PRIVILEGES;
         if body.get_modified_state != 0 {
             needed |= TOKEN_QUERY;
         }
-        let (tok_idx, _) = match resolve_token_handle(objects, handles, body.handle, needed) {
-            Ok(v) => v,
-            Err(status) => return err_reply(status),
-        };
+        let (tok_idx, _) =
+            match resolve_token_handle_with_pseudo(objects, handles, body.handle, needed, pseudo) {
+                Ok(v) => v,
+                Err(status) => return err_reply(status),
+            };
         let want_saved = body.get_modified_state != 0;
         let mut saved = Vec::new();
         let mut status = STATUS_SUCCESS;
@@ -1211,8 +1243,24 @@ impl TokenStore {
         handles: &HandleTable,
         req: &RawRequest,
     ) -> RawReply {
+        self.handle_get_token_privileges_with_pseudo(objects, handles, req, None)
+    }
+
+    pub fn handle_get_token_privileges_with_pseudo(
+        &self,
+        objects: &ObjectStore,
+        handles: &HandleTable,
+        req: &RawRequest,
+        pseudo: Option<(ObjectId, u32)>,
+    ) -> RawReply {
         let body: GetTokenPrivilegesRequest = decode_req(req);
-        let (tok_idx, _) = match resolve_token_handle(objects, handles, body.handle, TOKEN_QUERY) {
+        let (tok_idx, _) = match resolve_token_handle_with_pseudo(
+            objects,
+            handles,
+            body.handle,
+            TOKEN_QUERY,
+            pseudo,
+        ) {
             Ok(v) => v,
             Err(status) => return err_reply(status),
         };
@@ -1248,8 +1296,24 @@ impl TokenStore {
         handles: &HandleTable,
         req: &RawRequest,
     ) -> RawReply {
+        self.handle_check_token_privileges_with_pseudo(objects, handles, req, None)
+    }
+
+    pub fn handle_check_token_privileges_with_pseudo(
+        &self,
+        objects: &ObjectStore,
+        handles: &HandleTable,
+        req: &RawRequest,
+        pseudo: Option<(ObjectId, u32)>,
+    ) -> RawReply {
         let body: CheckTokenPrivilegesRequest = decode_req(req);
-        let (tok_idx, _) = match resolve_token_handle(objects, handles, body.handle, TOKEN_QUERY) {
+        let (tok_idx, _) = match resolve_token_handle_with_pseudo(
+            objects,
+            handles,
+            body.handle,
+            TOKEN_QUERY,
+            pseudo,
+        ) {
             Ok(v) => v,
             Err(status) => return err_reply(status),
         };
@@ -1279,16 +1343,31 @@ impl TokenStore {
         handles: &mut HandleTable,
         req: &RawRequest,
     ) -> RawReply {
+        self.handle_duplicate_token_with_pseudo(objects, handles, req, None)
+    }
+
+    pub fn handle_duplicate_token_with_pseudo(
+        &mut self,
+        objects: &mut ObjectStore,
+        handles: &mut HandleTable,
+        req: &RawRequest,
+        pseudo: Option<(ObjectId, u32)>,
+    ) -> RawReply {
         let body: DuplicateTokenRequest = decode_req(req);
         let (objattr, sd, _name, _after) = match parse_object_attributes(&req.data) {
             Ok(parsed) => parsed,
             Err(status) => return err_reply(status),
         };
-        let (src_idx, src_access) =
-            match resolve_token_handle(objects, handles, body.handle, TOKEN_DUPLICATE) {
-                Ok(v) => v,
-                Err(status) => return err_reply(status),
-            };
+        let (src_idx, src_access) = match resolve_token_handle_with_pseudo(
+            objects,
+            handles,
+            body.handle,
+            TOKEN_DUPLICATE,
+            pseudo,
+        ) {
+            Ok(v) => v,
+            Err(status) => return err_reply(status),
+        };
         let new_idx = match self.duplicate_token_inner(
             src_idx,
             body.primary != 0,
@@ -1301,9 +1380,9 @@ impl TokenStore {
             Err(status) => return err_reply(status),
         };
         let access = if body.access != 0 {
-            ObjectTypeId::Token.map_access(body.access)
+            ObjectTypeId::Token.map_access(body.access) & ObjectTypeId::Token.valid_access()
         } else {
-            src_access
+            src_access & ObjectTypeId::Token.valid_access()
         };
         let flags = if (objattr.attributes & OBJ_INHERIT) != 0 {
             HANDLE_FLAG_INHERIT
@@ -1328,12 +1407,27 @@ impl TokenStore {
         handles: &mut HandleTable,
         req: &RawRequest,
     ) -> RawReply {
+        self.handle_filter_token_with_pseudo(objects, handles, req, None)
+    }
+
+    pub fn handle_filter_token_with_pseudo(
+        &mut self,
+        objects: &mut ObjectStore,
+        handles: &mut HandleTable,
+        req: &RawRequest,
+        pseudo: Option<(ObjectId, u32)>,
+    ) -> RawReply {
         let body: FilterTokenRequest = decode_req(req);
-        let (src_idx, src_access) =
-            match resolve_token_handle(objects, handles, body.handle, TOKEN_DUPLICATE) {
-                Ok(v) => v,
-                Err(status) => return err_reply(status),
-            };
+        let (src_idx, src_access) = match resolve_token_handle_with_pseudo(
+            objects,
+            handles,
+            body.handle,
+            TOKEN_DUPLICATE,
+            pseudo,
+        ) {
+            Ok(v) => v,
+            Err(status) => return err_reply(status),
+        };
         let Some(src) = self.get(src_idx) else {
             return err_reply(STATUS_INVALID_HANDLE);
         };
@@ -1367,7 +1461,8 @@ impl TokenStore {
             Ok(i) => i,
             Err(status) => return err_reply(status),
         };
-        match self.alloc_new_token_handle(objects, handles, new_idx, src_access, 0, Vec::new()) {
+        let access = src_access & ObjectTypeId::Token.valid_access();
+        match self.alloc_new_token_handle(objects, handles, new_idx, access, 0, Vec::new()) {
             Ok(new_handle) => encode_reply(
                 &FilterTokenReply {
                     new_handle,
@@ -1385,11 +1480,27 @@ impl TokenStore {
         handles: &HandleTable,
         req: &RawRequest,
     ) -> RawReply {
+        self.handle_access_check_with_pseudo(objects, handles, req, None)
+    }
+
+    pub fn handle_access_check_with_pseudo(
+        &self,
+        objects: &ObjectStore,
+        handles: &HandleTable,
+        req: &RawRequest,
+        pseudo: Option<(ObjectId, u32)>,
+    ) -> RawReply {
         let body: AccessCheckRequest = decode_req(req);
         let Some(sd) = parse_sd(&req.data) else {
             return err_reply(STATUS_ACCESS_VIOLATION);
         };
-        let (tok_idx, _) = match resolve_token_handle(objects, handles, body.handle, TOKEN_QUERY) {
+        let (tok_idx, _) = match resolve_token_handle_with_pseudo(
+            objects,
+            handles,
+            body.handle,
+            TOKEN_QUERY,
+            pseudo,
+        ) {
             Ok(v) => v,
             Err(status) => return err_reply(status),
         };
@@ -1431,8 +1542,24 @@ impl TokenStore {
         handles: &HandleTable,
         req: &RawRequest,
     ) -> RawReply {
+        self.handle_get_token_sid_with_pseudo(objects, handles, req, None)
+    }
+
+    pub fn handle_get_token_sid_with_pseudo(
+        &self,
+        objects: &ObjectStore,
+        handles: &HandleTable,
+        req: &RawRequest,
+        pseudo: Option<(ObjectId, u32)>,
+    ) -> RawReply {
         let body: GetTokenSidRequest = decode_req(req);
-        let (tok_idx, _) = match resolve_token_handle(objects, handles, body.handle, TOKEN_QUERY) {
+        let (tok_idx, _) = match resolve_token_handle_with_pseudo(
+            objects,
+            handles,
+            body.handle,
+            TOKEN_QUERY,
+            pseudo,
+        ) {
             Ok(v) => v,
             Err(status) => return err_reply(status),
         };
@@ -1474,8 +1601,24 @@ impl TokenStore {
         handles: &HandleTable,
         req: &RawRequest,
     ) -> RawReply {
+        self.handle_get_token_groups_with_pseudo(objects, handles, req, None)
+    }
+
+    pub fn handle_get_token_groups_with_pseudo(
+        &self,
+        objects: &ObjectStore,
+        handles: &HandleTable,
+        req: &RawRequest,
+        pseudo: Option<(ObjectId, u32)>,
+    ) -> RawReply {
         let body: GetTokenGroupsRequest = decode_req(req);
-        let (tok_idx, _) = match resolve_token_handle(objects, handles, body.handle, TOKEN_QUERY) {
+        let (tok_idx, _) = match resolve_token_handle_with_pseudo(
+            objects,
+            handles,
+            body.handle,
+            TOKEN_QUERY,
+            pseudo,
+        ) {
             Ok(v) => v,
             Err(status) => return err_reply(status),
         };
@@ -1525,8 +1668,24 @@ impl TokenStore {
         handles: &HandleTable,
         req: &RawRequest,
     ) -> RawReply {
+        self.handle_get_token_default_dacl_with_pseudo(objects, handles, req, None)
+    }
+
+    pub fn handle_get_token_default_dacl_with_pseudo(
+        &self,
+        objects: &ObjectStore,
+        handles: &HandleTable,
+        req: &RawRequest,
+        pseudo: Option<(ObjectId, u32)>,
+    ) -> RawReply {
         let body: GetTokenDefaultDaclRequest = decode_req(req);
-        let (tok_idx, _) = match resolve_token_handle(objects, handles, body.handle, TOKEN_QUERY) {
+        let (tok_idx, _) = match resolve_token_handle_with_pseudo(
+            objects,
+            handles,
+            body.handle,
+            TOKEN_QUERY,
+            pseudo,
+        ) {
             Ok(v) => v,
             Err(status) => return err_reply(status),
         };
@@ -1564,15 +1723,30 @@ impl TokenStore {
         handles: &HandleTable,
         req: &RawRequest,
     ) -> RawReply {
+        self.handle_set_token_default_dacl_with_pseudo(objects, handles, req, None)
+    }
+
+    pub fn handle_set_token_default_dacl_with_pseudo(
+        &mut self,
+        objects: &ObjectStore,
+        handles: &HandleTable,
+        req: &RawRequest,
+        pseudo: Option<(ObjectId, u32)>,
+    ) -> RawReply {
         let body: SetTokenDefaultDaclRequest = decode_req(req);
         if !req.data.is_empty() && !acl_is_valid(&req.data) {
             return err_reply(STATUS_INVALID_ACL);
         }
-        let (tok_idx, _) =
-            match resolve_token_handle(objects, handles, body.handle, TOKEN_ADJUST_DEFAULT) {
-                Ok(v) => v,
-                Err(status) => return err_reply(status),
-            };
+        let (tok_idx, _) = match resolve_token_handle_with_pseudo(
+            objects,
+            handles,
+            body.handle,
+            TOKEN_ADJUST_DEFAULT,
+            pseudo,
+        ) {
+            Ok(v) => v,
+            Err(status) => return err_reply(status),
+        };
         let Some(tok) = self.get_mut(tok_idx) else {
             return err_reply(STATUS_INVALID_HANDLE);
         };
@@ -1590,8 +1764,24 @@ impl TokenStore {
         handles: &HandleTable,
         req: &RawRequest,
     ) -> RawReply {
+        self.handle_get_token_info_with_pseudo(objects, handles, req, None)
+    }
+
+    pub fn handle_get_token_info_with_pseudo(
+        &self,
+        objects: &ObjectStore,
+        handles: &HandleTable,
+        req: &RawRequest,
+        pseudo: Option<(ObjectId, u32)>,
+    ) -> RawReply {
         let body: GetTokenInfoRequest = decode_req(req);
-        let (tok_idx, _) = match resolve_token_handle(objects, handles, body.handle, TOKEN_QUERY) {
+        let (tok_idx, _) = match resolve_token_handle_with_pseudo(
+            objects,
+            handles,
+            body.handle,
+            TOKEN_QUERY,
+            pseudo,
+        ) {
             Ok(v) => v,
             Err(status) => return err_reply(status),
         };
@@ -1626,8 +1816,24 @@ impl TokenStore {
         handles: &mut HandleTable,
         req: &RawRequest,
     ) -> RawReply {
+        self.handle_create_linked_token_with_pseudo(objects, handles, req, None)
+    }
+
+    pub fn handle_create_linked_token_with_pseudo(
+        &mut self,
+        objects: &mut ObjectStore,
+        handles: &mut HandleTable,
+        req: &RawRequest,
+        pseudo: Option<(ObjectId, u32)>,
+    ) -> RawReply {
         let body: CreateLinkedTokenRequest = decode_req(req);
-        let (tok_idx, _) = match resolve_token_handle(objects, handles, body.handle, TOKEN_QUERY) {
+        let (tok_idx, _) = match resolve_token_handle_with_pseudo(
+            objects,
+            handles,
+            body.handle,
+            TOKEN_QUERY,
+            pseudo,
+        ) {
             Ok(v) => v,
             Err(status) => return err_reply(status),
         };

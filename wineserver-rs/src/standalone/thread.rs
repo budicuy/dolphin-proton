@@ -381,7 +381,7 @@ fn add_process_thread(procs: &mut ProcessTable, pid: u32, tid: u32, is_system: b
     }
 }
 
-fn get_thread_from_handle(
+pub(crate) fn get_thread_from_handle(
     procs: &ProcessTable,
     threads: &ThreadTable,
     store: &ObjectStore,

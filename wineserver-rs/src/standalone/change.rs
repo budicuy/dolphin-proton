@@ -5,14 +5,14 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 
 use crate::protocol::{
-    FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME,
-    FILE_ACTION_RENAMED_OLD_NAME, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_CREATION,
-    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_ACCESS,
-    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SECURITY, FILE_NOTIFY_CHANGE_SIZE,
-    GetDirectoryCacheEntryReply, GetDirectoryCacheEntryRequest, ReadChangeRequest,
-    ReadDirectoryChangesRequest, STATUS_ALERTED, STATUS_BUFFER_TOO_SMALL, STATUS_CANCELLED,
-    STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_OBJECT_TYPE_MISMATCH, STATUS_PENDING,
-    STATUS_SHARING_VIOLATION, STATUS_SUCCESS,
+    EVENT_MODIFY_STATE, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
+    FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME, FILE_NOTIFY_CHANGE_ATTRIBUTES,
+    FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_CHANGE_LAST_ACCESS, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SECURITY,
+    FILE_NOTIFY_CHANGE_SIZE, GetDirectoryCacheEntryReply, GetDirectoryCacheEntryRequest,
+    ReadChangeRequest, ReadDirectoryChangesRequest, STATUS_ACCESS_DENIED, STATUS_ALERTED,
+    STATUS_BUFFER_TOO_SMALL, STATUS_CANCELLED, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
+    STATUS_OBJECT_TYPE_MISMATCH, STATUS_PENDING, STATUS_SHARING_VIOLATION, STATUS_SUCCESS,
 };
 use crate::standalone::async_io::{AsyncCompletionInfo, AsyncEngine, AsyncId, AsyncQueueType};
 use crate::standalone::completion::CompletionEngine;
@@ -759,9 +759,14 @@ impl ChangeEngine {
             return Err(STATUS_INVALID_PARAMETER);
         }
         let event_obj = if req.r#async.event != 0 {
-            let (ev_obj, _access) = resolve_handle(procs, threads, cur_tid, req.r#async.event)?;
+            let (ev_obj, access) = resolve_handle(procs, threads, cur_tid, req.r#async.event)?;
             match store.get(ev_obj).map(|h| &h.kind) {
-                Some(ObjectKind::Event(_)) => Some(ev_obj),
+                Some(ObjectKind::Event(_)) => {
+                    if (access & EVENT_MODIFY_STATE) == 0 {
+                        return Err(STATUS_ACCESS_DENIED);
+                    }
+                    Some(ev_obj)
+                }
                 Some(_) => return Err(STATUS_OBJECT_TYPE_MISMATCH),
                 None => return Err(STATUS_INVALID_HANDLE),
             }
@@ -1455,7 +1460,7 @@ mod tests {
         assert_eq!(closed.len(), 1);
         assert_eq!(closed[0].as_raw_fd(), ifd_before);
         drop(closed);
-        assert_eq!(unsafe { libc::fcntl(ifd_before, libc::F_GETFD) }, -1);
+        assert!(change.inotify_raw_fd().is_none());
 
         // Verify re-arming creates a clean inotify watch without stale inode.wd.
         let (st_rearm, _) = change
@@ -1495,6 +1500,139 @@ mod tests {
         );
         let _ = change.unregister_dir_obj(
             dir_obj3,
+            &mut store,
+            &mut sync,
+            &mut select,
+            &mut completions,
+            &mut procs,
+            &mut threads,
+            &mut asyncs,
+        );
+        let _ = change.drain_closed_fds();
+    }
+
+    #[test]
+    fn read_directory_changes_requires_event_modify_state() {
+        let dir = TempDir::new("event_access");
+        let mut store = ObjectStore::new();
+        let mut sync = SyncEngine::detect(0, true, true);
+        let mut select = SelectEngine::new();
+        let mut completions = CompletionEngine::new();
+        let mut asyncs = AsyncEngine::new();
+        let mut fds = FdCore::new();
+        let mut procs = ProcessTable::new(0x8664);
+        let mut threads = ThreadTable::new();
+        let mut tokens = TokenStore::new();
+        let mut change = ChangeEngine::new();
+
+        let (pid, _) =
+            procs.create_bootstrap_process(&mut store, &mut sync, &mut tokens, None, 0x8664);
+        let (tid, _) = threads
+            .create_bootstrap_thread(&mut procs, &mut store, &mut sync, pid, None, false, false, false)
+            .unwrap();
+        let cpath = CString::new(dir.0.as_os_str().as_bytes()).unwrap();
+        let raw_fd = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        assert!(raw_fd >= 0);
+        let fd_id = fds.create_anonymous_fd(
+            unsafe { OwnedFd::from_raw_fd(raw_fd) },
+            FdOwner::Directory(0),
+            0,
+            true,
+            &mut sync,
+        );
+        fds.set_owner(fd_id, FdOwner::Directory(fd_id));
+        let dir_obj = store.insert(ObjectKind::Dir(fd_id), ObjectTypeId::File, false, Vec::new());
+        change.register_dir_obj(dir_obj, fd_id, &fds);
+        let dir_h = procs
+            .get_mut(pid)
+            .unwrap()
+            .handles
+            .alloc(dir_obj, 0x001F_01FF, 0)
+            .unwrap();
+        store.grab_for_handle(dir_obj);
+
+        let reg = Registry::new_empty();
+        let ns = Namespace::init(&mut store, &reg);
+        let ev_res = sync
+            .create_event(
+                &mut store,
+                &ns,
+                &mut procs.get_mut(pid).unwrap().handles,
+                0x0010_0000, // SYNCHRONIZE only (no EVENT_MODIFY_STATE)
+                true,
+                false,
+                &[0u8; core::mem::size_of::<crate::protocol::ObjectAttributes>()],
+            )
+            .unwrap();
+        let ev_ro = ev_res.handle;
+        let ev_obj = procs.get(pid).unwrap().handles.get(ev_ro).unwrap().obj;
+        let err = change
+            .handle_read_directory_changes(
+                &ReadDirectoryChangesRequest {
+                    filter: FILE_NOTIFY_CHANGE_FILE_NAME,
+                    subtree: 0,
+                    want_data: 0,
+                    r#async: AsyncData {
+                        handle: dir_h,
+                        event: ev_ro,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                tid,
+                &mut procs,
+                &mut threads,
+                &mut store,
+                &fds,
+                &mut sync,
+                &mut select,
+                &mut completions,
+                &mut asyncs,
+            )
+            .unwrap_err();
+        assert_eq!(err, STATUS_ACCESS_DENIED);
+
+        // EVENT_MODIFY_STATE must succeed.
+        let ev_rw = procs
+            .get_mut(pid)
+            .unwrap()
+            .handles
+            .alloc(ev_obj, EVENT_MODIFY_STATE, 0)
+            .unwrap();
+        store.grab_for_handle(ev_obj);
+        let (st, _) = change
+            .handle_read_directory_changes(
+                &ReadDirectoryChangesRequest {
+                    filter: FILE_NOTIFY_CHANGE_FILE_NAME,
+                    subtree: 0,
+                    want_data: 0,
+                    r#async: AsyncData {
+                        handle: dir_h,
+                        event: ev_rw,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                tid,
+                &mut procs,
+                &mut threads,
+                &mut store,
+                &fds,
+                &mut sync,
+                &mut select,
+                &mut completions,
+                &mut asyncs,
+            )
+            .expect("EVENT_MODIFY_STATE should succeed");
+        assert_eq!(st, STATUS_PENDING);
+
+        let _ = change.unregister_dir_obj(
+            dir_obj,
             &mut store,
             &mut sync,
             &mut select,

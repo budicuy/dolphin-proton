@@ -1277,12 +1277,12 @@ fn handle_select(server: &mut StandaloneServer, tid: u32, req: &RawRequest, repl
     let op_sz = body.size as usize;
     if req.data.len() < apc_res_sz
         || req.data.len() - apc_res_sz < op_sz
+        || op_sz > core::mem::size_of::<SelectOp>()
         || (op_sz & 3) != 0
     {
         write_err(reply, STATUS_INVALID_PARAMETER);
         return;
     }
-    let copy_sz = op_sz.min(core::mem::size_of::<SelectOp>());
     let mut prev_result = ApcResult::default();
     unsafe {
         core::ptr::copy_nonoverlapping(
@@ -1292,12 +1292,12 @@ fn handle_select(server: &mut StandaloneServer, tid: u32, req: &RawRequest, repl
         );
     }
     let mut op = SelectOp::default();
-    if copy_sz > 0 {
+    if op_sz > 0 {
         unsafe {
             core::ptr::copy_nonoverlapping(
                 req.data[apc_res_sz..].as_ptr(),
                 (&mut op as *mut SelectOp).cast::<u8>(),
-                copy_sz,
+                op_sz,
             );
         }
     }
@@ -1311,7 +1311,7 @@ fn handle_select(server: &mut StandaloneServer, tid: u32, req: &RawRequest, repl
         body.flags as u32,
         body.timeout,
         &op,
-        copy_sz,
+        op_sz,
         body.prev_apc,
         prev_result,
         ctx_bytes,
@@ -1915,10 +1915,18 @@ fn handle_create_file_dispatch(
                     return;
                 }
                 Some(ObjectKind::ConsoleDevice) => {
-                    let subpath = if resolved.remaining.is_empty() {
+                    let trimmed = resolved
+                        .remaining
+                        .strip_prefix(&[b'\\' as u16])
+                        .unwrap_or(&resolved.remaining);
+                    let subpath = if trimmed.is_empty() {
                         None
                     } else {
-                        ConsoleEngine::lookup_condrv_subpath(&resolved.remaining)
+                        let Some(sub) = ConsoleEngine::lookup_condrv_subpath(trimmed) else {
+                            write_err(reply, STATUS_OBJECT_NAME_NOT_FOUND);
+                            return;
+                        };
+                        Some(sub)
                     };
                     match server.consoles.open_console_object(
                         resolved.object,
@@ -2105,7 +2113,11 @@ fn handle_open_file_object_dispatch(
         let subpath = if trimmed.is_empty() {
             None
         } else {
-            ConsoleEngine::lookup_condrv_subpath(trimmed)
+            let Some(sub) = ConsoleEngine::lookup_condrv_subpath(trimmed) else {
+                write_err(reply, STATUS_OBJECT_NAME_NOT_FOUND);
+                return;
+            };
+            Some(sub)
         };
         match server.consoles.open_console_object(
             robj,
@@ -2150,10 +2162,18 @@ fn handle_open_file_object_dispatch(
         if server.consoles.is_connection(resolved.object)
             || matches!(kind_opt, Some(ObjectKind::ConsoleDevice))
         {
-            let subpath = if resolved.remaining.is_empty() {
+            let trimmed = resolved
+                .remaining
+                .strip_prefix(&[b'\\' as u16])
+                .unwrap_or(&resolved.remaining);
+            let subpath = if trimmed.is_empty() {
                 None
             } else {
-                ConsoleEngine::lookup_condrv_subpath(&resolved.remaining)
+                let Some(sub) = ConsoleEngine::lookup_condrv_subpath(trimmed) else {
+                    write_err(reply, STATUS_OBJECT_NAME_NOT_FOUND);
+                    return;
+                };
+                Some(sub)
             };
             match server.consoles.open_console_object(
                 resolved.object,
@@ -3070,7 +3090,8 @@ fn handle_ioctl_dispatch(
 
 /// Runs a `TokenStore` request handler whose target handle is at offset 12,
 /// resolving Wine `v932` magic pseudo-handles (`0xfffffffa`/`0xfffffffb`/`0xfffffffc`,
-/// etc.) to match `server/handle.c` `get_magic_handle()`.
+/// etc.) directly to `(ObjectId, TOKEN_ALL_ACCESS | SYNCHRONIZE)` without mutating
+/// `proc.handles` or cloning `req.data`.
 fn dispatch_token_handle_req<F>(
     server: &mut StandaloneServer,
     tid: u32,
@@ -3082,6 +3103,7 @@ fn dispatch_token_handle_req<F>(
         &mut crate::standalone::TokenStore,
         &mut crate::standalone::ObjectStore,
         &mut crate::standalone::handle::HandleTable,
+        Option<(ObjectId, u32)>,
         &RawRequest,
     ) -> RawReply,
 {
@@ -3090,33 +3112,35 @@ fn dispatch_token_handle_req<F>(
         return;
     };
     let handle = req.read_u32(12);
-    if is_pseudo_handle(handle) {
+    let pseudo = if is_pseudo_handle(handle) {
         let Some(obj) = resolve_pseudo_handle(handle, &pctx) else {
             write_err(reply, STATUS_INVALID_HANDLE);
             return;
         };
-        let Some(proc) = server.procs.processes.get_mut(&pid) else {
-            write_err(reply, STATUS_INVALID_HANDLE);
+        if !matches!(
+            server.store.get(obj).map(|h| &h.kind),
+            Some(ObjectKind::Token(_))
+        ) {
+            write_err(reply, STATUS_OBJECT_TYPE_MISMATCH);
             return;
-        };
-        let Ok(tmp_h) = proc.handles.alloc(obj, u32::MAX, 0) else {
-            write_err(reply, crate::protocol::STATUS_NO_MEMORY);
-            return;
-        };
-        let mut patched = req.clone();
-        patched.write_u32(12, tmp_h);
-        let out = f(&mut server.tokens, &mut server.store, &mut proc.handles, &patched);
-        let _ = proc.handles.close(tmp_h);
-        assign_reply(reply, out);
-        return;
-    }
+        }
+        Some((obj, crate::standalone::object::ObjectTypeId::Token.valid_access()))
+    } else {
+        None
+    };
     let Some(proc) = server.procs.processes.get_mut(&pid) else {
         write_err(reply, STATUS_INVALID_HANDLE);
         return;
     };
     assign_reply(
         reply,
-        f(&mut server.tokens, &mut server.store, &mut proc.handles, req),
+        f(
+            &mut server.tokens,
+            &mut server.store,
+            &mut proc.handles,
+            pseudo,
+            req,
+        ),
     );
 }
 
@@ -4004,15 +4028,29 @@ pub fn dispatch_request(
             let before_pids = server.live_process_set();
             let before_keys = server.snapshot_process_key_handles();
             let body: crate::protocol::TerminateThreadRequest = decode_req(req);
-            if let Ok((thr_obj, access)) = resolve_handle(&server.procs, &server.threads, tid, body.handle)
-                && (access & 0x0001) != 0
-                && let Some(&ObjectKind::Thread(target_tid)) = server.store.get(thr_obj).map(|h| &h.kind)
-                && target_tid != tid
-            {
+            let target_info = thread::get_thread_from_handle(
+                &server.procs,
+                &server.threads,
+                &server.store,
+                tid,
+                body.handle,
+                crate::protocol::THREAD_TERMINATE,
+            )
+            .ok()
+            .and_then(|target_tid| {
+                let t = server.threads.get(target_tid)?;
+                (target_tid != tid
+                    && t.state != crate::standalone::thread::ThreadState::Terminated)
+                    .then_some((target_tid, t.pid))
+            });
+            if let Some((target_tid, target_pid)) = target_info {
                 server.cleanup_thread_wave3b(target_tid);
-                if let Some(target_pid) = server.threads.get(target_tid).map(|t| t.pid)
-                    && server.procs.get(target_pid).is_some_and(|p| p.running_threads <= 1)
-                {
+                if server.procs.get(target_pid).is_some_and(|p| {
+                    p.threads.contains(&target_tid)
+                        && p.running_threads <= 1
+                        && !p.is_terminating
+                        && p.end_time == 0
+                }) {
                     server.cleanup_process_wave3b(target_pid);
                 }
             }
@@ -4217,6 +4255,10 @@ pub fn dispatch_request(
                 body.handle,
                 crate::protocol::PROCESS_TERMINATE,
             ) && server.threads.get(tid).is_some_and(|t| t.pid != target_pid)
+                && server
+                    .procs
+                    .get(target_pid)
+                    .is_some_and(|p| !p.is_terminating && p.end_time == 0)
             {
                 let target_tids: Vec<u32> = server
                     .procs
@@ -4953,62 +4995,62 @@ pub fn dispatch_request(
         }
         RequestCode::AdjustTokenPrivileges => {
             server.stats.record_rust(code);
-            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
-                tokens.handle_adjust_token_privileges(store, handles, r)
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, pseudo, r| {
+                tokens.handle_adjust_token_privileges_with_pseudo(store, handles, r, pseudo)
             });
         }
         RequestCode::GetTokenPrivileges => {
             server.stats.record_rust(code);
-            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
-                tokens.handle_get_token_privileges(store, handles, r)
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, pseudo, r| {
+                tokens.handle_get_token_privileges_with_pseudo(store, handles, r, pseudo)
             });
         }
         RequestCode::CheckTokenPrivileges => {
             server.stats.record_rust(code);
-            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
-                tokens.handle_check_token_privileges(store, handles, r)
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, pseudo, r| {
+                tokens.handle_check_token_privileges_with_pseudo(store, handles, r, pseudo)
             });
         }
         RequestCode::DuplicateToken => {
             server.stats.record_rust(code);
-            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
-                tokens.handle_duplicate_token(store, handles, r)
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, pseudo, r| {
+                tokens.handle_duplicate_token_with_pseudo(store, handles, r, pseudo)
             });
         }
         RequestCode::FilterToken => {
             server.stats.record_rust(code);
-            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
-                tokens.handle_filter_token(store, handles, r)
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, pseudo, r| {
+                tokens.handle_filter_token_with_pseudo(store, handles, r, pseudo)
             });
         }
         RequestCode::AccessCheck => {
             server.stats.record_rust(code);
-            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
-                tokens.handle_access_check(store, handles, r)
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, pseudo, r| {
+                tokens.handle_access_check_with_pseudo(store, handles, r, pseudo)
             });
         }
         RequestCode::GetTokenSid => {
             server.stats.record_rust(code);
-            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
-                tokens.handle_get_token_sid(store, handles, r)
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, pseudo, r| {
+                tokens.handle_get_token_sid_with_pseudo(store, handles, r, pseudo)
             });
         }
         RequestCode::GetTokenGroups => {
             server.stats.record_rust(code);
-            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
-                tokens.handle_get_token_groups(store, handles, r)
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, pseudo, r| {
+                tokens.handle_get_token_groups_with_pseudo(store, handles, r, pseudo)
             });
         }
         RequestCode::GetTokenDefaultDacl => {
             server.stats.record_rust(code);
-            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
-                tokens.handle_get_token_default_dacl(store, handles, r)
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, pseudo, r| {
+                tokens.handle_get_token_default_dacl_with_pseudo(store, handles, r, pseudo)
             });
         }
         RequestCode::SetTokenDefaultDacl => {
             server.stats.record_rust(code);
-            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
-                tokens.handle_set_token_default_dacl(store, handles, r)
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, pseudo, r| {
+                tokens.handle_set_token_default_dacl_with_pseudo(store, handles, r, pseudo)
             });
         }
         RequestCode::AllocateLocallyUniqueId => {
@@ -5017,14 +5059,14 @@ pub fn dispatch_request(
         }
         RequestCode::GetTokenInfo => {
             server.stats.record_rust(code);
-            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
-                tokens.handle_get_token_info(store, handles, r)
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, pseudo, r| {
+                tokens.handle_get_token_info_with_pseudo(store, handles, r, pseudo)
             });
         }
         RequestCode::CreateLinkedToken => {
             server.stats.record_rust(code);
-            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, r| {
-                tokens.handle_create_linked_token(store, handles, r)
+            dispatch_token_handle_req(server, tid, req, reply, |tokens, store, handles, pseudo, r| {
+                tokens.handle_create_linked_token_with_pseudo(store, handles, r, pseudo)
             });
         }
 
@@ -8059,5 +8101,281 @@ mod tests {
             0,
         );
         dispatch_request(&mut server, tid, &close, &mut reply);
+    }
+
+    #[test]
+    fn reg_test_final_fix_wave_items_1_2_3_5() {
+        use crate::protocol::{
+            DuplicateTokenReply, DuplicateTokenRequest, FilterTokenReply, FilterTokenRequest,
+            OpenFileObjectReply, OpenFileObjectRequest, STATUS_OBJECT_TYPE_MISMATCH,
+            THREAD_TERMINATE,
+        };
+        use crate::protocol_gen::GetTokenSidRequest;
+        use crate::standalone::handle::{
+            PSEUDO_CURRENT_PROCESS, PSEUDO_CURRENT_PROCESS_TOKEN,
+        };
+        use crate::standalone::object::ObjectTypeId;
+        use crate::standalone::thread::ThreadState;
+
+        let mut server = StandaloneServer::new_for_test();
+        let tid = server.spawn_test_thread();
+        let pid = server.threads.get(tid).unwrap().pid;
+        let mut reply = RawReply::zeroed();
+
+        // --- Item #1: token pseudo-handle access cap & no handle-table mutation ---
+        let tok_idx = server.tokens.create_admin_token(true, 0, 1, 1);
+        let tok_obj = server.store.insert(
+            ObjectKind::Token(tok_idx),
+            ObjectTypeId::Token,
+            false,
+            Vec::new(),
+        );
+        server.procs.processes.get_mut(&pid).unwrap().token = Some(tok_obj);
+        let valid_tok = ObjectTypeId::Token.valid_access();
+
+        // Handle table must not be mutated by pseudo-handle query.
+        let before_count = server
+            .procs
+            .get(pid)
+            .unwrap()
+            .handles
+            .entries()
+            .count();
+        let sid_req = make_req(
+            RequestCode::GetTokenSid,
+            &GetTokenSidRequest {
+                handle: PSEUDO_CURRENT_PROCESS_TOKEN,
+                which_sid: 1,
+                ..Default::default()
+            },
+            Vec::new(),
+            128,
+        );
+        dispatch_request(&mut server, tid, &sid_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        assert_eq!(
+            server.procs.get(pid).unwrap().handles.entries().count(),
+            before_count
+        );
+
+        // Non-token pseudo-handle returns STATUS_OBJECT_TYPE_MISMATCH.
+        let bad_pseudo = make_req(
+            RequestCode::GetTokenSid,
+            &GetTokenSidRequest {
+                handle: PSEUDO_CURRENT_PROCESS,
+                which_sid: 1,
+                ..Default::default()
+            },
+            Vec::new(),
+            128,
+        );
+        dispatch_request(&mut server, tid, &bad_pseudo, &mut reply);
+        assert_eq!(reply.error(), STATUS_OBJECT_TYPE_MISMATCH);
+
+        // DuplicateToken with access=0 and access=u32::MAX must never mint u32::MAX or reserved bits.
+        for req_access in [0u32, u32::MAX] {
+            let dup_req = make_req(
+                RequestCode::DuplicateToken,
+                &DuplicateTokenRequest {
+                    handle: PSEUDO_CURRENT_PROCESS_TOKEN,
+                    access: req_access,
+                    primary: 1,
+                    impersonation_level: 2,
+                    ..Default::default()
+                },
+                make_obj_attr(0, 0, ""),
+                0,
+            );
+            dispatch_request(&mut server, tid, &dup_req, &mut reply);
+            assert_eq!(reply.error(), STATUS_SUCCESS);
+            let dup_h = decode_req::<DuplicateTokenReply>(&RawRequest {
+                fixed: reply.fixed,
+                data: Vec::new(),
+            })
+            .new_handle;
+            let granted = server
+                .procs
+                .get(pid)
+                .unwrap()
+                .handles
+                .get(dup_h)
+                .unwrap()
+                .access;
+            assert_eq!(granted & !valid_tok, 0, "req_access={req_access:#x} granted={granted:#x}");
+            assert_ne!(granted, u32::MAX);
+        }
+
+        // FilterToken on pseudo-handle must never mint u32::MAX or reserved bits.
+        let flt_req = make_req(
+            RequestCode::FilterToken,
+            &FilterTokenRequest {
+                handle: PSEUDO_CURRENT_PROCESS_TOKEN,
+                flags: 0,
+                privileges_size: 0,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &flt_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let flt_h = decode_req::<FilterTokenReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .new_handle;
+        let flt_granted = server
+            .procs
+            .get(pid)
+            .unwrap()
+            .handles
+            .get(flt_h)
+            .unwrap()
+            .access;
+        assert_eq!(flt_granted & !valid_tok, 0, "flt_granted={flt_granted:#x}");
+        assert_ne!(flt_granted, u32::MAX);
+
+        // --- Item #2: handle_select rejects op_sz > size_of::<SelectOp>() ---
+        let oversz = core::mem::size_of::<SelectOp>() + 4;
+        let mut sel_data = vec![0u8; core::mem::size_of::<ApcResult>() + oversz];
+        sel_data[0] = 0;
+        let sel_req = make_req(
+            RequestCode::Select,
+            &SelectRequest {
+                flags: 0,
+                cookie: 0x5678,
+                timeout: 0,
+                size: oversz as u32,
+                prev_apc: 0,
+                ..Default::default()
+            },
+            sel_data,
+            0,
+        );
+        dispatch_request(&mut server, tid, &sel_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_INVALID_PARAMETER);
+
+        // --- Item #3: TerminateThread on already-terminated thread leaves live process intact ---
+        let target_tid = server.spawn_test_thread();
+        let target_pid = server.threads.get(target_tid).unwrap().pid;
+        // Create a second thread in target_pid and mark it already terminated while target_tid stays live.
+        let (dead_tid, dead_thr_obj) = server
+            .threads
+            .create_bootstrap_thread(
+                &mut server.procs,
+                &mut server.store,
+                &mut server.sync,
+                target_pid,
+                None,
+                false,
+                false,
+                false,
+            )
+            .unwrap();
+        server.threads.get_mut(dead_tid).unwrap().state = ThreadState::Terminated;
+        server.procs.get_mut(target_pid).unwrap().running_threads = 1;
+        // Give target_pid a live file handle that would be drained by cleanup_process_wave3b.
+        let mut cf_data = make_obj_attr(0, OBJ_CASE_INSENSITIVE, r"\??\Z:\tmp");
+        cf_data.extend_from_slice(b"/tmp");
+        let cf_req = make_req(
+            RequestCode::CreateFile,
+            &CreateFileRequest {
+                access: FILE_READ_DATA,
+                sharing: 7,
+                create: 1,
+                options: 0,
+                ..Default::default()
+            },
+            cf_data,
+            0,
+        );
+        dispatch_request(&mut server, target_tid, &cf_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let target_file_h = decode_req::<CreateFileReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .handle;
+        // Grant caller a THREAD_TERMINATE handle to dead_thr_obj.
+        let dead_h = server
+            .procs
+            .get_mut(pid)
+            .unwrap()
+            .handles
+            .alloc(dead_thr_obj, THREAD_TERMINATE, 0)
+            .unwrap();
+        server.store.grab_for_handle(dead_thr_obj);
+        let term_req = make_req(
+            RequestCode::TerminateThread,
+            &crate::protocol::TerminateThreadRequest {
+                handle: dead_h,
+                exit_code: 42,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &term_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let tp = server.procs.get(target_pid).unwrap();
+        assert_eq!(tp.end_time, 0);
+        assert!(!tp.is_terminating);
+        assert!(tp.handles.get(target_file_h).is_some());
+
+        // --- Item #5: unknown ConDrv subpath returns STATUS_OBJECT_NAME_NOT_FOUND ---
+        let _ = server.consoles.init_device(&mut server.store, &server.ns);
+
+        let open_bad_abs = make_req(
+            RequestCode::OpenFileObject,
+            &OpenFileObjectRequest {
+                access: FILE_READ_DATA,
+                attributes: OBJ_CASE_INSENSITIVE,
+                rootdir: 0,
+                sharing: 7,
+                options: 0,
+                ..Default::default()
+            },
+            utf16_to_bytes(&crate::standalone::ascii_to_utf16(r"\Device\ConDrv\Bogus")),
+            0,
+        );
+        dispatch_request(&mut server, tid, &open_bad_abs, &mut reply);
+        assert_eq!(reply.error(), STATUS_OBJECT_NAME_NOT_FOUND);
+
+        // Open \Device\ConDrv\Server then test rootdir-relative unknown subpath.
+        let open_srv = make_req(
+            RequestCode::OpenFileObject,
+            &OpenFileObjectRequest {
+                access: FILE_READ_DATA | FILE_WRITE_DATA,
+                attributes: OBJ_CASE_INSENSITIVE,
+                rootdir: 0,
+                sharing: 7,
+                options: 0,
+                ..Default::default()
+            },
+            utf16_to_bytes(&crate::standalone::ascii_to_utf16(r"\Device\ConDrv\Server")),
+            0,
+        );
+        dispatch_request(&mut server, tid, &open_srv, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let srv_h = decode_req::<OpenFileObjectReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .handle;
+        let open_bad_rel = make_req(
+            RequestCode::OpenFileObject,
+            &OpenFileObjectRequest {
+                access: FILE_READ_DATA,
+                attributes: OBJ_CASE_INSENSITIVE,
+                rootdir: srv_h,
+                sharing: 7,
+                options: 0,
+                ..Default::default()
+            },
+            utf16_to_bytes(&crate::standalone::ascii_to_utf16(r"\Bogus")),
+            0,
+        );
+        dispatch_request(&mut server, tid, &open_bad_rel, &mut reply);
+        assert_eq!(reply.error(), STATUS_OBJECT_NAME_NOT_FOUND);
     }
 }

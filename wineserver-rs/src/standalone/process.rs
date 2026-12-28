@@ -319,6 +319,7 @@ pub struct Process {
     pub job: Option<ObjectId>,
     pub idle_event: Option<ObjectId>,
     pub token: Option<ObjectId>,
+    pub console: Option<ObjectId>,
     pub sync: Option<InprocSyncHandle>,
     pub handles: HandleTable,
     pub msg_fd: Option<OwnedFd>,
@@ -573,6 +574,7 @@ impl ProcessTable {
             job: None,
             idle_event: None,
             token: Some(tok_obj),
+            console: None,
             sync: proc_sync,
             handles: HandleTable::new(),
             msg_fd,
@@ -607,6 +609,9 @@ impl ProcessTable {
             }
             if let Some(si) = proc.startup_info.take() {
                 other_deps.push(si);
+            }
+            if let Some(con) = proc.console.take() {
+                other_deps.push(con);
             }
             job_obj = proc.job.take();
             proc.exe_file = None;
@@ -1667,6 +1672,11 @@ pub fn handle_new_process(
         job: None,
         idle_event: None,
         token: Some(tok_obj),
+        // Match Wine C v932 `server/process.c:695`: child starts with `console = None`
+        // and attaches later via `\Device\ConDrv\...\Connection` or `IOCTL_CONDRV_BIND_PID`
+        // (both fail if `process->console` is already set). The handle itself is duplicated
+        // via `si_header.console` above (`server/process.c:1377`).
+        console: None,
         sync: proc_sync,
         handles: child_handles,
         msg_fd: Some(socket_fd),

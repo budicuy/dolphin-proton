@@ -1,6 +1,8 @@
 pub mod async_io;
 pub mod atom;
 pub mod completion;
+pub mod console;
+pub mod device;
 pub mod dispatch;
 pub mod fd;
 pub mod file;

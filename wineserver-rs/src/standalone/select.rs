@@ -367,6 +367,10 @@ impl SelectEngine {
         self.external_signaled.remove(&obj);
     }
 
+    pub fn apc_inproc_sync(&self, idx: usize) -> Option<&InprocSyncHandle> {
+        self.apcs.get(idx).and_then(|e| e.inproc.as_ref())
+    }
+
     pub fn destroy_apc_object(&mut self, kind: &ObjectKind, sync: &mut SyncEngine) {
         if let ObjectKind::ThreadApc(idx) = *kind
             && let Some(entry) = self.apcs.remove(idx)

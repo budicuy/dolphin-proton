@@ -11,9 +11,11 @@ use std::time::{Duration, Instant};
 
 use wineserver_rs::proxy::{ProxyConfig, ProxyServer, SHUTDOWN_FLAG, bind_proxy_socket};
 use wineserver_rs::server_dir::{
-    PROXY_LOCK_NAME, SERVER_LOCK_NAME, SERVER_SOCKET_NAME, UPSTREAM_SOCKET_NAME, is_lock_held,
-    kill_lock_owner, prepare_server_dir, resolve_wineprefix, try_acquire_lock, wait_for_lock,
+    LockAcquisition, PROXY_LOCK_NAME, SERVER_LOCK_NAME, SERVER_SOCKET_NAME, UPSTREAM_SOCKET_NAME,
+    acquire_server_lock_resilient, is_lock_held, kill_lock_owner, prepare_server_dir,
+    resolve_wineprefix, try_acquire_lock, wait_for_lock,
 };
+use wineserver_rs::standalone::{StandaloneConfig, StandaloneServer, bind_standalone_socket};
 use wineserver_rs::wire::{create_pipe_cloexec, read_exact_fd, write_all_fd};
 
 struct CliArgs {
@@ -24,6 +26,7 @@ struct CliArgs {
     wait: bool,
     version: bool,
     help: bool,
+    standalone: bool,
     upstream: Option<PathBuf>,
     stats_file: Option<PathBuf>,
 }
@@ -39,6 +42,7 @@ fn print_usage(prog: &str) {
             -p[n], --persistent[=n]  make server persistent, optionally for n seconds\n\
             -v,    --version         display version information and exit\n\
             -w,    --wait            wait until the current wineserver terminates\n\
+                   --standalone      run native standalone Rust wineserver (Wave 3A)\n\
                    --upstream <path> path to upstream Wine C wineserver binary\n\
                    --stats-file <p>  write opcode frequency histogram JSON on exit\n"
     );
@@ -53,6 +57,10 @@ fn parse_args() -> Result<CliArgs, String> {
         wait: false,
         version: false,
         help: false,
+        standalone: env::var("DOLPHIN_WINESERVER_STANDALONE")
+            .ok()
+            .as_deref()
+            == Some("1"),
         upstream: None,
         stats_file: None,
     };
@@ -74,6 +82,7 @@ fn parse_args() -> Result<CliArgs, String> {
                 "version" => args.version = true,
                 "foreground" => args.foreground = true,
                 "wait" => args.wait = true,
+                "standalone" => args.standalone = true,
                 "debug" => {
                     if let Some(v) = val {
                         args.debug_level = v.parse().map_err(|_| format!("invalid --debug={v}"))?;
@@ -281,6 +290,169 @@ fn wait_for_upstream_ready(
     ))
 }
 
+fn setup_signals_standalone() {
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
+
+fn socket_is_alive(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    if !path.exists() {
+        return false;
+    }
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if raw < 0 {
+        return false;
+    }
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let bytes = cpath.as_bytes_with_nul();
+    if bytes.len() > addr.sun_path.len() {
+        unsafe { libc::close(raw) };
+        return false;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            addr.sun_path.as_mut_ptr() as *mut u8,
+            bytes.len(),
+        );
+    }
+    let slen = (std::mem::size_of::<libc::sa_family_t>() + bytes.len()) as libc::socklen_t;
+    let ret = unsafe {
+        libc::connect(
+            raw,
+            &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+            slen,
+        )
+    };
+    unsafe { libc::close(raw) };
+    ret == 0
+}
+
+fn run_standalone_body(
+    prefix: PathBuf,
+    server_dir: PathBuf,
+    persistent: Option<Option<u64>>,
+    debug_level: i32,
+    stats_file: Option<PathBuf>,
+    sync_write: Option<OwnedFd>,
+) -> io::Result<i32> {
+    let lock_path = server_dir.join(SERVER_LOCK_NAME);
+    let sock_path = server_dir.join(SERVER_SOCKET_NAME);
+    let _server_lock = match acquire_server_lock_resilient(&lock_path)? {
+        LockAcquisition::Locked(f) => Some(f),
+        LockAcquisition::AlreadyHeld => return Ok(2),
+        LockAcquisition::NoLockFsFallback => {
+            if socket_is_alive(&sock_path) {
+                return Ok(2);
+            }
+            None
+        }
+    };
+
+    let (listener, listener_ino) = bind_standalone_socket(&sock_path)?;
+    let config = StandaloneConfig {
+        prefix,
+        server_dir,
+        debug_level,
+        persistent,
+        stats_file,
+        winearch: env::var("WINEARCH").ok(),
+        no_ntsync: env::var("PROTON_NO_NTSYNC").ok().as_deref() == Some("1"),
+        no_fsync: env::var("WINEFSYNC").ok().as_deref() == Some("0"),
+    };
+    let mut server = StandaloneServer::new(config, listener, listener_ino)?;
+
+    if let Some(sync_fd) = sync_write {
+        let _ = write_all_fd(sync_fd.as_raw_fd(), &[0u8]);
+        drop(sync_fd);
+    }
+
+    server.run()?;
+    Ok(0)
+}
+
+fn run_standalone_daemon(args: CliArgs) -> io::Result<i32> {
+    let prefix = resolve_wineprefix()?;
+    let server_dir = prepare_server_dir(&prefix)?;
+    let stats_file = args.stats_file.or_else(|| {
+        env::var("DOLPHIN_WINESERVER_STATS")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    });
+
+    if !args.foreground {
+        let (sync_r, sync_w) = create_pipe_cloexec()?;
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if pid > 0 {
+            drop(sync_w);
+            let mut byte = [0u8; 1];
+            if read_exact_fd(sync_r.as_raw_fd(), &mut byte).unwrap_or(false) {
+                return Ok(0);
+            }
+            let mut status: libc::c_int = 0;
+            unsafe {
+                libc::waitpid(pid, &mut status, 0);
+            }
+            if libc::WIFEXITED(status) {
+                return Ok(libc::WEXITSTATUS(status));
+            }
+            return Ok(1);
+        }
+
+        drop(sync_r);
+        unsafe {
+            libc::setsid();
+        }
+        let devnull = unsafe {
+            let p = c"/dev/null".as_ptr();
+            libc::open(p, libc::O_RDWR)
+        };
+        if devnull >= 0 {
+            unsafe {
+                libc::dup2(devnull, 0);
+                libc::dup2(devnull, 1);
+                if devnull > 2 {
+                    libc::close(devnull);
+                }
+            }
+        }
+        return run_standalone_body(
+            prefix,
+            server_dir,
+            args.persistent,
+            args.debug_level,
+            stats_file,
+            Some(sync_w),
+        );
+    }
+
+    run_standalone_body(
+        prefix,
+        server_dir,
+        args.persistent,
+        args.debug_level,
+        stats_file,
+        None,
+    )
+}
+
 fn run_daemon(args: CliArgs) -> io::Result<i32> {
     let prefix = resolve_wineprefix()?;
     let server_dir = prepare_server_dir(&prefix)?;
@@ -457,7 +629,11 @@ fn main() {
         return;
     }
 
-    setup_signals();
+    if args.standalone {
+        setup_signals_standalone();
+    } else {
+        setup_signals();
+    }
     raise_nofile_limit();
 
     if args.wait {
@@ -481,7 +657,12 @@ fn main() {
         exit(i32::from(!ok));
     }
 
-    match run_daemon(args) {
+    let result = if args.standalone {
+        run_standalone_daemon(args)
+    } else {
+        run_daemon(args)
+    };
+    match result {
         Ok(code) => exit(code),
         Err(err) => {
             eprintln!("dolphin-wineserver: {err}");

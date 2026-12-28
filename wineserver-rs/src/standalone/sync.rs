@@ -1254,6 +1254,41 @@ impl SyncEngine {
         ))
     }
 
+    /// Creates an unnamed kernel-owned KeyedEvent object (ref_count = 1, no handle allocated).
+    pub fn create_keyed_event_object(&mut self, store: &mut ObjectStore) -> ObjectId {
+        let idx = self.keyed_events.insert(KeyedEventState);
+        store.insert(
+            ObjectKind::KeyedEvent(idx),
+            ObjectTypeId::KeyedEvent,
+            false,
+            Vec::new(),
+        )
+    }
+
+    /// Signals a standalone `Event` object across all sync tiers (used for
+    /// server-initiated notifications such as `set_registry_notification`).
+    pub fn signal_event_object(
+        &mut self,
+        store: &ObjectStore,
+        obj: ObjectId,
+    ) -> Option<SignalOutcome> {
+        let hdr = store.get(obj)?;
+        let ObjectKind::Event(idx) = hdr.kind else {
+            return None;
+        };
+        let ev = self.events.get_mut(idx)?;
+        let prev_state = i32::from(ev.signaled);
+        ev.signaled = true;
+        if let Some(ref h) = ev.inproc {
+            Self::signal_inproc_inner(self.fsync.as_ref(), h);
+        }
+        Some(SignalOutcome {
+            prev_state,
+            obj,
+            wake_count: if ev.manual { usize::MAX } else { 1 },
+        })
+    }
+
     fn open_existing_from_create(
         store: &mut ObjectStore,
         handles: &mut HandleTable,

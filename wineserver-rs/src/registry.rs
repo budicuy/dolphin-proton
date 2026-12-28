@@ -1179,6 +1179,23 @@ impl Registry {
         Ok((key_id, status))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_key_core_with_notifies(
+        &mut self,
+        parent_key: Option<KeyId>,
+        name_utf16: &[u16],
+        class: &[u8],
+        sd: &[u8],
+        access: u32,
+        options: u32,
+        attributes: u32,
+        is_wow64: bool,
+    ) -> Result<(KeyId, u32, Vec<StandaloneNotify>), u32> {
+        self.create_key_inner(
+            parent_key, name_utf16, class, sd, access, options, attributes, is_wow64, true,
+        )
+    }
+
     pub fn open_key_core(
         &mut self,
         parent_key: Option<KeyId>,

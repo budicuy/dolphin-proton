@@ -132,6 +132,41 @@ fn make_flock(l_type: i16) -> libc::flock {
     }
 }
 
+#[derive(Debug)]
+pub enum LockAcquisition {
+    Locked(File),
+    NoLockFsFallback,
+    AlreadyHeld,
+}
+
+/// Acquires the wineserver lock file, matching Wine C `server/request.c:810-828`:
+/// - `ENOLCK` falls back to socket-existence locking (`NoLockFsFallback`).
+/// - `EACCES` probes `F_GETLK`; if `F_GETLK` also fails, falls back to `NoLockFsFallback`.
+/// - `EAGAIN` (or `EACCES` with working `F_GETLK`) reports `AlreadyHeld`.
+pub fn acquire_server_lock_resilient(path: &Path) -> io::Result<LockAcquisition> {
+    let file = open_lock_file(path)?;
+    let fl = make_flock(libc::F_WRLCK as i16);
+    let ret = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &fl) };
+    if ret == 0 {
+        return Ok(LockAcquisition::Locked(file));
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ENOLCK) => Ok(LockAcquisition::NoLockFsFallback),
+        Some(libc::EACCES) => {
+            let mut probe = make_flock(libc::F_WRLCK as i16);
+            let getlk_ret = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut probe) };
+            if getlk_ret == -1 {
+                Ok(LockAcquisition::NoLockFsFallback)
+            } else {
+                Ok(LockAcquisition::AlreadyHeld)
+            }
+        }
+        Some(libc::EAGAIN) => Ok(LockAcquisition::AlreadyHeld),
+        _ => Err(err),
+    }
+}
+
 pub fn try_acquire_lock(path: &Path) -> io::Result<Option<File>> {
     let file = open_lock_file(path)?;
     let fl = make_flock(libc::F_WRLCK as i16);
@@ -265,5 +300,35 @@ mod tests {
         let text = dir.to_string_lossy();
         let uid = current_euid();
         assert!(text.starts_with(&format!("/tmp/.wine-{uid}/server-")));
+    }
+
+    #[test]
+    fn server_lock_resilient_acquire_and_contention() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock_path = tmp.path().join(SERVER_LOCK_NAME);
+
+        let acq = acquire_server_lock_resilient(&lock_path).unwrap();
+        let _held = match acq {
+            LockAcquisition::Locked(f) => f,
+            other => panic!("expected Locked on fresh lock file, got {other:?}"),
+        };
+
+        // Fork a child so POSIX fcntl record locking sees contention from a different PID.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let code = match acquire_server_lock_resilient(&lock_path) {
+                Ok(LockAcquisition::AlreadyHeld) => 0,
+                Ok(LockAcquisition::Locked(_)) => 2,
+                Ok(LockAcquisition::NoLockFsFallback) => 3,
+                Err(_) => 4,
+            };
+            unsafe { libc::_exit(code) };
+        }
+        let mut status: libc::c_int = 0;
+        let ret = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(ret, pid);
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 0, "child should observe AlreadyHeld");
     }
 }

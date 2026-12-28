@@ -146,7 +146,7 @@ pub struct Thread {
     pub suspend_cookie: u64,
     pub desktop: Option<ObjectId>,
     pub desktop_handle: u32,
-    pub desktop_users: bool,
+    pub desktop_users: u32,
     pub kbd_layout: u64,
     pub queue_obj: Option<ObjectId>,
 }
@@ -321,7 +321,7 @@ impl ThreadTable {
             suspend_cookie: 0,
             desktop: None,
             desktop_handle: 0,
-            desktop_users: false,
+            desktop_users: 0,
             kbd_layout: 0,
             queue_obj: None,
         };
@@ -1039,7 +1039,7 @@ pub fn handle_new_thread(
         suspend_cookie: 0,
         desktop: None,
         desktop_handle: 0,
-        desktop_users: false,
+        desktop_users: 0,
         kbd_layout: 0,
         queue_obj: None,
     };

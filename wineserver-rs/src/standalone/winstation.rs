@@ -91,6 +91,7 @@ pub struct Desktop {
     pub close_timeout_val: i64,
     pub foreground_input: Option<ObjectId>,
     pub foreground_pid: u32,
+    pub top_window_owner_pid: Option<u32>,
     pub users: u32,
     pub alt_pressed: u8,
     pub clip_flags: u32,
@@ -338,6 +339,25 @@ impl WinStaEngine {
         }
     }
 
+    pub fn set_desktop_top_window_owner_pid(&mut self, id: DesktopId, owner_pid: Option<u32>) {
+        if let Some(desk) = self.get_desktop_mut(id) {
+            desk.top_window_owner_pid = owner_pid;
+        }
+    }
+
+    pub fn add_thread_desktop_user(&self, threads: &mut ThreadTable, tid: u32) {
+        if let Some(thr) = threads.get_mut(tid) {
+            thr.desktop_users = thr.desktop_users.saturating_add(1);
+        }
+    }
+
+    pub fn remove_thread_desktop_user(&self, threads: &mut ThreadTable, tid: u32) {
+        if let Some(thr) = threads.get_mut(tid) {
+            debug_assert!(thr.desktop_users > 0);
+            thr.desktop_users = thr.desktop_users.saturating_sub(1);
+        }
+    }
+
     pub fn desktop_shm_ref(&self, id: DesktopId) -> Option<&SharedObjRef> {
         self.get_desktop(id).map(|d| &d.shared)
     }
@@ -434,6 +454,7 @@ impl WinStaEngine {
             close_timeout_val: 0,
             foreground_input: None,
             foreground_pid: 0,
+            top_window_owner_pid: None,
             users: 0,
             alt_pressed: 0,
             clip_flags: 0,
@@ -548,7 +569,48 @@ impl WinStaEngine {
         }
     }
 
-    fn remove_desktop_user(&mut self, desk_id: DesktopId, owner_running_threads: Option<u32>, now_ns: i64) {
+    fn close_timeout_deadline_ns(timeout_val: i64, now_ns: i64) -> i64 {
+        if timeout_val == 0 {
+            now_ns
+        } else if timeout_val < 0 {
+            // Wine C `timeout_t` negative value is a relative duration in 100-ns ticks.
+            let rel_ns = (timeout_val as i128).saturating_neg().saturating_mul(100);
+            (now_ns as i128)
+                .saturating_add(rel_ns)
+                .clamp(i64::MIN as i128, i64::MAX as i128) as i64
+        } else {
+            // Wine C `timeout_t` positive value is an absolute NT filetime (100-ns ticks).
+            let delta_ticks = (timeout_val as i128) - (current_nt_time() as i128);
+            if delta_ticks <= 0 {
+                now_ns
+            } else {
+                (now_ns as i128)
+                    .saturating_add(delta_ticks.saturating_mul(100))
+                    .clamp(i64::MIN as i128, i64::MAX as i128) as i64
+            }
+        }
+    }
+
+    fn owner_running_threads_for_desktop(
+        &self,
+        desk_id: DesktopId,
+        procs: &ProcessTable,
+    ) -> Option<u32> {
+        self.get_desktop(desk_id)
+            .and_then(|d| {
+                d.top_window_owner_pid
+                    .or_else(|| (d.top_window != 0).then_some(d.foreground_pid))
+            })
+            .and_then(|owner_pid| procs.get(owner_pid))
+            .map(|p| p.running_threads)
+    }
+
+    fn remove_desktop_user(
+        &mut self,
+        desk_id: DesktopId,
+        owner_running_threads: Option<u32>,
+        now_ns: i64,
+    ) {
         if let Some(desk) = self.get_desktop_mut(desk_id) {
             if desk.users > 0 {
                 desk.users -= 1;
@@ -557,8 +619,10 @@ impl WinStaEngine {
                 && desk.users == owner_threads
                 && desk.close_timeout_ns.is_none()
             {
-                let delay_ns = desk.close_timeout_val.max(0).saturating_mul(1_000_000);
-                desk.close_timeout_ns = Some(now_ns.saturating_add(delay_ns));
+                desk.close_timeout_ns = Some(Self::close_timeout_deadline_ns(
+                    desk.close_timeout_val,
+                    now_ns,
+                ));
             }
         }
     }
@@ -570,6 +634,7 @@ impl WinStaEngine {
         desk_id: DesktopId,
         desk_obj: ObjectId,
         desk_handle: u32,
+        proc_is_system: bool,
     ) {
         let Some(thr) = threads.get_mut(tid) else {
             return;
@@ -579,8 +644,7 @@ impl WinStaEngine {
         }
         thr.desktop = Some(desk_obj);
         thr.desktop_handle = desk_handle;
-        let is_system = thr.is_system;
-        self.add_desktop_thread(desk_id, tid, is_system);
+        self.add_desktop_thread(desk_id, tid, proc_is_system);
     }
 
     fn set_process_default_desktop(
@@ -592,19 +656,26 @@ impl WinStaEngine {
         desk_obj: ObjectId,
         desk_handle: u32,
     ) {
-        let sibling_tids = match procs.get_mut(pid) {
+        let (sibling_tids, proc_is_system) = match procs.get_mut(pid) {
             Some(proc) => {
                 if proc.desktop_handle == desk_handle && proc.desktop == Some(desk_obj) {
                     return;
                 }
                 proc.desktop = Some(desk_obj);
                 proc.desktop_handle = desk_handle;
-                proc.threads.clone()
+                (proc.threads.clone(), proc.is_system)
             }
             None => return,
         };
         for tid in sibling_tids {
-            self.set_thread_default_desktop(threads, tid, desk_id, desk_obj, desk_handle);
+            self.set_thread_default_desktop(
+                threads,
+                tid,
+                desk_id,
+                desk_obj,
+                desk_handle,
+                proc_is_system,
+            );
         }
     }
 
@@ -631,11 +702,9 @@ impl WinStaEngine {
             None => return,
         };
 
-        // 1. Resolve window station.
-        let ws_resolved = if let Some(inherited) = find_inherited_winstation_handle(procs, store, pid)
-        {
-            Some(inherited)
-        } else if !winsta_name.is_empty() {
+        // 1. Resolve window station (inherited -> named -> parent fallback).
+        let mut ws_resolved = find_inherited_winstation_handle(procs, store, pid);
+        if ws_resolved.is_none() && !winsta_name.is_empty() {
             let root = session_winstations_dir(store, ns, session_id);
             let found = root
                 .and_then(|dir| ns.resolve_path(store, Some(dir), winsta_name, true, false).ok())
@@ -645,7 +714,7 @@ impl WinStaEngine {
                     _ => None,
                 });
             if let Some((obj, ws_id)) = found {
-                alloc_gui_handle(
+                ws_resolved = alloc_gui_handle(
                     procs,
                     store,
                     pid,
@@ -654,11 +723,10 @@ impl WinStaEngine {
                     0,
                 )
                 .ok()
-                .map(|h| (h, obj, ws_id))
-            } else {
-                None
+                .map(|h| (h, obj, ws_id));
             }
-        } else {
+        }
+        if ws_resolved.is_none() {
             let parent_ws_handle = procs.get(parent_pid).map_or(0, |p| p.winstation_handle);
             let parent_ws_obj = procs.get(parent_pid).and_then(|p| p.winstation);
             if parent_ws_handle != 0
@@ -670,13 +738,11 @@ impl WinStaEngine {
                     .and_then(|p| p.handles.get(parent_ws_handle))
                     .map(|e| e.access)
             {
-                alloc_gui_handle(procs, store, pid, obj, access, 0)
+                ws_resolved = alloc_gui_handle(procs, store, pid, obj, access, 0)
                     .ok()
-                    .map(|h| (h, obj, WinStaId(ws_idx)))
-            } else {
-                None
+                    .map(|h| (h, obj, WinStaId(ws_idx)));
             }
-        };
+        }
 
         let Some((ws_handle, ws_obj, ws_id)) = ws_resolved else {
             return;
@@ -686,38 +752,40 @@ impl WinStaEngine {
             proc.winstation_handle = ws_handle;
         }
 
-        // 2. Resolve desktop belonging to that window station.
-        let desk_resolved = if let Some((h, obj, desk_id)) =
-            find_inherited_desktop_handle(procs, store, pid)
+        // 2. Resolve desktop belonging to that window station (inherited -> named -> parent fallback).
+        let mut desk_resolved = find_inherited_desktop_handle(procs, store, pid).and_then(
+            |(h, obj, desk_id)| {
+                (self.get_desktop(desk_id).map(|d| d.winstation) == Some(ws_id))
+                    .then_some((h, obj, desk_id))
+            },
+        );
+        if desk_resolved.is_none()
+            && !desktop_name.is_empty()
+            && let Some(desk_id) = self.find_desktop_by_name(ws_id, desktop_name)
+            && let Some(desk_obj) = self.get_desktop(desk_id).map(|d| d.obj)
         {
-            if self.get_desktop(desk_id).map(|d| d.winstation) == Some(ws_id) {
-                Some((h, obj, desk_id))
-            } else {
-                None
-            }
-        } else if !desktop_name.is_empty() {
-            if let Some(desk_id) = self.find_desktop_by_name(ws_id, desktop_name)
-                && let Some(desk_obj) = self.get_desktop(desk_id).map(|d| d.obj)
-            {
-                alloc_gui_handle(
-                    procs,
-                    store,
-                    pid,
-                    desk_obj,
-                    STANDARD_RIGHTS_REQUIRED | DESKTOP_ALL_ACCESS,
-                    0,
-                )
-                .ok()
-                .map(|h| (h, desk_obj, desk_id))
-            } else {
-                None
-            }
-        } else {
+            desk_resolved = alloc_gui_handle(
+                procs,
+                store,
+                pid,
+                desk_obj,
+                STANDARD_RIGHTS_REQUIRED | DESKTOP_ALL_ACCESS,
+                0,
+            )
+            .ok()
+            .map(|h| (h, desk_obj, desk_id));
+        }
+        if desk_resolved.is_none() {
             let parent_desk_handle = parent_tid
                 .and_then(|tid| threads.get(tid))
                 .map(|t| t.desktop_handle)
                 .filter(|&h| h != 0)
-                .or_else(|| procs.get(parent_pid).map(|p| p.desktop_handle).filter(|&h| h != 0));
+                .or_else(|| {
+                    procs
+                        .get(parent_pid)
+                        .map(|p| p.desktop_handle)
+                        .filter(|&h| h != 0)
+                });
             if let Some(ph) = parent_desk_handle
                 && let Some(entry) = procs.get(parent_pid).and_then(|p| p.handles.get(ph))
                 && let Some(hdr) = store.get(entry.obj)
@@ -726,13 +794,11 @@ impl WinStaEngine {
             {
                 let obj = entry.obj;
                 let access = entry.access;
-                alloc_gui_handle(procs, store, pid, obj, access, 0)
+                desk_resolved = alloc_gui_handle(procs, store, pid, obj, access, 0)
                     .ok()
-                    .map(|h| (h, obj, DesktopId(d_idx)))
-            } else {
-                None
+                    .map(|h| (h, obj, DesktopId(d_idx)));
             }
-        };
+        }
 
         if let Some((desk_handle, desk_obj, desk_id)) = desk_resolved {
             self.set_process_default_desktop(procs, threads, pid, desk_id, desk_obj, desk_handle);
@@ -751,14 +817,15 @@ impl WinStaEngine {
         session_shm: &mut SessionShm,
         ns: &Namespace,
     ) {
-        let Some((pid, is_system, desk_obj, desk_handle)) = threads.get(tid).map(|t| {
-            (t.pid, t.is_system, t.desktop, t.desktop_handle)
-        }) else {
+        let Some((pid, desk_obj, desk_handle)) =
+            threads.get(tid).map(|t| (t.pid, t.desktop, t.desktop_handle))
+        else {
             return;
         };
         let Some(desk_obj) = desk_obj else {
             return;
         };
+        let proc_is_system = procs.get(pid).is_some_and(|p| p.is_system);
         let desk_id = store.get(desk_obj).and_then(|h| match h.kind {
             ObjectKind::Desktop(id) => Some(DesktopId(id)),
             _ => None,
@@ -767,18 +834,8 @@ impl WinStaEngine {
             if close && let Some(desk) = self.get_desktop_mut(desk_id) {
                 desk.threads.retain(|&t| t != tid);
             }
-            if !is_system {
-                let owner_threads = self
-                    .get_desktop(desk_id)
-                    .and_then(|d| {
-                        if d.top_window != 0 {
-                            Some(d.foreground_pid)
-                        } else {
-                            None
-                        }
-                    })
-                    .and_then(|owner_pid| procs.get(owner_pid))
-                    .map(|p| p.running_threads);
+            if !proc_is_system {
+                let owner_threads = self.owner_running_threads_for_desktop(desk_id, procs);
                 self.remove_desktop_user(desk_id, owner_threads, now_ns);
             }
         }
@@ -787,7 +844,17 @@ impl WinStaEngine {
                 thr.desktop = None;
                 thr.desktop_handle = 0;
             }
+            let handle_still_in_use = desk_handle != 0
+                && procs.get(pid).is_some_and(|proc| {
+                    proc.desktop_handle == desk_handle
+                        || proc.threads.iter().any(|&other_tid| {
+                            threads
+                                .get(other_tid)
+                                .is_some_and(|t| t.desktop_handle == desk_handle)
+                        })
+                });
             if desk_handle != 0
+                && !handle_still_in_use
                 && let Some(proc) = procs.get_mut(pid)
                 && proc.handles.close(desk_handle).is_ok()
                 && let Some(removed) = store.release_from_handle(desk_obj)
@@ -960,7 +1027,7 @@ impl WinStaEngine {
             (root_dir, name)
         };
 
-        let ws_obj = if let Some(dir) = parent_dir
+        let (ws_obj, created_ws_id) = if let Some(dir) = parent_dir
             && !leaf_name.is_empty()
         {
             if let Ok(existing) = ns.resolve_path(store, Some(dir), &leaf_name, ci, false)
@@ -971,7 +1038,7 @@ impl WinStaEngine {
                         if (req.attributes & OBJ_OPENIF) == 0 {
                             return err_reply(STATUS_OBJECT_NAME_COLLISION);
                         }
-                        existing.object
+                        (existing.object, None)
                     }
                     Some(_) => return err_reply(STATUS_OBJECT_TYPE_MISMATCH),
                     None => return err_reply(STATUS_INVALID_HANDLE),
@@ -988,11 +1055,12 @@ impl WinStaEngine {
                     hdr.kind = ObjectKind::WindowStation(ws_id.0);
                 }
                 if let Err(st) = ns.insert_named(store, dir, leaf_name, obj, ci) {
+                    store.make_temporary(obj);
                     self.destroy_winstation_object(ws_id, store, ns);
                     let _ = store.release(obj);
                     return err_reply(st);
                 }
-                obj
+                (obj, Some(ws_id))
             }
         } else {
             let obj = store.insert(
@@ -1005,14 +1073,25 @@ impl WinStaEngine {
             if let Some(hdr) = store.get_mut(obj) {
                 hdr.kind = ObjectKind::WindowStation(ws_id.0);
             }
-            obj
+            (obj, Some(ws_id))
         };
 
         let access = ObjectTypeId::WindowStation.map_access(req.access);
         let handle = match alloc_gui_handle(procs, store, pid, ws_obj, access, req.attributes) {
             Ok(h) => h,
-            Err(st) => return err_reply(st),
+            Err(st) => {
+                if let Some(ws_id) = created_ws_id {
+                    store.make_temporary(ws_obj);
+                    self.destroy_winstation_object(ws_id, store, ns);
+                    let _ = store.release(ws_obj);
+                }
+                return err_reply(st);
+            }
         };
+        if created_ws_id.is_some() {
+            // Release creator's initial ref so ownership rests solely with the handle (or OBJ_PERMANENT).
+            let _ = store.release(ws_obj);
+        }
         let mut reply = encode_reply(
             &CreateWinstationReply {
                 handle,
@@ -1290,6 +1369,7 @@ impl WinStaEngine {
         store: &mut ObjectStore,
         session_shm: &mut SessionShm,
         mappings: &mut MappingEngine,
+        ns: &Namespace,
         current_tid: u32,
         raw: &RawRequest,
     ) -> RawReply {
@@ -1322,7 +1402,7 @@ impl WinStaEngine {
                     .map(|(_, d)| *d)
             });
 
-        let (desk_id, desk_obj) = if let Some(desk_id) = existing {
+        let (desk_id, desk_obj, created_desk_id) = if let Some(desk_id) = existing {
             if (req.attributes & OBJ_OPENIF) == 0 {
                 return err_reply(STATUS_OBJECT_NAME_COLLISION);
             }
@@ -1335,7 +1415,7 @@ impl WinStaEngine {
                     shm.flags |= req.flags & inherit_mask;
                 });
             }
-            (desk_id, desk.obj)
+            (desk_id, desk.obj, None)
         } else {
             let mut flags = req.flags;
             if (flags & (DF_WINE_ROOT_DESKTOP | DF_WINE_VIRTUAL_DESKTOP)) == 0
@@ -1386,18 +1466,29 @@ impl WinStaEngine {
                 ws.desktops.push(desk_id);
                 ws.desktop_names.push((name, desk_id));
             }
-            (desk_id, desk_obj)
+            (desk_id, desk_obj, Some(desk_id))
         };
-
-        if self.get_winstation(ws_id).is_some_and(|w| w.input_desktop.is_none()) {
-            let _ = self.set_input_desktop_inner(ws_id, Some(desk_id));
-        }
 
         let access = ObjectTypeId::Desktop.map_access(req.access);
         let handle = match alloc_gui_handle(procs, store, pid, desk_obj, access, req.attributes) {
             Ok(h) => h,
-            Err(st) => return err_reply(st),
+            Err(st) => {
+                if let Some(new_id) = created_desk_id {
+                    store.make_temporary(desk_obj);
+                    self.destroy_desktop_object(new_id, session_shm, store, ns);
+                    let _ = store.release(desk_obj);
+                }
+                return err_reply(st);
+            }
         };
+        if created_desk_id.is_some() {
+            // Release creator's initial ref so ownership rests solely with the handle (or OBJ_PERMANENT).
+            let _ = store.release(desk_obj);
+        }
+
+        if self.get_winstation(ws_id).is_some_and(|w| w.input_desktop.is_none()) {
+            let _ = self.set_input_desktop_inner(ws_id, Some(desk_id));
+        }
         let mut reply = encode_reply(
             &CreateDesktopReply {
                 handle,
@@ -1630,13 +1721,14 @@ impl WinStaEngine {
         if new_desk_ws != ws_id {
             return err_reply(STATUS_ACCESS_DENIED);
         }
-        let (old_desk_id, desktop_users, is_system) = match threads.get(current_tid) {
+        let proc_is_system = procs.get(pid).is_some_and(|p| p.is_system);
+        let (old_desk_id, desktop_users) = match threads.get(current_tid) {
             Some(thr) => {
                 let old = thr.desktop.and_then(|o| match store.get(o)?.kind {
                     ObjectKind::Desktop(id) => Some(DesktopId(id)),
                     _ => None,
                 });
-                (old, thr.desktop_users, thr.is_system)
+                (old, thr.desktop_users)
             }
             None => return err_reply(STATUS_INVALID_HANDLE),
         };
@@ -1644,7 +1736,7 @@ impl WinStaEngine {
         let mut status = STATUS_SUCCESS;
         let mut locator = ObjLocator::default();
 
-        if old_desk_id != Some(new_desk_id) && desktop_users {
+        if old_desk_id != Some(new_desk_id) && desktop_users > 0 {
             status = STATUS_DEVICE_BUSY;
         } else {
             if let Some(thr) = threads.get_mut(current_tid) {
@@ -1656,16 +1748,12 @@ impl WinStaEngine {
                     if let Some(old_desk) = self.get_desktop_mut(old_id) {
                         old_desk.threads.retain(|&t| t != current_tid);
                     }
-                    if !is_system {
-                        let owner_threads = self
-                            .get_desktop(old_id)
-                            .and_then(|d| (d.top_window != 0).then_some(d.foreground_pid))
-                            .and_then(|opid| procs.get(opid))
-                            .map(|p| p.running_threads);
+                    if !proc_is_system {
+                        let owner_threads = self.owner_running_threads_for_desktop(old_id, procs);
                         self.remove_desktop_user(old_id, owner_threads, now_ns);
                     }
                 }
-                self.add_desktop_thread(new_desk_id, current_tid, is_system);
+                self.add_desktop_thread(new_desk_id, current_tid, proc_is_system);
             }
             if let Some(desk) = self.get_desktop(new_desk_id) {
                 locator = desk.shared.locator();
@@ -1893,8 +1981,8 @@ mod tests {
         ns: Namespace,
         procs: ProcessTable,
         threads: ThreadTable,
-        _sync: SyncEngine,
-        _tokens: TokenStore,
+        sync: SyncEngine,
+        tokens: TokenStore,
         atoms: AtomTables,
         mappings: MappingEngine,
         _fd_core: FdCore,
@@ -1956,8 +2044,8 @@ mod tests {
                 ns,
                 procs,
                 threads,
-                _sync: sync,
-                _tokens: tokens,
+                sync,
+                tokens,
                 atoms,
                 mappings,
                 _fd_core: fd_core,
@@ -2013,6 +2101,7 @@ mod tests {
                 &mut self.store,
                 &mut self.session_shm,
                 &mut self.mappings,
+                &self.ns,
                 self.tid,
                 &req,
             );
@@ -2538,11 +2627,18 @@ mod tests {
         );
         assert_eq!(close_busy.error(), STATUS_DEVICE_BUSY);
 
-        // set_thread_desktop refuses switch when desktop_users == true (STATUS_DEVICE_BUSY).
-        env.threads.get_mut(env.tid).unwrap().desktop_users = true;
+        // set_thread_desktop refuses switch when desktop_users > 0 (STATUS_DEVICE_BUSY).
+        env.winsta.add_thread_desktop_user(&mut env.threads, env.tid);
+        env.winsta.add_thread_desktop_user(&mut env.threads, env.tid);
+        assert_eq!(env.threads.get(env.tid).unwrap().desktop_users, 2);
         let (st_busy_switch, _) = env.set_thread_desktop(desk2_h);
         assert_eq!(st_busy_switch, STATUS_DEVICE_BUSY);
-        env.threads.get_mut(env.tid).unwrap().desktop_users = false;
+        env.winsta.remove_thread_desktop_user(&mut env.threads, env.tid);
+        assert_eq!(env.threads.get(env.tid).unwrap().desktop_users, 1);
+        let (st_still_busy, _) = env.set_thread_desktop(desk2_h);
+        assert_eq!(st_still_busy, STATUS_DEVICE_BUSY);
+        env.winsta.remove_thread_desktop_user(&mut env.threads, env.tid);
+        assert_eq!(env.threads.get(env.tid).unwrap().desktop_users, 0);
 
         // Unused desktop handle (in_h) closes cleanly.
         let close_ok = env.winsta.handle_close_desktop(
@@ -2563,5 +2659,442 @@ mod tests {
             ),
         );
         assert_eq!(close_ok.error(), STATUS_SUCCESS);
+    }
+
+    #[test]
+    fn refcount_and_desktop_shm_freed_on_last_close_and_permanent_error_cleanup() {
+        let mut env = TestEnv::new();
+
+        // Create WinSta0 -> ref_count must be 1 (owned solely by the returned handle).
+        let (st, ws_h) = env.create_winstation("WinSta0", WSF_VISIBLE, OBJ_CASE_INSENSITIVE);
+        assert_eq!(st, STATUS_SUCCESS);
+        let ws_obj = env.procs.get(env.pid).unwrap().handles.get(ws_h).unwrap().obj;
+        assert_eq!(env.store.get(ws_obj).unwrap().ref_count, 1);
+        assert_eq!(env.set_process_winstation(ws_h), STATUS_SUCCESS);
+
+        // Create Default desktop -> desktop ref_count == 1, ws ref_count == 2 (handle + desktop's ref).
+        let (st, desk_h) = env.create_desktop("Default", 0, OBJ_CASE_INSENSITIVE);
+        assert_eq!(st, STATUS_SUCCESS);
+        let desk_obj = env.procs.get(env.pid).unwrap().handles.get(desk_h).unwrap().obj;
+        assert_eq!(env.store.get(desk_obj).unwrap().ref_count, 1);
+        assert_eq!(env.store.get(ws_obj).unwrap().ref_count, 2);
+        let desk_id = match env.store.get(desk_obj).unwrap().kind {
+            ObjectKind::Desktop(id) => DesktopId(id),
+            _ => panic!("expected desktop"),
+        };
+        let ws_id = match env.store.get(ws_obj).unwrap().kind {
+            ObjectKind::WindowStation(id) => WinStaId(id),
+            _ => panic!("expected winstation"),
+        };
+        let (prev_offset, prev_id) = {
+            let s = env.winsta.desktop_shm_ref(desk_id).unwrap();
+            assert_ne!(s.read_id(), 0);
+            (s.offset(), s.id())
+        };
+
+        // Reopen with OBJ_OPENIF increments ref_count by 1 (to 2), then close drops it back to 1.
+        let (st_reopen, desk_h2) =
+            env.create_desktop("Default", 0, OBJ_CASE_INSENSITIVE | OBJ_OPENIF);
+        assert_eq!(st_reopen, STATUS_SUCCESS);
+        assert_eq!(env.store.get(desk_obj).unwrap().ref_count, 2);
+        let close_dup = env.winsta.handle_close_desktop(
+            &mut env.procs,
+            &env.threads,
+            &mut env.store,
+            &mut env.session_shm,
+            &env.ns,
+            env.tid,
+            &encode_req(
+                RequestCode::CloseDesktop,
+                &CloseDesktopRequest {
+                    handle: desk_h2,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        assert_eq!(close_dup.error(), STATUS_SUCCESS);
+        assert_eq!(env.store.get(desk_obj).unwrap().ref_count, 1);
+        assert!(env.winsta.get_desktop(desk_id).is_some());
+
+        // Closing the last handle destroys the desktop, frees DesktopShm, and drops ws ref_count to 1.
+        let close_last = env.winsta.handle_close_desktop(
+            &mut env.procs,
+            &env.threads,
+            &mut env.store,
+            &mut env.session_shm,
+            &env.ns,
+            env.tid,
+            &encode_req(
+                RequestCode::CloseDesktop,
+                &CloseDesktopRequest {
+                    handle: desk_h,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        assert_eq!(close_last.error(), STATUS_SUCCESS);
+        assert!(env.store.get(desk_obj).is_none());
+        assert!(env.winsta.get_desktop(desk_id).is_none());
+        assert_eq!(env.store.get(ws_obj).unwrap().ref_count, 1);
+
+        // Reallocating a DesktopShm slot must recycle the freed offset with a new id.
+        let (st_new, desk_new_h) = env.create_desktop("Reused", 0, OBJ_CASE_INSENSITIVE);
+        assert_eq!(st_new, STATUS_SUCCESS);
+        let desk_new_obj = env.procs.get(env.pid).unwrap().handles.get(desk_new_h).unwrap().obj;
+        let desk_new_id = match env.store.get(desk_new_obj).unwrap().kind {
+            ObjectKind::Desktop(id) => DesktopId(id),
+            _ => panic!("expected desktop"),
+        };
+        let reused_shm = env.winsta.desktop_shm_ref(desk_new_id).unwrap();
+        assert_eq!(reused_shm.offset(), prev_offset);
+        assert_ne!(reused_shm.id(), prev_id);
+        let close_new = env.winsta.handle_close_desktop(
+            &mut env.procs,
+            &env.threads,
+            &mut env.store,
+            &mut env.session_shm,
+            &env.ns,
+            env.tid,
+            &encode_req(
+                RequestCode::CloseDesktop,
+                &CloseDesktopRequest {
+                    handle: desk_new_h,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        assert_eq!(close_new.error(), STATUS_SUCCESS);
+        assert_eq!(env.store.get(ws_obj).unwrap().ref_count, 1);
+
+        // Detaching process winstation destroys WinSta0 completely (ref_count -> 0).
+        env.winsta.detach_process_winstation(
+            env.pid,
+            &mut env.procs,
+            &mut env.store,
+            &mut env.session_shm,
+            &env.ns,
+        );
+        assert!(env.store.get(ws_obj).is_none());
+        assert!(env.winsta.get_winstation(ws_id).is_none());
+
+        // Error-path cleanup with OBJ_PERMANENT: fill HandleTable so alloc_gui_handle fails.
+        let (st, live_ws_h) = env.create_winstation("TempWS", WSF_VISIBLE, OBJ_CASE_INSENSITIVE);
+        assert_eq!(st, STATUS_SUCCESS);
+        assert_eq!(env.set_process_winstation(live_ws_h), STATUS_SUCCESS);
+        let live_ws_obj = env.procs.get(env.pid).unwrap().handles.get(live_ws_h).unwrap().obj;
+        let live_ws_id = match env.store.get(live_ws_obj).unwrap().kind {
+            ObjectKind::WindowStation(id) => WinStaId(id),
+            _ => panic!("expected winstation"),
+        };
+        let ws_dir_obj = env
+            .procs
+            .get(env.pid)
+            .unwrap()
+            .handles
+            .get(env.winstations_dir_handle)
+            .unwrap()
+            .obj;
+
+        // Swap in a 2-slot table holding only ws_dir_handle and live_ws_handle (full).
+        let mut tight = crate::standalone::handle::HandleTable::with_max_entries(2);
+        let tight_dir_h = tight.alloc(ws_dir_obj, 0x000F_000F, 0).unwrap();
+        let tight_ws_h = tight
+            .alloc(live_ws_obj, STANDARD_RIGHTS_REQUIRED | WINSTA_ALL_ACCESS, 0)
+            .unwrap();
+        env.procs.get_mut(env.pid).unwrap().handles = tight;
+        env.procs.get_mut(env.pid).unwrap().winstation_handle = tight_ws_h;
+        env.winstations_dir_handle = tight_dir_h;
+
+        let objs_before = env.store.iter_live().count();
+        let (st_ws_err, _) = env.create_winstation(
+            "ShouldRollbackWS",
+            WSF_VISIBLE,
+            OBJ_CASE_INSENSITIVE | OBJ_PERMANENT,
+        );
+        assert_eq!(st_ws_err, STATUS_NO_MEMORY);
+        assert_eq!(env.store.iter_live().count(), objs_before);
+        assert!(env.winsta.find_winstation_by_name(&ascii_to_utf16("ShouldRollbackWS"), &env.store).is_none());
+
+        let (st_d_err, _) = env.create_desktop(
+            "ShouldRollbackDesk",
+            0,
+            OBJ_CASE_INSENSITIVE | OBJ_PERMANENT,
+        );
+        assert_eq!(st_d_err, STATUS_NO_MEMORY);
+        assert_eq!(env.store.iter_live().count(), objs_before);
+        assert!(env.winsta.find_desktop_by_name(live_ws_id, &ascii_to_utf16("ShouldRollbackDesk")).is_none());
+        assert!(env.winsta.get_winstation(live_ws_id).unwrap().desktops.is_empty());
+        assert_eq!(env.store.get(live_ws_obj).unwrap().ref_count, 1);
+    }
+
+    #[test]
+    fn detach_thread_desktop_preserves_shared_handle_for_process_and_sibling() {
+        let mut env = TestEnv::new();
+        let (st, ws_h) = env.create_winstation("WinSta0", WSF_VISIBLE, OBJ_CASE_INSENSITIVE);
+        assert_eq!(st, STATUS_SUCCESS);
+        assert_eq!(env.set_process_winstation(ws_h), STATUS_SUCCESS);
+
+        let (st, desk_h) = env.create_desktop("Default", 0, OBJ_CASE_INSENSITIVE);
+        assert_eq!(st, STATUS_SUCCESS);
+        let (st, _) = env.set_thread_desktop(desk_h);
+        assert_eq!(st, STATUS_SUCCESS);
+
+        // Create a sibling thread sharing the same desktop_handle.
+        let (tid2, _) = env
+            .threads
+            .create_bootstrap_thread(
+                &mut env.procs,
+                &mut env.store,
+                &mut env.sync,
+                env.pid,
+                None,
+                false,
+                false,
+                false,
+            )
+            .expect("sibling thread");
+        let desk_obj = env.procs.get(env.pid).unwrap().handles.get(desk_h).unwrap().obj;
+        let desk_id = match env.store.get(desk_obj).unwrap().kind {
+            ObjectKind::Desktop(id) => DesktopId(id),
+            _ => panic!("expected desktop"),
+        };
+        env.threads.get_mut(tid2).unwrap().desktop = Some(desk_obj);
+        env.threads.get_mut(tid2).unwrap().desktop_handle = desk_h;
+        env.winsta.add_desktop_thread(desk_id, tid2, false);
+
+        // Detach thread 1: handle is still referenced by process.desktop_handle AND tid2.
+        env.winsta.detach_thread_desktop(
+            env.tid,
+            true,
+            1_000,
+            &mut env.procs,
+            &mut env.threads,
+            &mut env.store,
+            &mut env.session_shm,
+            &env.ns,
+        );
+        assert!(env.procs.get(env.pid).unwrap().handles.get(desk_h).is_some());
+        assert_eq!(env.threads.get(env.tid).unwrap().desktop_handle, 0);
+        assert_eq!(env.threads.get(tid2).unwrap().desktop_handle, desk_h);
+
+        // Clear process.desktop_handle; detaching tid2 now closes the shared handle and frees desktop.
+        env.procs.get_mut(env.pid).unwrap().desktop = None;
+        env.procs.get_mut(env.pid).unwrap().desktop_handle = 0;
+        env.winsta.detach_thread_desktop(
+            tid2,
+            true,
+            2_000,
+            &mut env.procs,
+            &mut env.threads,
+            &mut env.store,
+            &mut env.session_shm,
+            &env.ns,
+        );
+        assert!(env.procs.get(env.pid).unwrap().handles.get(desk_h).is_none());
+        assert!(env.winsta.get_desktop(desk_id).is_none());
+    }
+
+    #[test]
+    fn close_timeout_negative_relative_vs_immediate_zero() {
+        let mut env = TestEnv::new();
+        let (st, ws_h) = env.create_winstation("WinSta0", WSF_VISIBLE, OBJ_CASE_INSENSITIVE);
+        assert_eq!(st, STATUS_SUCCESS);
+        assert_eq!(env.set_process_winstation(ws_h), STATUS_SUCCESS);
+
+        let (st, desk_h) = env.create_desktop("Timed", 0, OBJ_CASE_INSENSITIVE);
+        assert_eq!(st, STATUS_SUCCESS);
+        let (st, _) = env.set_thread_desktop(desk_h);
+        assert_eq!(st, STATUS_SUCCESS);
+        let desk_id = env
+            .winsta
+            .get_thread_desktop_id(&env.threads, &env.store, env.tid)
+            .unwrap();
+
+        // Owner process has 1 running thread; set top_window_owner_pid explicitly.
+        let (owner_pid, _) = env.procs.create_bootstrap_process(
+            &mut env.store,
+            &mut env.sync,
+            &mut env.tokens,
+            None,
+            crate::protocol::IMAGE_FILE_MACHINE_AMD64,
+        );
+        env.procs.get_mut(owner_pid).unwrap().running_threads = 1;
+        env.winsta.set_desktop_top_msg_windows(desk_id, 0x20, 0x21);
+        env.winsta.set_desktop_top_window_owner_pid(desk_id, Some(owner_pid));
+        // Add an extra non-system user so dropping env.tid hits users == owner_running_threads (1).
+        env.winsta.add_desktop_thread(desk_id, 9999, false);
+
+        // Negative relative timeout: -5_000_000 * 100 ns == 500 ms.
+        env.winsta.get_desktop_mut(desk_id).unwrap().close_timeout_val = -5_000_000;
+        let now_ns: i64 = 10_000_000_000;
+        env.winsta.detach_thread_desktop(
+            env.tid,
+            false,
+            now_ns,
+            &mut env.procs,
+            &mut env.threads,
+            &mut env.store,
+            &mut env.session_shm,
+            &env.ns,
+        );
+        assert_eq!(
+            env.winsta.next_desktop_close_deadline_ns(),
+            Some(now_ns + 500_000_000)
+        );
+        assert!(env.winsta.expire_desktop_close_timeouts(now_ns + 499_999_999).is_empty());
+        assert_eq!(
+            env.winsta.expire_desktop_close_timeouts(now_ns + 500_000_000),
+            vec![(desk_id, 0x20)]
+        );
+        assert_eq!(env.winsta.next_desktop_close_deadline_ns(), None);
+
+        // Immediate timeout (close_timeout_val == 0) expires at now_ns.
+        let (st, desk2_h) = env.create_desktop("Immediate", 0, OBJ_CASE_INSENSITIVE);
+        assert_eq!(st, STATUS_SUCCESS);
+        let desk2_obj = env.procs.get(env.pid).unwrap().handles.get(desk2_h).unwrap().obj;
+        let desk2_id = match env.store.get(desk2_obj).unwrap().kind {
+            ObjectKind::Desktop(id) => DesktopId(id),
+            _ => panic!("expected desktop"),
+        };
+        env.winsta.set_desktop_top_msg_windows(desk2_id, 0x30, 0x31);
+        env.winsta.set_desktop_top_window_owner_pid(desk2_id, Some(owner_pid));
+        env.winsta.get_desktop_mut(desk2_id).unwrap().close_timeout_val = 0;
+        env.winsta.add_desktop_thread(desk2_id, 9998, false);
+        env.winsta.add_desktop_thread(desk2_id, 9997, false);
+        env.winsta.remove_desktop_user(desk2_id, Some(1), now_ns);
+        assert_eq!(env.winsta.next_desktop_close_deadline_ns(), Some(now_ns));
+        assert_eq!(
+            env.winsta.expire_desktop_close_timeouts(now_ns),
+            vec![(desk2_id, 0x30)]
+        );
+    }
+
+    #[test]
+    fn connect_process_winstation_falls_back_to_parent_on_missing_names() {
+        let mut env = TestEnv::new();
+        let (st, ws_h) = env.create_winstation("WinSta0", WSF_VISIBLE, OBJ_CASE_INSENSITIVE);
+        assert_eq!(st, STATUS_SUCCESS);
+        assert_eq!(env.set_process_winstation(ws_h), STATUS_SUCCESS);
+        let (st, desk_h) = env.create_desktop("Default", 0, OBJ_CASE_INSENSITIVE);
+        assert_eq!(st, STATUS_SUCCESS);
+        let (st, _) = env.set_thread_desktop(desk_h);
+        assert_eq!(st, STATUS_SUCCESS);
+
+        let ws_obj = env.procs.get(env.pid).unwrap().winstation.unwrap();
+        let desk_obj = env.procs.get(env.pid).unwrap().desktop.unwrap();
+
+        let (child_pid, _) = env.procs.create_bootstrap_process(
+            &mut env.store,
+            &mut env.sync,
+            &mut env.tokens,
+            None,
+            crate::protocol::IMAGE_FILE_MACHINE_AMD64,
+        );
+        let path = ascii_to_utf16(r"NoSuchWinSta\NoSuchDesktop");
+        env.winsta.connect_process_winstation(
+            child_pid,
+            &path,
+            Some(env.tid),
+            env.pid,
+            &mut env.procs,
+            &mut env.threads,
+            &mut env.store,
+            &env.ns,
+        );
+        let child = env.procs.get(child_pid).unwrap();
+        assert_eq!(child.winstation, Some(ws_obj));
+        assert_ne!(child.winstation_handle, 0);
+        assert_eq!(child.desktop, Some(desk_obj));
+        assert_ne!(child.desktop_handle, 0);
+    }
+
+    #[test]
+    fn desktop_users_tracks_process_is_system_not_thread_is_system() {
+        let mut env = TestEnv::new();
+        let (st, ws_h) = env.create_winstation("WinSta0", WSF_VISIBLE, OBJ_CASE_INSENSITIVE);
+        assert_eq!(st, STATUS_SUCCESS);
+        assert_eq!(env.set_process_winstation(ws_h), STATUS_SUCCESS);
+        let (st, desk_h) = env.create_desktop("Default", 0, OBJ_CASE_INSENSITIVE);
+        assert_eq!(st, STATUS_SUCCESS);
+
+        // Non-system process with a system-marked thread MUST still count as a desktop user.
+        env.procs.get_mut(env.pid).unwrap().is_system = false;
+        env.threads.get_mut(env.tid).unwrap().is_system = true;
+        let (st, _) = env.set_thread_desktop(desk_h);
+        assert_eq!(st, STATUS_SUCCESS);
+        let desk_id = env
+            .winsta
+            .get_thread_desktop_id(&env.threads, &env.store, env.tid)
+            .unwrap();
+        assert_eq!(env.winsta.get_desktop(desk_id).unwrap().users, 1);
+
+        // System process with a non-system thread MUST NOT increment desktop users.
+        let (sys_pid, _) = env.procs.create_bootstrap_process(
+            &mut env.store,
+            &mut env.sync,
+            &mut env.tokens,
+            None,
+            crate::protocol::IMAGE_FILE_MACHINE_AMD64,
+        );
+        env.procs.get_mut(sys_pid).unwrap().is_system = true;
+        let (sys_tid, _) = env
+            .threads
+            .create_bootstrap_thread(
+                &mut env.procs,
+                &mut env.store,
+                &mut env.sync,
+                sys_pid,
+                None,
+                false,
+                false,
+                false,
+            )
+            .expect("sys thread");
+        let ws_obj = env.procs.get(env.pid).unwrap().winstation.unwrap();
+        let desk_obj = env.procs.get(env.pid).unwrap().desktop.unwrap();
+        let sys_ws_h = alloc_gui_handle(
+            &mut env.procs,
+            &mut env.store,
+            sys_pid,
+            ws_obj,
+            STANDARD_RIGHTS_REQUIRED | WINSTA_ALL_ACCESS,
+            0,
+        )
+        .unwrap();
+        let sys_desk_h = alloc_gui_handle(
+            &mut env.procs,
+            &mut env.store,
+            sys_pid,
+            desk_obj,
+            STANDARD_RIGHTS_REQUIRED | DESKTOP_ALL_ACCESS,
+            0,
+        )
+        .unwrap();
+        env.procs.get_mut(sys_pid).unwrap().winstation = Some(ws_obj);
+        env.procs.get_mut(sys_pid).unwrap().winstation_handle = sys_ws_h;
+        let req = encode_req(
+            RequestCode::SetThreadDesktop,
+            &SetThreadDesktopRequest {
+                handle: sys_desk_h,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        let rep = env.winsta.handle_set_thread_desktop(
+            &mut env.procs,
+            &mut env.threads,
+            &env.store,
+            sys_tid,
+            &req,
+        );
+        assert_eq!(rep.error(), STATUS_SUCCESS);
+        assert_eq!(env.winsta.get_desktop(desk_id).unwrap().users, 1);
     }
 }

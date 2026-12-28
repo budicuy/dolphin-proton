@@ -2,6 +2,8 @@ pub mod async_io;
 pub mod atom;
 pub mod completion;
 pub mod dispatch;
+pub mod fd;
+pub mod file;
 pub mod handle;
 pub mod namespace;
 pub mod object;

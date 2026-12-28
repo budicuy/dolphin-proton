@@ -1593,6 +1593,42 @@ impl Registry {
         }
     }
 
+    /// Load a Wine `.reg` v2 hive from an open Unix file descriptor into `target_key`.
+    /// Duplicates `unix_fd` with `O_CLOEXEC` (matching Wine C `server/registry.c:load_registry`)
+    /// so the caller retains ownership of the original descriptor.
+    pub fn load_registry_from_fd(
+        &mut self,
+        target_key: KeyId,
+        unix_fd: std::os::fd::RawFd,
+    ) -> Result<(), u32> {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+
+        self.validate_key_id(target_key)?;
+        if unix_fd < 0 {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        let dup_fd = unsafe { libc::fcntl(unix_fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            let err = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            return Err(crate::protocol::errno_to_ntstatus(err));
+        }
+        let mut file = unsafe { File::from_raw_fd(dup_fd) };
+        let mut text = String::new();
+        if let Err(err) = file.read_to_string(&mut text) {
+            return Err(match err.raw_os_error() {
+                Some(code) => crate::protocol::errno_to_ntstatus(code),
+                None => crate::protocol::STATUS_NOT_REGISTRY_FILE,
+            });
+        }
+        let now = current_nt_time();
+        load_reg_v2_into(self, target_key, &text, None, now)?;
+        self.mark_dirty(target_key);
+        Ok(())
+    }
+
     pub fn unload_registry_core(&mut self, key_id: KeyId) -> Result<(), u32> {
         self.validate_key_id(key_id)?;
         let Some(parent_id) = self.nodes[key_id].parent else {
@@ -2646,5 +2682,88 @@ mod tests {
 
         let reg64 = Registry::load_from_prefix_with_arch(tmp.path(), Some("win64")).unwrap();
         assert_eq!(reg64.prefix_type(), PrefixType::Win64);
+    }
+
+    #[test]
+    fn load_registry_from_fd_parses_reg_hive() {
+        use std::os::fd::AsRawFd;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let hive_path = tmp.path().join("hive.reg");
+        let reg_text = "\
+WINE REGISTRY Version 2
+;; All keys relative to \\\\REGISTRY\\\\Machine
+
+[SubA\\\\SubB] 1700000000
+@=\"root_default\"
+\"Greeting\"=\"hello\"
+\"Count\"=dword:0000002a
+\"Raw\"=hex:de,ad,be,ef
+";
+        fs::write(&hive_path, reg_text).unwrap();
+
+        let mut reg = Registry::new_empty();
+        let target = reg
+            .create_key_core(
+                Some(reg.hklm_id()),
+                &ascii_to_utf16("LoadedHive"),
+                &[],
+                &[],
+                KEY_ALL_ACCESS,
+                0,
+                OBJ_CASE_INSENSITIVE,
+                false,
+            )
+            .unwrap()
+            .0;
+
+        let file = File::open(&hive_path).unwrap();
+        reg.load_registry_from_fd(target, file.as_raw_fd()).unwrap();
+
+        let sub_b = reg
+            .open_key_core(
+                Some(target),
+                &ascii_to_utf16("SubA\\SubB"),
+                KEY_READ,
+                OBJ_CASE_INSENSITIVE,
+                false,
+            )
+            .unwrap();
+        let greeting_reply = reg.get_value_core(sub_b, &ascii_to_utf16("Greeting"), 64);
+        assert_eq!(greeting_reply.error(), STATUS_SUCCESS);
+        let mut expected_sz = utf16_to_bytes(&ascii_to_utf16("hello"));
+        expected_sz.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(greeting_reply.data, expected_sz);
+
+        let count_reply = reg.get_value_core(sub_b, &ascii_to_utf16("Count"), 64);
+        assert_eq!(count_reply.error(), STATUS_SUCCESS);
+        assert_eq!(count_reply.data, 0x2au32.to_le_bytes());
+
+        let raw_reply = reg.get_value_core(sub_b, &ascii_to_utf16("Raw"), 64);
+        assert_eq!(raw_reply.error(), STATUS_SUCCESS);
+        assert_eq!(raw_reply.data, vec![0xde, 0xad, 0xbe, 0xef]);
+
+        let def_reply = reg.get_value_core(sub_b, &[], 64);
+        assert_eq!(def_reply.error(), STATUS_SUCCESS);
+        let mut expected_def = utf16_to_bytes(&ascii_to_utf16("root_default"));
+        expected_def.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(def_reply.data, expected_def);
+
+        // Invalid key ID fails cleanly.
+        assert_eq!(
+            reg.load_registry_from_fd(999_999, file.as_raw_fd())
+                .unwrap_err(),
+            STATUS_INVALID_HANDLE
+        );
+
+        // Invalid header returns STATUS_NOT_REGISTRY_FILE.
+        let bad_path = tmp.path().join("bad.reg");
+        fs::write(&bad_path, "NOT A REGISTRY FILE\n").unwrap();
+        let bad_file = File::open(&bad_path).unwrap();
+        assert_eq!(
+            reg.load_registry_from_fd(target, bad_file.as_raw_fd())
+                .unwrap_err(),
+            crate::protocol::STATUS_NOT_REGISTRY_FILE
+        );
     }
 }

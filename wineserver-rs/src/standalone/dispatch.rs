@@ -1537,6 +1537,40 @@ fn handle_queue_apc(server: &mut StandaloneServer, tid: u32, req: &RawRequest, r
         write_err(reply, STATUS_PROCESS_IS_TERMINATING);
         return;
     };
+    // Match Wine C `server/thread.c:req_queue_apc`: duplicate caller-side handles
+    // embedded in `APC_MAP_VIEW` / `APC_MAP_VIEW_EX` / `APC_DUP_HANDLE` into the
+    // target process handle table before queueing the APC.
+    let mut translated_handle: Option<u32> = None;
+    let dup_src = match ApcType::from_i32(apc_type) {
+        Some(ApcType::MapView) => Some(unsafe { call.map_view.handle }),
+        Some(ApcType::MapViewEx) => Some(unsafe { call.map_view_ex.handle }),
+        Some(ApcType::DupHandle) => {
+            let (dst_h, opts) = unsafe { (call.dup_handle.dst_process, call.dup_handle.options) };
+            if dst_h == 0 && (opts & DUPLICATE_CLOSE_SOURCE) != 0 {
+                None
+            } else {
+                Some(dst_h)
+            }
+        }
+        _ => None,
+    };
+    if let Some(src_h) = dup_src {
+        match dup_handle_for_system_apc(server, tid, cur_pid, target_pid, src_h) {
+            Ok(new_h) => {
+                match ApcType::from_i32(apc_type) {
+                    Some(ApcType::MapView) => call.map_view.handle = new_h,
+                    Some(ApcType::MapViewEx) => call.map_view_ex.handle = new_h,
+                    Some(ApcType::DupHandle) => call.dup_handle.dst_process = new_h,
+                    _ => {}
+                }
+                translated_handle = Some(new_h);
+            }
+            Err(err) => {
+                write_err(reply, err);
+                return;
+            }
+        }
+    }
     let target_unix = server.threads.get(target_tid).and_then(|t| {
         server
             .procs
@@ -1572,8 +1606,53 @@ fn handle_queue_apc(server: &mut StandaloneServer, tid: u32, req: &RawRequest, r
             );
             reply.set_error(STATUS_SUCCESS);
         }
-        Err(err) => write_err(reply, err),
+        Err(err) => {
+            if let Some(new_h) = translated_handle
+                && let Some(closed) = server
+                    .procs
+                    .get_mut(target_pid)
+                    .and_then(|p| p.handles.close(new_h).ok())
+            {
+                release_handle_obj(server, closed);
+            }
+            write_err(reply, err);
+        }
     }
+}
+
+fn dup_handle_for_system_apc(
+    server: &mut StandaloneServer,
+    tid: u32,
+    cur_pid: u32,
+    target_pid: u32,
+    src_handle: u32,
+) -> Result<u32, u32> {
+    let (obj, access) = if is_pseudo_handle(src_handle) {
+        let obj = pseudo_ctx(&server.procs, &server.threads, tid)
+            .and_then(|(_, c)| resolve_pseudo_handle(src_handle, &c))
+            .ok_or(STATUS_INVALID_HANDLE)?;
+        let type_id = server.store.get(obj).ok_or(STATUS_INVALID_HANDLE)?.type_id;
+        (obj, type_id.valid_access())
+    } else {
+        let entry = server
+            .procs
+            .get(cur_pid)
+            .and_then(|p| p.handles.get(src_handle))
+            .copied()
+            .ok_or(STATUS_INVALID_HANDLE)?;
+        (entry.obj, entry.access)
+    };
+    let h = server
+        .procs
+        .get_mut(target_pid)
+        .ok_or(STATUS_INVALID_HANDLE)?
+        .handles
+        .alloc(obj, access, 0)?;
+    server.store.grab_for_handle(obj);
+    if let Some(ObjectKind::Key(kid)) = server.store.get(obj).map(|h| &h.kind) {
+        server.registry.inc_key_handle_count(*kid);
+    }
+    Ok(h)
 }
 
 fn handle_get_apc_result(server: &mut StandaloneServer, tid: u32, req: &RawRequest, reply: &mut RawReply) {
@@ -10597,5 +10676,191 @@ mod tests {
         );
         dispatch_request(&mut server, tid, &dup_max, &mut reply);
         assert_eq!(reply.error(), STATUS_SUCCESS);
+    }
+
+    #[test]
+    fn queue_apc_translates_dup_handle_dst_process_and_map_view_handle() {
+        use crate::protocol::{ApcCallDupHandle, ApcCallMapView, SELECT_INTERRUPTIBLE, TIMEOUT_INFINITE};
+        use crate::standalone::select::STATUS_KERNEL_APC;
+
+        let mut server = StandaloneServer::new_for_test();
+        let broker_tid = server.spawn_test_thread();
+        let child_tid = server.spawn_test_thread();
+        let broker_pid = server.threads.get(broker_tid).unwrap().pid;
+        let child_pid = server.threads.get(child_tid).unwrap().pid;
+
+        let child_obj = server.procs.get(child_pid).unwrap().obj;
+        let broker_obj = server.procs.get(broker_pid).unwrap().obj;
+        let child_proc_h = server
+            .procs
+            .get_mut(broker_pid)
+            .unwrap()
+            .handles
+            .alloc(child_obj, PROCESS_DUP_HANDLE | PROCESS_VM_OPERATION, 0)
+            .unwrap();
+        server.store.grab_for_handle(child_obj);
+
+        let map_obj = server
+            .store
+            .insert(ObjectKind::Mapping(1), ObjectTypeId::Section, false, Vec::new());
+        let map_h = server
+            .procs
+            .get_mut(broker_pid)
+            .unwrap()
+            .handles
+            .alloc(map_obj, 0x0007, 0)
+            .unwrap();
+        server.store.grab_for_handle(map_obj);
+
+        // 1. APC_DUP_HANDLE with dst_process = -1 (broker) must translate into a real handle
+        //    pointing to broker_pid inside child_pid's handle table.
+        let mut call_dup = ApcCall::default();
+        call_dup.dup_handle = ApcCallDupHandle {
+            r#type: ApcType::DupHandle as i32,
+            src_handle: 0x02F0,
+            dst_process: 0xFFFF_FFFF,
+            access: 0x0007,
+            attributes: 0,
+            options: DUPLICATE_SAME_ACCESS,
+        };
+        let dup_bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&call_dup as *const ApcCall).cast::<u8>(),
+                core::mem::size_of::<ApcCall>(),
+            )
+            .to_vec()
+        };
+        let mut reply = RawReply::zeroed();
+        dispatch_request(
+            &mut server,
+            broker_tid,
+            &make_req(
+                RequestCode::QueueApc,
+                &QueueApcRequest {
+                    handle: child_proc_h,
+                    reserve_handle: 0,
+                    ..Default::default()
+                },
+                dup_bytes,
+                0,
+            ),
+            &mut reply,
+        );
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+
+        // Dequeue via child's interruptible select and confirm dst_process points to broker_pid.
+        let mut sel_reply = RawReply::zeroed();
+        dispatch_request(
+            &mut server,
+            child_tid,
+            &make_req(
+                RequestCode::Select,
+                &SelectRequest {
+                    flags: SELECT_INTERRUPTIBLE as i32,
+                    cookie: 0x1111,
+                    timeout: TIMEOUT_INFINITE,
+                    size: 0,
+                    prev_apc: 0,
+                    ..Default::default()
+                },
+                vec![0u8; core::mem::size_of::<ApcResult>()],
+                0,
+            ),
+            &mut sel_reply,
+        );
+        assert_eq!(sel_reply.error(), STATUS_KERNEL_APC);
+        let apc_h1 = sel_reply.read_u32(8);
+        assert!(sel_reply.data.len() >= core::mem::size_of::<ApcCall>());
+        let mut got_dup = ApcCall::default();
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                sel_reply.data.as_ptr(),
+                (&mut got_dup as *mut ApcCall).cast::<u8>(),
+                core::mem::size_of::<ApcCall>(),
+            );
+        }
+        let got_dst_h = unsafe { got_dup.dup_handle.dst_process };
+        assert_ne!(got_dst_h, 0xFFFF_FFFF);
+        let dst_entry = server
+            .procs
+            .get(child_pid)
+            .unwrap()
+            .handles
+            .get(got_dst_h)
+            .unwrap();
+        assert_eq!(dst_entry.obj, broker_obj);
+        assert_ne!(dst_entry.access & PROCESS_DUP_HANDLE, 0);
+
+        // 2. APC_MAP_VIEW must duplicate call.map_view.handle into child_pid's handle table.
+        let mut call_map = ApcCall::default();
+        call_map.map_view = ApcCallMapView {
+            r#type: ApcType::MapView as i32,
+            handle: map_h,
+            ..Default::default()
+        };
+        let map_bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&call_map as *const ApcCall).cast::<u8>(),
+                core::mem::size_of::<ApcCall>(),
+            )
+            .to_vec()
+        };
+        dispatch_request(
+            &mut server,
+            broker_tid,
+            &make_req(
+                RequestCode::QueueApc,
+                &QueueApcRequest {
+                    handle: child_proc_h,
+                    reserve_handle: 0,
+                    ..Default::default()
+                },
+                map_bytes,
+                0,
+            ),
+            &mut reply,
+        );
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+
+        dispatch_request(
+            &mut server,
+            child_tid,
+            &make_req(
+                RequestCode::Select,
+                &SelectRequest {
+                    flags: SELECT_INTERRUPTIBLE as i32,
+                    cookie: 0x2222,
+                    timeout: TIMEOUT_INFINITE,
+                    size: 0,
+                    prev_apc: apc_h1,
+                    ..Default::default()
+                },
+                vec![0u8; core::mem::size_of::<ApcResult>()],
+                0,
+            ),
+            &mut sel_reply,
+        );
+        assert_eq!(sel_reply.error(), STATUS_KERNEL_APC);
+        assert!(sel_reply.data.len() >= core::mem::size_of::<ApcCall>());
+        let mut got_map = ApcCall::default();
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                sel_reply.data.as_ptr(),
+                (&mut got_map as *mut ApcCall).cast::<u8>(),
+                core::mem::size_of::<ApcCall>(),
+            );
+        }
+        let got_map_h = unsafe { got_map.map_view.handle };
+        assert_eq!(
+            server
+                .procs
+                .get(child_pid)
+                .unwrap()
+                .handles
+                .get(got_map_h)
+                .unwrap()
+                .obj,
+            map_obj
+        );
     }
 }

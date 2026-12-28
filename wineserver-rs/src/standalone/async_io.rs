@@ -120,10 +120,13 @@ impl AsyncEngine {
         sync: &mut SyncEngine,
     ) {
         if let Some(op) = self.asyncs.get_mut(id) {
-            if let Some(old) = op.event_obj.replace(event_obj) {
-                let _ = store.release(old);
-            }
+            // Grab before releasing `old` so self-replacement cannot drop refcount to zero.
             store.grab(event_obj);
+            if let Some(old) = op.event_obj.replace(event_obj)
+                && let Some(removed) = store.release(old)
+            {
+                sync.destroy_object(&removed.kind);
+            }
             sync.reset_event_object(store, event_obj);
         }
     }
@@ -157,6 +160,9 @@ impl AsyncEngine {
         }
     }
 
+    /// Creates an `AsyncOp` paired with an `Iosb`. Callers must reject
+    /// `completion.and_then(|c| c.port_obj).is_some() && data.apc != 0` with
+    /// `STATUS_INVALID_PARAMETER` before calling (matching `server/async.c:340`).
     #[allow(clippy::too_many_arguments)]
     pub fn create_async(
         &mut self,
@@ -360,6 +366,10 @@ impl AsyncEngine {
         wakeups
     }
 
+    /// Terminates an async request: updates its `Iosb`, queues `APC_ASYNC_IO` when
+    /// `!direct_result`, and runs `deliver_completion` immediately for any status other
+    /// than `STATUS_ALERTED` (brief-aligned; unlike Wine C `server/async.c`, which defers
+    /// user-APC/event/IOCP delivery until the client replies with the APC result).
     #[allow(clippy::too_many_arguments)]
     pub fn terminate_async(
         &mut self,
@@ -590,6 +600,10 @@ impl AsyncEngine {
             }
             if wait_handle != 0
                 && let Some(proc) = procs.get_mut(owner_pid)
+                && proc
+                    .handles
+                    .get(wait_handle)
+                    .is_some_and(|e| e.obj == obj)
                 && let Ok(closed_obj) = proc.handles.close(wait_handle)
                 && let Some(removed) = store.release_from_handle(closed_obj)
                 && let ObjectKind::Async(idx) = removed.kind
@@ -600,7 +614,8 @@ impl AsyncEngine {
                         match dep_removed.kind {
                             ObjectKind::Iosb(iosb_idx) => self.destroy_iosb_object(iosb_idx),
                             ObjectKind::IoCompletion(port_idx) => {
-                                completions.destroy_completion_object(port_idx, sync)
+                                select.clear_object_signaled(dep);
+                                completions.destroy_completion_object(port_idx, sync);
                             }
                             ObjectKind::Event(_)
                             | ObjectKind::KeyedEvent(_)
@@ -809,7 +824,17 @@ impl AsyncEngine {
             .slots
             .iter()
             .flatten()
-            .filter(|op| !op.terminated && !op.canceled && op.pid == pid)
+            .filter(|op| {
+                if op.terminated || op.canceled {
+                    return false;
+                }
+                let owner_pid = if op.pid != 0 {
+                    Some(op.pid)
+                } else {
+                    threads.get(op.tid).map(|t| t.pid)
+                };
+                owner_pid == Some(pid)
+            })
             .map(|op| op.id)
             .collect();
         let mut wakeups = Vec::new();
@@ -1614,5 +1639,246 @@ mod tests {
             .unwrap();
         assert_eq!(ret_h4, wh4);
         assert!(h.procs.get(h.pid).unwrap().handles.get(wh4).is_some());
+    }
+
+    #[test]
+    fn set_async_direct_result_skips_reused_wait_handle() {
+        let mut h = Harness::new();
+        let (aid, aobj) = h.async_io.create_async(
+            &mut h.store,
+            &mut h.sync,
+            h.tid,
+            20,
+            AsyncQueueType::Read,
+            AsyncData {
+                user: 0x3001,
+                ..Default::default()
+            },
+            Vec::new(),
+            true,
+            None,
+            None,
+        );
+        let wh = h.alloc_wait_handle(aobj);
+        let req_h = h.alloc_wait_handle(aobj);
+        h.async_io.set_async_wait_handle(aid, wh);
+        h.async_io.alert_for_direct_result(
+            aid,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.completions,
+            &mut h.procs,
+            &mut h.threads,
+        );
+
+        // Close wh and reuse its handle slot for an unrelated Event.
+        let closed_aobj = h.procs.get_mut(h.pid).unwrap().handles.close(wh).unwrap();
+        assert!(h.store.release_from_handle(closed_aobj).is_none());
+        let unrelated_ev = h
+            .sync
+            .create_event(
+                &mut h.store,
+                &h.ns,
+                &mut h.procs.get_mut(h.pid).unwrap().handles,
+                0x001F_0003,
+                true,
+                false,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(unrelated_ev.handle, wh, "freelist should reuse wait_handle slot");
+
+        let (ret_h, _) = h
+            .async_io
+            .handle_set_async_direct_result(
+                h.tid,
+                &SetAsyncDirectResultRequest {
+                    handle: req_h,
+                    status: STATUS_SUCCESS,
+                    information: 4,
+                    mark_pending: 0,
+                    ..Default::default()
+                },
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+            )
+            .unwrap();
+        assert_eq!(ret_h, 0);
+        assert_eq!(
+            h.procs
+                .get(h.pid)
+                .unwrap()
+                .handles
+                .get(unrelated_ev.handle)
+                .map(|e| e.obj),
+            Some(unrelated_ev.obj),
+            "reused handle slot pointing to unrelated Event must not be closed"
+        );
+        assert!(h.store.get(unrelated_ev.obj).is_some());
+    }
+
+    #[test]
+    fn set_async_event_self_replace_and_old_event_destroy() {
+        let mut h = Harness::new();
+        let ev1_obj = h.sync.create_event_object(&mut h.store, true, true).unwrap();
+        let ev2_obj = h.sync.create_event_object(&mut h.store, true, false).unwrap();
+
+        let (aid, _) = h.async_io.create_async(
+            &mut h.store,
+            &mut h.sync,
+            h.tid,
+            21,
+            AsyncQueueType::Read,
+            AsyncData {
+                user: 0x3002,
+                ..Default::default()
+            },
+            Vec::new(),
+            false,
+            None,
+            None,
+        );
+        h.async_io
+            .set_async_event(aid, ev1_obj, &mut h.store, &mut h.sync);
+        // Drop creator ref so AsyncOp holds the sole reference to ev1_obj.
+        assert!(h.store.release(ev1_obj).is_none());
+        assert_eq!(h.store.get(ev1_obj).unwrap().ref_count, 1);
+
+        // Self-replacement must grab before release so ev1_obj survives.
+        h.async_io
+            .set_async_event(aid, ev1_obj, &mut h.store, &mut h.sync);
+        assert!(h.store.get(ev1_obj).is_some());
+        assert_eq!(h.store.get(ev1_obj).unwrap().ref_count, 1);
+
+        // Replacing with ev2_obj must destroy ev1_obj and keep ev2_obj alive.
+        h.async_io
+            .set_async_event(aid, ev2_obj, &mut h.store, &mut h.sync);
+        assert!(h.store.get(ev1_obj).is_none());
+        assert!(h.store.get(ev2_obj).is_some());
+    }
+
+    #[test]
+    fn cancel_all_for_process_falls_back_to_thread_pid_when_op_pid_zero() {
+        let mut h = Harness::new();
+        let (aid, _) = h.async_io.create_async(
+            &mut h.store,
+            &mut h.sync,
+            h.tid,
+            22,
+            AsyncQueueType::Read,
+            AsyncData {
+                user: 0x3003,
+                ..Default::default()
+            },
+            Vec::new(),
+            false,
+            None,
+            None,
+        );
+        assert_eq!(h.async_io.get(aid).unwrap().pid, 0);
+        h.async_io.cancel_all_for_process(
+            h.pid,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.completions,
+            &mut h.procs,
+            &mut h.threads,
+        );
+        assert_eq!(
+            h.async_io
+                .handle_get_async_result(h.tid, 0x3003, 64, &mut h.store),
+            Ok((STATUS_CANCELLED, 0, Vec::new()))
+        );
+    }
+
+    #[test]
+    fn set_async_direct_result_cascade_clears_signaled_completion_port() {
+        let mut h = Harness::new();
+        // Post a packet so port_obj is marked signaled in SelectEngine.
+        let _ = h.completions.add_completion_to_obj(
+            h.port_obj,
+            CompletionPacket {
+                ckey: 1,
+                cvalue: 2,
+                status: STATUS_SUCCESS,
+                information: 3,
+            },
+            &h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.threads,
+        );
+        // Create direct-result async holding a ref to port_obj, then drop all other refs.
+        let (aid, aobj) = h.async_io.create_async(
+            &mut h.store,
+            &mut h.sync,
+            h.tid,
+            23,
+            AsyncQueueType::Read,
+            AsyncData {
+                user: 0x3004,
+                ..Default::default()
+            },
+            Vec::new(),
+            true,
+            Some(AsyncCompletionInfo {
+                port_obj: Some(h.port_obj),
+                key: 0x55,
+                flags: 0,
+            }),
+            None,
+        );
+        let wh = h.alloc_wait_handle(aobj);
+        h.async_io.set_async_wait_handle(aid, wh);
+        // Drop creator ref on aobj so wh holds its sole ref.
+        assert!(h.store.release(aobj).is_none());
+        // Close user handle to port_obj so async op holds its sole ref.
+        let closed_port = h
+            .procs
+            .get_mut(h.pid)
+            .unwrap()
+            .handles
+            .close(h.port_h)
+            .unwrap();
+        assert!(h.store.release_from_handle(closed_port).is_none());
+        assert_eq!(h.store.get(h.port_obj).unwrap().ref_count, 1);
+
+        h.async_io.alert_for_direct_result(
+            aid,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.completions,
+            &mut h.procs,
+            &mut h.threads,
+        );
+        let (ret_h, _) = h
+            .async_io
+            .handle_set_async_direct_result(
+                h.tid,
+                &SetAsyncDirectResultRequest {
+                    handle: wh,
+                    status: STATUS_SUCCESS,
+                    information: 0,
+                    mark_pending: 0,
+                    ..Default::default()
+                },
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+            )
+            .unwrap();
+        assert_eq!(ret_h, 0);
+        assert!(h.store.get(h.port_obj).is_none());
+        assert!(!h.select.is_external_signaled(h.port_obj));
     }
 }

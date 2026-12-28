@@ -219,6 +219,9 @@ impl CompletionEngine {
         Ok((handle, STATUS_SUCCESS))
     }
 
+    /// Opens a named `IoCompletion` port handle without incrementing `ObjectStore::handle_count`
+    /// because `store` is borrowed immutably. Prefer [`Self::open_completion_grab`] in real
+    /// server dispatch paths so `handle_count` stays accurate.
     #[allow(clippy::too_many_arguments)]
     pub fn open_completion(
         &mut self,
@@ -351,7 +354,8 @@ impl CompletionEngine {
             let Some(thr) = threads.get(tid) else {
                 return false;
             };
-            thr.pending_completion.is_none()
+            !select.is_suspended(tid)
+                && thr.pending_completion.is_none()
                 && thr
                     .completion_waiter
                     .as_ref()
@@ -652,6 +656,9 @@ impl CompletionEngine {
         }
     }
 
+    /// Unlinks `tid`'s completion waiter state without closing `wait_handle` or releasing
+    /// `waiter_obj`. Prefer [`Self::cleanup_thread_with_handles`] whenever `procs`, `store`,
+    /// and `sync` are available so no handle or `Event` object leaks.
     pub fn cleanup_thread(&mut self, tid: u32, threads: &mut ThreadTable) {
         let Some(thr) = threads.get_mut(tid) else {
             return;
@@ -693,6 +700,10 @@ impl CompletionEngine {
         }
         if waiter.wait_handle != 0
             && let Some(proc) = procs.get_mut(pid)
+            && proc
+                .handles
+                .get(waiter.wait_handle)
+                .is_some_and(|e| e.obj == waiter.waiter_obj)
             && let Ok(closed_obj) = proc.handles.close(waiter.wait_handle)
             && let Some(removed) = store.release_from_handle(closed_obj)
         {
@@ -1306,5 +1317,233 @@ mod tests {
             STATUS_ABANDONED_WAIT_0 as i32
         );
         assert!(h.threads.get(h.tid2).unwrap().completion_waiter.is_none());
+    }
+
+    #[test]
+    fn cleanup_thread_with_handles_does_not_close_reused_wait_handle() {
+        let mut h = Harness::new();
+        let (port_h, _) = h
+            .completions
+            .create_completion(
+                &mut h.store,
+                &h.ns,
+                &mut h.procs,
+                &h.threads,
+                &mut h.sync,
+                h.tid1,
+                IO_COMPLETION_ALL_ACCESS,
+                0,
+                &encode_obj_attr(0, 0, &[]),
+            )
+            .unwrap();
+        let wait_h = match h
+            .completions
+            .handle_remove_completion(
+                h.tid2,
+                &RemoveCompletionRequest {
+                    handle: port_h,
+                    alertable: 0,
+                    ..Default::default()
+                },
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.procs,
+                &mut h.threads,
+            )
+            .unwrap()
+        {
+            RemoveCompletionOutcome::Pending { wait_handle } => wait_handle,
+            other => panic!("expected Pending, got {other:?}"),
+        };
+
+        // Close wait_h and allocate an unrelated Event that reuses the same handle slot.
+        let closed_wobj = h.procs.get_mut(h.pid).unwrap().handles.close(wait_h).unwrap();
+        assert!(h.store.release_from_handle(closed_wobj).is_none());
+        let ev = h
+            .sync
+            .create_event(
+                &mut h.store,
+                &h.ns,
+                &mut h.procs.get_mut(h.pid).unwrap().handles,
+                0x001F_0003,
+                true,
+                false,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(ev.handle, wait_h, "freelist should reuse wait_handle slot");
+
+        h.completions
+            .cleanup_thread_with_handles(h.tid2, &mut h.procs, &mut h.threads, &mut h.store, &mut h.sync);
+
+        // The unrelated Event handle must remain intact.
+        assert_eq!(
+            h.procs.get(h.pid).unwrap().handles.get(ev.handle).map(|e| e.obj),
+            Some(ev.obj)
+        );
+        assert!(h.store.get(ev.obj).is_some());
+        assert!(h.store.get(closed_wobj).is_none());
+    }
+
+    #[test]
+    fn completion_close_on_suspended_waiter_leaves_no_stale_waiter() {
+        let mut h = Harness::new();
+        let (port_h, _) = h
+            .completions
+            .create_completion(
+                &mut h.store,
+                &h.ns,
+                &mut h.procs,
+                &h.threads,
+                &mut h.sync,
+                h.tid1,
+                IO_COMPLETION_ALL_ACCESS,
+                0,
+                &encode_obj_attr(0, 0, &[]),
+            )
+            .unwrap();
+        let wait_h = match h
+            .completions
+            .handle_remove_completion(
+                h.tid2,
+                &RemoveCompletionRequest {
+                    handle: port_h,
+                    alertable: 0,
+                    ..Default::default()
+                },
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.procs,
+                &mut h.threads,
+            )
+            .unwrap()
+        {
+            RemoveCompletionOutcome::Pending { wait_handle } => wait_handle,
+            other => panic!("expected Pending, got {other:?}"),
+        };
+        let waiter_obj = h
+            .threads
+            .get(h.tid2)
+            .unwrap()
+            .completion_waiter
+            .unwrap()
+            .waiter_obj;
+        let (op, op_sz) = wait_single(wait_h);
+        assert_eq!(
+            h.select
+                .select_op(
+                    h.pid,
+                    h.tid2,
+                    1234,
+                    0,
+                    TIMEOUT_INFINITE,
+                    &op,
+                    op_sz,
+                    0,
+                    Default::default(),
+                    &mut h.store,
+                    &mut h.procs.get_mut(h.pid).unwrap().handles,
+                    &mut h.sync,
+                    1_000,
+                    1_000,
+                )
+                .status,
+            STATUS_PENDING
+        );
+        h.select.suspend_thread_state(h.tid2, false).unwrap();
+
+        let port_obj = h.procs.get_mut(h.pid).unwrap().handles.close(port_h).unwrap();
+        let wakeups = crate::standalone::thread::release_object_from_handle(
+            port_obj,
+            &mut h.store,
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            &mut h.completions,
+        );
+        assert!(h.select.pending_wait(h.tid2).is_none(), "no stale wait may remain");
+        assert!(h.store.get(waiter_obj).is_none(), "waiter_obj must be freed");
+        assert!(h.threads.get(h.tid2).unwrap().completion_waiter.is_none());
+        assert_eq!(wakeups.len(), 1);
+        assert_eq!(wakeups[0].tid, h.tid2);
+        assert_eq!(wakeups[0].reply.cookie, 1234);
+        assert_eq!(wakeups[0].reply.signaled, STATUS_ABANDONED_WAIT_0 as i32);
+    }
+
+    #[test]
+    fn add_completion_pass2_skips_suspended_pending_waiter() {
+        let mut h = Harness::new();
+        let (port_h, _) = h
+            .completions
+            .create_completion(
+                &mut h.store,
+                &h.ns,
+                &mut h.procs,
+                &h.threads,
+                &mut h.sync,
+                h.tid1,
+                IO_COMPLETION_ALL_ACCESS,
+                0,
+                &encode_obj_attr(0, 0, &[]),
+            )
+            .unwrap();
+        let res = h
+            .completions
+            .handle_remove_completion(
+                h.tid2,
+                &RemoveCompletionRequest {
+                    handle: port_h,
+                    alertable: 0,
+                    ..Default::default()
+                },
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.procs,
+                &mut h.threads,
+            )
+            .unwrap();
+        assert!(matches!(res, RemoveCompletionOutcome::Pending { .. }));
+        h.select.suspend_thread_state(h.tid2, false).unwrap();
+
+        let pkt = CompletionPacket {
+            ckey: 0xAA,
+            cvalue: 0xBB,
+            status: STATUS_SUCCESS,
+            information: 9,
+        };
+        let wakeups = h
+            .completions
+            .handle_add_completion(
+                h.tid1,
+                &AddCompletionRequest {
+                    handle: port_h,
+                    ckey: pkt.ckey,
+                    cvalue: pkt.cvalue,
+                    status: pkt.status,
+                    information: pkt.information,
+                    ..Default::default()
+                },
+                &h.store,
+                &mut h.sync,
+                &mut h.select,
+                &h.procs,
+                &mut h.threads,
+            )
+            .unwrap();
+        assert!(wakeups.is_empty());
+        assert!(
+            h.threads.get(h.tid2).unwrap().pending_completion.is_none(),
+            "suspended thread must not steal completion packet in Pass 2"
+        );
+        assert_eq!(
+            h.completions
+                .handle_query_completion(h.tid1, port_h, &h.store, &h.procs, &h.threads),
+            Ok(1)
+        );
     }
 }

@@ -350,6 +350,11 @@ impl SelectEngine {
         self.user_apcs.get(&tid).map_or(0, VecDeque::len)
     }
 
+    #[cfg(test)]
+    pub fn is_external_signaled(&self, obj: ObjectId) -> bool {
+        self.external_signaled.contains(&obj)
+    }
+
     fn is_object_signaled(
         &self,
         obj: ObjectId,
@@ -1107,16 +1112,15 @@ impl SelectEngine {
         wakeups
     }
 
-    /// Wakes every non-suspended waiter currently targeting `obj` with `STATUS_ABANDONED_WAIT_0`.
+    /// Cancels every wait targeting `obj` and wakes waiters (including suspended threads)
+    /// with `STATUS_ABANDONED_WAIT_0` so the waiter object can be freed immediately
+    /// without leaving a dangling `ObjectId` in `SelectEngine`.
     pub fn wake_waiter_abandoned(&mut self, obj: ObjectId) -> Vec<WaitWakeup> {
         let Some(candidates) = self.obj_waiters.get(&obj).cloned() else {
             return Vec::new();
         };
         let mut wakeups = Vec::new();
         for tid in candidates {
-            if self.is_suspended(tid) {
-                continue;
-            }
             if let Some(wait) = self.cancel_thread_wait(tid) {
                 wakeups.push(WaitWakeup::new(tid, wait.cookie, STATUS_ABANDONED_WAIT_0));
             }

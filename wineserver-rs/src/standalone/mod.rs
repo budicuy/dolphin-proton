@@ -22,7 +22,7 @@ pub mod thread;
 pub mod token;
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::fs;
 use std::io;
@@ -39,22 +39,32 @@ use crate::registry::{KeyId, Registry, StandaloneNotify, ascii_to_utf16};
 use crate::server_dir::SERVER_SOCKET_NAME;
 use crate::standalone::async_io::AsyncEngine;
 use crate::standalone::atom::AtomTables;
+use crate::standalone::change::{ChangeEngine, ChangeEpollOp};
 use crate::standalone::completion::CompletionEngine;
+use crate::standalone::console::ConsoleEngine;
+use crate::standalone::d3dkmt::D3dkmtEngine;
+use crate::standalone::device::DeviceEngine;
+use crate::standalone::fd::{FdCore, FdEpollOp, FdId, FdOwner};
+use crate::standalone::mapping::{MappingEngine, SessionShm, UserSharedData, load_intl_mapping};
+use crate::standalone::named_pipe::NamedPipeEngine;
 use crate::standalone::namespace::Namespace;
-use crate::standalone::object::{ObjectId, ObjectKind, ObjectStore};
+use crate::standalone::object::{ObjectId, ObjectKind, ObjectStore, ObjectTypeId};
 use crate::standalone::process::{
-    ProcessTable, current_nt_time, drain_process_msg_fds, native_machine_for_prefix,
-    read_parent_pid_from_proc,
+    ProcessTable, StartupState, current_nt_time, drain_process_msg_fds, native_machine_for_prefix,
+    read_parent_pid_from_proc, set_process_startup_state,
 };
 use crate::standalone::select::{SelectEngine, WaitWakeup, clock_monotonic_ns};
+use crate::standalone::sock::SocketEngine;
 use crate::standalone::sync::SyncEngine;
 use crate::standalone::thread::{
-    ThreadState, ThreadTable, cleanup_exiting_thread, release_object_ref,
+    ThreadState, ThreadTable, cleanup_exiting_thread, prepare_thread_wakeup,
+    release_object_from_handle, release_object_ref,
 };
 use crate::standalone::token::TokenStore;
 use crate::wire::{create_pipe_cloexec, send_fd_msg, set_nonblocking};
 
 pub const EPOLL_GEN_MASK: u32 = 0x00FF_FFFF;
+pub const INOTIFY_TARGET_ID: u32 = u32::MAX;
 const MAX_VARARG_SIZE: usize = 64 * 1024 * 1024;
 const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -65,6 +75,7 @@ pub enum EpollKind {
     SignalFd = 2,
     ClientMsgFd = 3,
     ThreadReqFd = 4,
+    ServerFd = 5,
 }
 
 #[inline]
@@ -201,6 +212,17 @@ fn epoll_ctl_add(epoll_fd: RawFd, fd: RawFd, events: u32, tag: u64) -> io::Resul
         u64: tag,
     };
     if unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, fd, &mut ev) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn epoll_ctl_mod(epoll_fd: RawFd, fd: RawFd, events: u32, tag: u64) -> io::Result<()> {
+    let mut ev = libc::epoll_event {
+        events,
+        u64: tag,
+    };
+    if unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_MOD, fd, &mut ev) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -376,6 +398,7 @@ pub struct StandaloneServer {
     epoll_freelist: Vec<u32>,
     proc_epoll_slots: HashMap<u32, u32>,
     thread_epoll_slots: HashMap<u32, u32>,
+    server_fd_slots: HashMap<u32, u32>,
     pub registry: Registry,
     pub store: ObjectStore,
     pub ns: Namespace,
@@ -387,6 +410,20 @@ pub struct StandaloneServer {
     pub threads: ThreadTable,
     pub completions: CompletionEngine,
     pub async_io: AsyncEngine,
+    pub fds: FdCore,
+    pub mappings: MappingEngine,
+    pub user_shared_data: Option<UserSharedData>,
+    pub session_shm: Option<SessionShm>,
+    pub pipes: NamedPipeEngine,
+    pub socks: SocketEngine,
+    pub devices: DeviceEngine,
+    pub consoles: ConsoleEngine,
+    pub d3dkmt: D3dkmtEngine,
+    pub changes: ChangeEngine,
+    pub null_device_obj: Option<ObjectId>,
+    pub mailslot_device_obj: Option<ObjectId>,
+    pub afd_device_obj: Option<ObjectId>,
+    pub nls_mapping_obj: Option<ObjectId>,
     pub key_objects: HashMap<KeyId, ObjectId>,
     timer_heap: BinaryHeap<Reverse<TimerHeapEntry>>,
     timer_gens: HashMap<ObjectId, u64>,
@@ -423,6 +460,7 @@ impl StandaloneServer {
         key_objects.insert(registry.root_key_id(), ns.registry_root);
 
         let native_machine = native_machine_for_prefix(registry.prefix_type());
+        let mappings_dir = config.server_dir.clone();
         let mut server = Self {
             config,
             listener: Some(listener),
@@ -433,6 +471,7 @@ impl StandaloneServer {
             epoll_freelist: Vec::new(),
             proc_epoll_slots: HashMap::new(),
             thread_epoll_slots: HashMap::new(),
+            server_fd_slots: HashMap::new(),
             registry,
             store,
             ns,
@@ -444,6 +483,20 @@ impl StandaloneServer {
             threads: ThreadTable::new(),
             completions: CompletionEngine::new(),
             async_io: AsyncEngine::new(),
+            fds: FdCore::new(),
+            mappings: MappingEngine::new(mappings_dir),
+            user_shared_data: None,
+            session_shm: None,
+            pipes: NamedPipeEngine::new(),
+            socks: SocketEngine::new(),
+            devices: DeviceEngine::new(),
+            consoles: ConsoleEngine::new(),
+            d3dkmt: D3dkmtEngine::new(),
+            changes: ChangeEngine::new(),
+            null_device_obj: None,
+            mailslot_device_obj: None,
+            afd_device_obj: None,
+            nls_mapping_obj: None,
             key_objects,
             timer_heap: BinaryHeap::new(),
             timer_gens: HashMap::new(),
@@ -457,7 +510,13 @@ impl StandaloneServer {
             stats: OpcodeStats::new(),
         };
 
+        let allow_synthetic_nls =
+            std::env::var_os("DOLPHIN_WINESERVER_ALLOW_SYNTHETIC_NLS").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
         server.populate_kernel_objects();
+        server.populate_wave3b_objects(allow_synthetic_nls);
+        server.set_current_time();
+        server.sync_server_fd_epoll();
 
         let listener_slot = server.alloc_epoll_slot(EpollKind::Listener, 0);
         let listener_tag = encode_epoll_tag(
@@ -503,7 +562,7 @@ impl StandaloneServer {
         let mut server = Self {
             config: StandaloneConfig {
                 prefix: PathBuf::new(),
-                server_dir: PathBuf::new(),
+                server_dir: PathBuf::from("/tmp"),
                 debug_level: 0,
                 persistent: None,
                 stats_file: None,
@@ -519,6 +578,7 @@ impl StandaloneServer {
             epoll_freelist: Vec::new(),
             proc_epoll_slots: HashMap::new(),
             thread_epoll_slots: HashMap::new(),
+            server_fd_slots: HashMap::new(),
             registry,
             store,
             ns,
@@ -530,6 +590,20 @@ impl StandaloneServer {
             threads: ThreadTable::new(),
             completions: CompletionEngine::new(),
             async_io: AsyncEngine::new(),
+            fds: FdCore::new(),
+            mappings: MappingEngine::new(PathBuf::from("/tmp")),
+            user_shared_data: None,
+            session_shm: None,
+            pipes: NamedPipeEngine::new(),
+            socks: SocketEngine::new(),
+            devices: DeviceEngine::new(),
+            consoles: ConsoleEngine::new(),
+            d3dkmt: D3dkmtEngine::new(),
+            changes: ChangeEngine::new(),
+            null_device_obj: None,
+            mailslot_device_obj: None,
+            afd_device_obj: None,
+            nls_mapping_obj: None,
             key_objects,
             timer_heap: BinaryHeap::new(),
             timer_gens: HashMap::new(),
@@ -543,6 +617,9 @@ impl StandaloneServer {
             stats: OpcodeStats::new(),
         };
         server.populate_kernel_objects();
+        server.populate_wave3b_objects(true);
+        server.set_current_time();
+        server.sync_server_fd_epoll();
         server
     }
 
@@ -602,6 +679,700 @@ impl StandaloneServer {
             keyed_obj,
             true,
         );
+    }
+
+    fn populate_wave3b_objects(&mut self, allow_synthetic_nls: bool) {
+        // \Device\NamedPipe
+        let _ = self.pipes.init_device(&mut self.store, &self.ns);
+
+        // \Device\MailSlot (permanent placeholder device per spec §3 Non-Goals)
+        let mailslot_obj = self.store.insert(
+            ObjectKind::MailslotDevice,
+            ObjectTypeId::Device,
+            true,
+            Vec::new(),
+        );
+        if self
+            .ns
+            .insert_named(
+                &mut self.store,
+                self.ns.device,
+                ascii_to_utf16("MailSlot"),
+                mailslot_obj,
+                true,
+            )
+            .is_ok()
+        {
+            self.mailslot_device_obj = Some(mailslot_obj);
+        }
+
+        // \Device\ConDrv
+        let _ = self.consoles.init_device(&mut self.store, &self.ns);
+
+        // \Device\Null -> /dev/null
+        if let Ok(null_obj) = self.devices.create_unix_device(
+            self.ns.device,
+            ascii_to_utf16("Null"),
+            b"/dev/null".to_vec(),
+            &mut self.store,
+            &self.ns,
+        ) {
+            self.store.make_permanent(null_obj);
+            self.null_device_obj = Some(null_obj);
+        }
+
+        // \Device\Afd
+        let afd_obj = self.store.insert(
+            ObjectKind::SocketDevice,
+            ObjectTypeId::Device,
+            true,
+            Vec::new(),
+        );
+        if self
+            .ns
+            .insert_named(
+                &mut self.store,
+                self.ns.device,
+                ascii_to_utf16("Afd"),
+                afd_obj,
+                true,
+            )
+            .is_ok()
+        {
+            self.socks.set_device_obj(afd_obj);
+            self.afd_device_obj = Some(afd_obj);
+        }
+
+        // Startup kernel mappings:
+        // 1. \NLS\NlsSectionLANG_INTL
+        if let Ok(nls_obj) = load_intl_mapping(
+            &self.config.prefix,
+            &self.config.server_dir,
+            allow_synthetic_nls,
+            &mut self.mappings,
+            &mut self.fds,
+            &mut self.store,
+            &self.ns,
+            &mut self.sync,
+        ) {
+            self.nls_mapping_obj = Some(nls_obj);
+        }
+
+        // 2. \KernelObjects\__wine_user_shared_data
+        if let Ok((_usd_obj, usd)) = UserSharedData::create_user_data_mapping(
+            &self.config.server_dir,
+            &mut self.mappings,
+            &mut self.fds,
+            &mut self.store,
+            &self.ns,
+            &mut self.sync,
+        ) {
+            self.user_shared_data = Some(usd);
+        }
+
+        // 3. \KernelObjects\__wine_session
+        if let Ok((_sess_obj, sess)) = SessionShm::create_session_mapping(
+            &self.config.server_dir,
+            &mut self.mappings,
+            &mut self.fds,
+            &mut self.store,
+            &self.ns,
+            &mut self.sync,
+        ) {
+            self.session_shm = Some(sess);
+        }
+    }
+
+    pub fn set_current_time(&mut self) {
+        let nt_ticks = current_nt_time();
+        let mono_ns = clock_monotonic_ns();
+        if let Some(ref mut usd) = self.user_shared_data {
+            usd.update_time(nt_ticks, mono_ns);
+        }
+    }
+
+    /// Applies queued `FdCore` and `ChangeEngine` epoll ops on `EpollKind::ServerFd`
+    /// **before** dropping closed `OwnedFd`s so every FD stays valid during `EPOLL_CTL_DEL`.
+    pub fn sync_server_fd_epoll(&mut self) {
+        let epoll_raw = self.epoll_fd.as_raw_fd();
+        for op in self.fds.drain_epoll_ops() {
+            match op {
+                FdEpollOp::Add {
+                    fd_id,
+                    unix_fd,
+                    events,
+                } => {
+                    let target_id = fd_id as u32;
+                    if let Some(&slot) = self.server_fd_slots.get(&target_id) {
+                        let tag = encode_epoll_tag(
+                            EpollKind::ServerFd as u8,
+                            self.epoll_slots[slot as usize].generation,
+                            slot,
+                        );
+                        let _ = epoll_ctl_mod(epoll_raw, unix_fd, events, tag);
+                    } else {
+                        let slot = self.alloc_epoll_slot(EpollKind::ServerFd, target_id);
+                        let tag = encode_epoll_tag(
+                            EpollKind::ServerFd as u8,
+                            self.epoll_slots[slot as usize].generation,
+                            slot,
+                        );
+                        if epoll_ctl_add(epoll_raw, unix_fd, events, tag).is_ok() {
+                            self.server_fd_slots.insert(target_id, slot);
+                        } else {
+                            self.release_epoll_slot(slot);
+                        }
+                    }
+                }
+                FdEpollOp::Mod {
+                    fd_id,
+                    unix_fd,
+                    events,
+                } => {
+                    let target_id = fd_id as u32;
+                    if let Some(&slot) = self.server_fd_slots.get(&target_id) {
+                        let tag = encode_epoll_tag(
+                            EpollKind::ServerFd as u8,
+                            self.epoll_slots[slot as usize].generation,
+                            slot,
+                        );
+                        let _ = epoll_ctl_mod(epoll_raw, unix_fd, events, tag);
+                    } else {
+                        let slot = self.alloc_epoll_slot(EpollKind::ServerFd, target_id);
+                        let tag = encode_epoll_tag(
+                            EpollKind::ServerFd as u8,
+                            self.epoll_slots[slot as usize].generation,
+                            slot,
+                        );
+                        if epoll_ctl_add(epoll_raw, unix_fd, events, tag).is_ok() {
+                            self.server_fd_slots.insert(target_id, slot);
+                        } else {
+                            self.release_epoll_slot(slot);
+                        }
+                    }
+                }
+                FdEpollOp::Del { fd_id, unix_fd } => {
+                    let target_id = fd_id as u32;
+                    if let Some(slot) = self.server_fd_slots.remove(&target_id) {
+                        epoll_ctl_del(epoll_raw, unix_fd);
+                        self.release_epoll_slot(slot);
+                    }
+                }
+            }
+        }
+        // Safe to drop closed OwnedFds only after EPOLL_CTL_DEL completed above.
+        drop(self.fds.drain_closed_fds());
+
+        for op in self.changes.drain_epoll_ops() {
+            match op {
+                ChangeEpollOp::Add { fd } => {
+                    if let Some(&slot) = self.server_fd_slots.get(&INOTIFY_TARGET_ID) {
+                        let tag = encode_epoll_tag(
+                            EpollKind::ServerFd as u8,
+                            self.epoll_slots[slot as usize].generation,
+                            slot,
+                        );
+                        let _ = epoll_ctl_mod(epoll_raw, fd, libc::EPOLLIN as u32, tag);
+                    } else {
+                        let slot = self.alloc_epoll_slot(EpollKind::ServerFd, INOTIFY_TARGET_ID);
+                        let tag = encode_epoll_tag(
+                            EpollKind::ServerFd as u8,
+                            self.epoll_slots[slot as usize].generation,
+                            slot,
+                        );
+                        if epoll_ctl_add(epoll_raw, fd, libc::EPOLLIN as u32, tag).is_ok() {
+                            self.server_fd_slots.insert(INOTIFY_TARGET_ID, slot);
+                        } else {
+                            self.release_epoll_slot(slot);
+                        }
+                    }
+                }
+                ChangeEpollOp::Del { fd } => {
+                    if let Some(slot) = self.server_fd_slots.remove(&INOTIFY_TARGET_ID) {
+                        epoll_ctl_del(epoll_raw, fd);
+                        self.release_epoll_slot(slot);
+                    }
+                }
+            }
+        }
+        drop(self.changes.drain_closed_fds());
+    }
+
+    fn handle_server_fd_event(&mut self, target_id: u32, events: u32) {
+        if target_id == INOTIFY_TARGET_ID {
+            let wakeups = self.changes.on_inotify_readable(
+                &mut self.store,
+                &mut self.sync,
+                &mut self.select,
+                &mut self.completions,
+                &mut self.procs,
+                &mut self.threads,
+                &mut self.async_io,
+            );
+            self.flush_wakeups(wakeups);
+            self.sync_server_fd_epoll();
+            return;
+        }
+        let fd_id = target_id as FdId;
+        let owner = self.fds.owner(fd_id);
+        let wakeups = match owner {
+            Some(FdOwner::PipeServer(_)) | Some(FdOwner::PipeEnd(_)) => self.pipes.on_poll_event(
+                fd_id,
+                events,
+                &mut self.fds,
+                &mut self.async_io,
+                &mut self.store,
+                &mut self.sync,
+                &mut self.select,
+                &mut self.completions,
+                &mut self.procs,
+                &mut self.threads,
+            ),
+            Some(FdOwner::Socket(sock_id)) => self.socks.on_poll_event(
+                sock_id,
+                events as i32,
+                &mut self.fds,
+                &mut self.async_io,
+                &mut self.store,
+                &mut self.sync,
+                &mut self.select,
+                &mut self.completions,
+                &mut self.procs,
+                &mut self.threads,
+            ),
+            _ => Vec::new(),
+        };
+        self.flush_wakeups(wakeups);
+        self.sync_server_fd_epoll();
+    }
+
+    pub fn release_handle_obj(&mut self, obj: ObjectId) {
+        let Some(hdr) = self.store.get(obj) else {
+            return;
+        };
+        let kind = hdr.kind.clone();
+        let handle_count = hdr.handle_count;
+        let ref_count = hdr.ref_count;
+        let key_id = match kind {
+            ObjectKind::Key(kid) => Some(kid),
+            _ => None,
+        };
+
+        // Pre-release handle-close hooks (while handle_count still reflects closing handle).
+        let mut wakeups = Vec::new();
+        match &kind {
+            ObjectKind::Socket(sock_id) if handle_count == 1 => {
+                wakeups.extend(self.socks.on_last_handle_close(
+                    *sock_id,
+                    &mut self.fds,
+                    &mut self.async_io,
+                    &mut self.store,
+                    &mut self.sync,
+                    &mut self.select,
+                    &mut self.completions,
+                    &mut self.procs,
+                    &mut self.threads,
+                ));
+            }
+            ObjectKind::Dir(_) if handle_count == 1 => {
+                self.changes.on_dir_handle_close(obj, &self.store);
+            }
+            ObjectKind::DeviceFile(_) if handle_count == 1 => {
+                wakeups.extend(self.devices.close_device_file_handle(
+                    obj,
+                    handle_count,
+                    &mut self.store,
+                    &self.ns,
+                    &mut self.fds,
+                    &mut self.sync,
+                    &mut self.select,
+                    &mut self.async_io,
+                    &mut self.completions,
+                    0,
+                ));
+            }
+            _ => {}
+        }
+
+        // If this is the final handle AND will drop the final object reference (non-permanent,
+        // ref_count == 1), run Wave 3B destruction hooks while `obj` is still present in `store`.
+        let will_destroy = handle_count == 1
+            && ref_count == 1
+            && self.store.get(obj).is_some_and(|h| !h.permanent);
+        if will_destroy {
+            match &kind {
+                ObjectKind::Dir(fd_id) => {
+                    wakeups.extend(self.changes.unregister_dir_obj(
+                        obj,
+                        &mut self.store,
+                        &mut self.sync,
+                        &mut self.select,
+                        &mut self.completions,
+                        &mut self.procs,
+                        &mut self.threads,
+                        &mut self.async_io,
+                    ));
+                    wakeups.extend(self.fds.close_fd(
+                        *fd_id,
+                        None,
+                        &mut self.store,
+                        &mut self.sync,
+                        &mut self.select,
+                        &mut self.completions,
+                    ));
+                }
+                ObjectKind::File(fd_id) => {
+                    let (_, cw) = self.async_io.cancel_async_for_fd(
+                        *fd_id,
+                        None,
+                        0,
+                        &mut self.store,
+                        &mut self.sync,
+                        &mut self.select,
+                        &mut self.completions,
+                        &mut self.procs,
+                        &mut self.threads,
+                    );
+                    wakeups.extend(cw);
+                    wakeups.extend(self.fds.close_fd(
+                        *fd_id,
+                        None,
+                        &mut self.store,
+                        &mut self.sync,
+                        &mut self.select,
+                        &mut self.completions,
+                    ));
+                }
+                ObjectKind::Mapping(map_id) => {
+                    wakeups.extend(self.mappings.destroy_mapping(
+                        *map_id,
+                        &mut self.fds,
+                        &mut self.store,
+                        &mut self.sync,
+                        &mut self.select,
+                        &mut self.completions,
+                    ));
+                }
+                ObjectKind::PipeServer(_) | ObjectKind::PipeEnd(_) => {
+                    wakeups.extend(self.pipes.close_pipe_obj(
+                        obj,
+                        &kind,
+                        &mut self.fds,
+                        &mut self.async_io,
+                        &mut self.store,
+                        &mut self.sync,
+                        &mut self.select,
+                        &mut self.completions,
+                        &mut self.procs,
+                        &mut self.threads,
+                        &mut self.tokens,
+                    ));
+                }
+                ObjectKind::Socket(sock_id) => {
+                    wakeups.extend(self.socks.close_socket(
+                        *sock_id,
+                        &mut self.fds,
+                        &mut self.async_io,
+                        &mut self.store,
+                        &mut self.sync,
+                        &mut self.select,
+                        &mut self.completions,
+                        &mut self.procs,
+                        &mut self.threads,
+                    ));
+                }
+                ObjectKind::DeviceManager(mgr_idx) => {
+                    wakeups.extend(self.devices.cleanup_device_manager(
+                        *mgr_idx,
+                        &mut self.store,
+                        &self.ns,
+                        &mut self.fds,
+                        &mut self.sync,
+                        &mut self.select,
+                        &mut self.async_io,
+                        &mut self.completions,
+                        &mut self.procs,
+                        &mut self.threads,
+                    ));
+                }
+                ObjectKind::Console(c_idx) => {
+                    wakeups.extend(self.consoles.destroy_console_object(
+                        *c_idx,
+                        &mut self.store,
+                        &mut self.fds,
+                        &mut self.sync,
+                        &mut self.select,
+                        &mut self.async_io,
+                        &mut self.completions,
+                        &mut self.procs,
+                        &mut self.threads,
+                    ));
+                }
+                ObjectKind::ConsoleServer(s_idx) => {
+                    wakeups.extend(self.consoles.destroy_console_server_object(
+                        *s_idx,
+                        &mut self.store,
+                        &mut self.fds,
+                        &mut self.sync,
+                        &mut self.select,
+                        &mut self.async_io,
+                        &mut self.completions,
+                        &mut self.procs,
+                        &mut self.threads,
+                    ));
+                }
+                ObjectKind::ScreenBuffer(sb_idx) => {
+                    wakeups.extend(self.consoles.destroy_screen_buffer_object(
+                        *sb_idx,
+                        &mut self.store,
+                        &mut self.fds,
+                        &mut self.sync,
+                        &mut self.select,
+                        &mut self.completions,
+                    ));
+                }
+                ObjectKind::ConsoleInput(ci_idx) => {
+                    self.consoles.destroy_console_input_object(
+                        *ci_idx,
+                        &mut self.store,
+                        &mut self.fds,
+                        &mut self.sync,
+                        &mut self.select,
+                        &mut self.completions,
+                    );
+                }
+                ObjectKind::ConsoleOutput(co_idx) => {
+                    self.consoles.destroy_console_output_object(
+                        *co_idx,
+                        &mut self.store,
+                        &mut self.fds,
+                        &mut self.sync,
+                        &mut self.select,
+                        &mut self.completions,
+                    );
+                }
+                ObjectKind::D3dkmtObject(_)
+                | ObjectKind::D3dkmtMutex(_)
+                | ObjectKind::D3dkmtSharedSync(_)
+                | ObjectKind::D3dkmtSharedResource(_) => {
+                    wakeups.extend(self.d3dkmt.destroy_object(
+                        &kind,
+                        &mut self.store,
+                        &mut self.fds,
+                        &mut self.sync,
+                        &mut self.select,
+                        &mut self.completions,
+                    ));
+                    wakeups.extend(self.d3dkmt.close_orphaned_fds(
+                        &mut self.store,
+                        &mut self.fds,
+                        &mut self.sync,
+                        &mut self.select,
+                        &mut self.completions,
+                    ));
+                }
+                ObjectKind::Async(idx) => {
+                    let deps = self.async_io.destroy_async_object(*idx, &mut self.sync);
+                    for dep in deps {
+                        self.release_obj_ref_wave3b(dep);
+                    }
+                }
+                ObjectKind::Iosb(idx) => {
+                    self.async_io.destroy_iosb_object(*idx);
+                }
+                _ => {}
+            }
+        }
+
+        let before_pids = self.live_process_set();
+        let before_keys = self.snapshot_process_key_handles();
+        wakeups.extend(release_object_from_handle(
+            obj,
+            &mut self.store,
+            &mut self.procs,
+            &mut self.threads,
+            &mut self.sync,
+            &mut self.select,
+            &mut self.tokens,
+            &mut self.completions,
+        ));
+        if let Some(kid) = key_id {
+            self.registry.dec_key_handle_count(kid);
+            if self.store.get(obj).is_none() {
+                self.key_objects.remove(&kid);
+            }
+        }
+        if self.store.get(obj).is_none() {
+            self.cancel_timer_schedule(obj);
+        }
+        self.flush_wakeups(wakeups);
+        self.reconcile_exited_processes(&before_keys, &before_pids);
+        self.sync_server_fd_epoll();
+    }
+
+    pub fn release_obj_ref_wave3b(&mut self, obj: ObjectId) {
+        let Some(hdr) = self.store.get(obj) else {
+            return;
+        };
+        let kind = hdr.kind.clone();
+        let will_destroy = hdr.ref_count == 1 && !hdr.permanent;
+        let mut wakeups = Vec::new();
+        if will_destroy {
+            match &kind {
+                ObjectKind::Async(idx) => {
+                    let deps = self.async_io.destroy_async_object(*idx, &mut self.sync);
+                    for dep in deps {
+                        self.release_obj_ref_wave3b(dep);
+                    }
+                }
+                ObjectKind::Iosb(idx) => {
+                    self.async_io.destroy_iosb_object(*idx);
+                }
+                ObjectKind::File(fd_id) | ObjectKind::Dir(fd_id) => {
+                    if matches!(&kind, ObjectKind::Dir(_)) {
+                        wakeups.extend(self.changes.unregister_dir_obj(
+                            obj,
+                            &mut self.store,
+                            &mut self.sync,
+                            &mut self.select,
+                            &mut self.completions,
+                            &mut self.procs,
+                            &mut self.threads,
+                            &mut self.async_io,
+                        ));
+                    }
+                    wakeups.extend(self.fds.close_fd(
+                        *fd_id,
+                        None,
+                        &mut self.store,
+                        &mut self.sync,
+                        &mut self.select,
+                        &mut self.completions,
+                    ));
+                }
+                ObjectKind::Mapping(map_id) => {
+                    wakeups.extend(self.mappings.destroy_mapping(
+                        *map_id,
+                        &mut self.fds,
+                        &mut self.store,
+                        &mut self.sync,
+                        &mut self.select,
+                        &mut self.completions,
+                    ));
+                }
+                ObjectKind::D3dkmtObject(_)
+                | ObjectKind::D3dkmtMutex(_)
+                | ObjectKind::D3dkmtSharedSync(_)
+                | ObjectKind::D3dkmtSharedResource(_) => {
+                    wakeups.extend(self.d3dkmt.destroy_object(
+                        &kind,
+                        &mut self.store,
+                        &mut self.fds,
+                        &mut self.sync,
+                        &mut self.select,
+                        &mut self.completions,
+                    ));
+                    wakeups.extend(self.d3dkmt.close_orphaned_fds(
+                        &mut self.store,
+                        &mut self.fds,
+                        &mut self.sync,
+                        &mut self.select,
+                        &mut self.completions,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        wakeups.extend(release_object_ref(
+            obj,
+            &mut self.store,
+            &mut self.procs,
+            &mut self.threads,
+            &mut self.sync,
+            &mut self.select,
+            &mut self.tokens,
+            &mut self.completions,
+        ));
+        self.flush_wakeups(wakeups);
+        self.sync_server_fd_epoll();
+    }
+
+    pub fn cleanup_thread_wave3b(&mut self, tid: u32) {
+        // Task 2 hint: run cancel_all_for_thread BEFORE select.cleanup_thread.
+        let mut wakeups = self.async_io.cancel_all_for_thread(
+            tid,
+            &mut self.store,
+            &mut self.sync,
+            &mut self.select,
+            &mut self.completions,
+            &mut self.procs,
+            &mut self.threads,
+        );
+        // Task 8 hint: abandon thread D3dkmt mutexes and close orphaned FDs.
+        wakeups.extend(self.d3dkmt.abandon_thread_mutexes(
+            tid,
+            &mut self.store,
+            &mut self.sync,
+            &mut self.select,
+        ));
+        wakeups.extend(self.d3dkmt.close_orphaned_fds(
+            &mut self.store,
+            &mut self.fds,
+            &mut self.sync,
+            &mut self.select,
+            &mut self.completions,
+        ));
+        self.flush_wakeups(wakeups);
+        self.sync_server_fd_epoll();
+    }
+
+    pub fn cleanup_process_wave3b(&mut self, pid: u32) {
+        let mut wakeups = self.async_io.cancel_all_for_process(
+            pid,
+            &mut self.store,
+            &mut self.sync,
+            &mut self.select,
+            &mut self.completions,
+            &mut self.procs,
+            &mut self.threads,
+        );
+        // Task 4 hint: free_process_views BEFORE destroy_process_object.
+        wakeups.extend(self.mappings.free_process_views(
+            pid,
+            &mut self.procs,
+            &mut self.fds,
+            &mut self.store,
+            &mut self.sync,
+            &mut self.select,
+            &mut self.completions,
+        ));
+        wakeups.extend(
+            self.fds
+                .remove_process_locks(pid, &mut self.store, &mut self.sync, &mut self.select),
+        );
+        self.changes.cleanup_process_cache(pid);
+        wakeups.extend(self.consoles.cleanup_process_console(
+            pid,
+            &mut self.store,
+            &mut self.fds,
+            &mut self.sync,
+            &mut self.select,
+            &mut self.async_io,
+            &mut self.completions,
+            &mut self.procs,
+            &mut self.threads,
+        ));
+        self.flush_wakeups(wakeups);
+
+        let drained = self
+            .procs
+            .get_mut(pid)
+            .map(|p| p.handles.drain_all())
+            .unwrap_or_default();
+        for obj in drained {
+            self.release_handle_obj(obj);
+        }
+        self.sync_server_fd_epoll();
     }
 
     pub fn alloc_epoll_slot(&mut self, kind: EpollKind, target_id: u32) -> u32 {
@@ -771,7 +1542,24 @@ impl StandaloneServer {
     }
 
     pub fn flush_wakeups(&mut self, wakeups: Vec<WaitWakeup>) {
-        for w in wakeups {
+        let mut queue: VecDeque<WaitWakeup> = wakeups.into();
+        let mut processed = 0usize;
+        while let Some(w_raw) = queue.pop_front() {
+            processed += 1;
+            if processed > 4096 {
+                break;
+            }
+            let (w, extra) = prepare_thread_wakeup(
+                w_raw,
+                &mut self.procs,
+                &mut self.threads,
+                &mut self.store,
+                &mut self.sync,
+                &mut self.select,
+                &mut self.tokens,
+                &mut self.completions,
+            );
+            queue.extend(extra);
             let Some(wait_fd) = self
                 .threads
                 .get(w.tid)
@@ -1080,6 +1868,19 @@ impl StandaloneServer {
         }
     }
 
+    fn process_async_timeouts(&mut self, now_mono_ns: i64) {
+        let wakeups = self.async_io.expire_timeouts(
+            now_mono_ns,
+            &mut self.store,
+            &mut self.sync,
+            &mut self.select,
+            &mut self.completions,
+            &mut self.procs,
+            &mut self.threads,
+        );
+        self.flush_wakeups(wakeups);
+    }
+
     fn handle_client_msg_fd(&mut self, pid: u32) {
         let res = match self.procs.get_mut(pid) {
             Some(proc) => drain_process_msg_fds(proc),
@@ -1092,8 +1893,26 @@ impl StandaloneServer {
             Ok(true) => {}
             Ok(false) | Err(_) => {
                 self.unregister_process_msg_fd(pid);
-                if let Some(proc) = self.procs.get_mut(pid) {
+                let has_startup = if let Some(proc) = self.procs.get_mut(pid) {
                     proc.msg_fd = None;
+                    proc.startup_info.is_some()
+                } else {
+                    false
+                };
+                // Wine C server/process.c:906-921: msg_fd EOF aborts StartupInfo.
+                if has_startup {
+                    let wakeups = set_process_startup_state(
+                        &mut self.procs,
+                        &mut self.store,
+                        &mut self.threads,
+                        &mut self.sync,
+                        &mut self.select,
+                        &mut self.tokens,
+                        &mut self.completions,
+                        pid,
+                        StartupState::Aborted,
+                    );
+                    self.flush_wakeups(wakeups);
                 }
             }
         }
@@ -1103,6 +1922,20 @@ impl StandaloneServer {
         self.unregister_thread_req_fd(tid);
         let before_pids = self.live_process_set();
         let before_keys = self.snapshot_process_key_handles();
+        let proc_info = self
+            .threads
+            .get(tid)
+            .map(|t| (t.pid, t.state == ThreadState::Terminated));
+        if let Some((pid, false)) = proc_info {
+            self.cleanup_thread_wave3b(tid);
+            let is_last_thread = self
+                .procs
+                .get(pid)
+                .is_some_and(|p| p.running_threads <= 1);
+            if is_last_thread {
+                self.cleanup_process_wave3b(pid);
+            }
+        }
         let wakeups = cleanup_exiting_thread(
             tid,
             &mut self.procs,
@@ -1116,6 +1949,7 @@ impl StandaloneServer {
         self.flush_wakeups(wakeups);
         self.reconcile_exited_processes(&before_keys, &before_pids);
         self.reconcile_epoll_fds();
+        self.sync_server_fd_epoll();
         self.update_persistence_state(clock_monotonic_ns());
     }
 
@@ -1179,6 +2013,7 @@ impl StandaloneServer {
                 self.req_buf = req;
                 self.reply_buf = reply;
                 self.reconcile_epoll_fds();
+                self.sync_server_fd_epoll();
                 self.update_persistence_state(clock_monotonic_ns());
             }
         }
@@ -1220,6 +2055,9 @@ impl StandaloneServer {
         if let Some(dl) = self.select.next_deadline_ns() {
             consider(dl);
         }
+        if let Some(dl) = self.async_io.next_timeout_ns() {
+            consider(dl);
+        }
         if let Some(dl) = self.persist_deadline_ns {
             consider(dl);
         }
@@ -1240,11 +2078,14 @@ impl StandaloneServer {
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
         while !self.should_exit {
             let now = clock_monotonic_ns();
+            self.set_current_time();
             self.process_timers(now);
+            self.process_async_timeouts(now);
             let expired_waits = self.select.expire_timeouts(now);
             if !expired_waits.is_empty() {
                 self.flush_wakeups(expired_waits);
             }
+            self.sync_server_fd_epoll();
             if let Some(dl) = self.persist_deadline_ns
                 && now >= dl
                 && self.procs.non_system_process_count == 0
@@ -1269,6 +2110,7 @@ impl StandaloneServer {
                 self.cleanup_and_flush();
                 return Err(err);
             }
+            self.set_current_time();
             for ev in &events[..n as usize] {
                 let tag = ev.u64;
                 if !self.is_tag_current(tag) {
@@ -1281,6 +2123,9 @@ impl StandaloneServer {
                     x if x == EpollKind::SignalFd as u8 => self.handle_signal_fd(),
                     x if x == EpollKind::ClientMsgFd as u8 => self.handle_client_msg_fd(target_id),
                     x if x == EpollKind::ThreadReqFd as u8 => self.handle_thread_req_fd(target_id),
+                    x if x == EpollKind::ServerFd as u8 => {
+                        self.handle_server_fd_event(target_id, ev.events)
+                    }
                     _ => {}
                 }
                 if self.should_exit {
@@ -1545,5 +2390,341 @@ mod tests {
         // Fire the rescheduled one-shot timer and confirm timer_gens entry is pruned.
         server.process_timers(now_mono + 200_000_000_000);
         assert!(!server.timer_gens.contains_key(&far_out.obj));
+    }
+
+    #[test]
+    fn startup_namespace_has_all_wave3b_devices_symlinks_and_mappings() {
+        let server = StandaloneServer::new_for_test();
+        let resolve = |path: &str, open_link: bool| {
+            let u16p = ascii_to_utf16(path);
+            server
+                .ns
+                .resolve_path(&server.store, None, &u16p, true, open_link)
+        };
+
+        // Startup devices under \Device\*
+        for dev in [
+            r"\Device\NamedPipe",
+            r"\Device\MailSlot",
+            r"\Device\ConDrv",
+            r"\Device\Null",
+            r"\Device\Afd",
+        ] {
+            let res = resolve(dev, false).unwrap_or_else(|e| panic!("failed to resolve {dev}: {e:#x}"));
+            assert!(res.remaining.is_empty(), "{dev} had unexpected remaining {:?}", res.remaining);
+        }
+
+        // Startup symlinks under \??\*
+        for link in [
+            r"\??\NUL",
+            r"\??\PIPE",
+            r"\??\MAILSLOT",
+            r"\??\CON",
+            r"\??\CONIN$",
+            r"\??\CONOUT$",
+        ] {
+            let res = resolve(link, true).unwrap_or_else(|e| panic!("failed to resolve {link}: {e:#x}"));
+            assert!(
+                matches!(server.store.get(res.object).map(|h| &h.kind), Some(ObjectKind::Symlink(_))),
+                "{link} must be a Symlink"
+            );
+        }
+
+        // Following \??\NUL, \??\PIPE, \??\MAILSLOT resolves to device objects.
+        assert_eq!(resolve(r"\??\NUL", false).unwrap().object, server.null_device_obj.unwrap());
+        assert_eq!(resolve(r"\??\PIPE", false).unwrap().object, server.pipes.device_obj().unwrap());
+        assert_eq!(resolve(r"\??\MAILSLOT", false).unwrap().object, server.mailslot_device_obj.unwrap());
+
+        // Following \??\CON, \??\CONIN$, \??\CONOUT$ hits \Device\ConDrv with remaining subpath.
+        let con_res = resolve(r"\??\CON", false).unwrap();
+        assert_eq!(con_res.object, server.consoles.device_obj().unwrap());
+        assert_eq!(con_res.remaining, ascii_to_utf16("Console"));
+
+        // Startup kernel mappings.
+        for map_path in [
+            r"\NLS\NlsSectionLANG_INTL",
+            r"\KernelObjects\__wine_user_shared_data",
+            r"\KernelObjects\__wine_session",
+        ] {
+            let res = resolve(map_path, false).unwrap_or_else(|e| panic!("failed to resolve {map_path}: {e:#x}"));
+            assert!(
+                matches!(server.store.get(res.object).map(|h| &h.kind), Some(ObjectKind::Mapping(_))),
+                "{map_path} must resolve to a Mapping"
+            );
+        }
+        assert!(server.user_shared_data.is_some());
+        assert!(server.session_shm.is_some());
+        assert!(server.nls_mapping_obj.is_some());
+    }
+
+    #[test]
+    fn stale_server_fd_epoll_generation_ignored() {
+        let mut server = StandaloneServer::new_for_test();
+        let (r1, _w1) = create_pipe_cloexec().unwrap();
+        let fd1 = server.fds.create_anonymous_fd(
+            r1,
+            FdOwner::PipeEnd(1),
+            0,
+            false,
+            &mut server.sync,
+        );
+        server.fds.set_poll_events(fd1, libc::POLLIN as i32);
+        server.sync_server_fd_epoll();
+
+        let slot1 = *server.server_fd_slots.get(&(fd1 as u32)).expect("fd1 registered");
+        let gen1 = server.epoll_slots[slot1 as usize].generation;
+        let stale_tag = encode_epoll_tag(EpollKind::ServerFd as u8, gen1, slot1);
+        assert!(server.is_tag_current(stale_tag));
+
+        // Close fd1 -> EPOLL_CTL_DEL runs BEFORE dropping OwnedFd.
+        let _ = server.fds.close_fd(
+            fd1,
+            None,
+            &mut server.store,
+            &mut server.sync,
+            &mut server.select,
+            &mut server.completions,
+        );
+        server.sync_server_fd_epoll();
+        assert!(!server.server_fd_slots.contains_key(&(fd1 as u32)));
+        assert!(!server.is_tag_current(stale_tag));
+
+        // Allocate a new ServerFd reusing the same epoll slot.
+        let (r2, w2) = create_pipe_cloexec().unwrap();
+        let fd2 = server.fds.create_anonymous_fd(
+            r2,
+            FdOwner::PipeEnd(2),
+            0,
+            false,
+            &mut server.sync,
+        );
+        server.fds.set_poll_events(fd2, libc::POLLIN as i32);
+        server.sync_server_fd_epoll();
+
+        let slot2 = *server.server_fd_slots.get(&(fd2 as u32)).expect("fd2 registered");
+        assert_eq!(slot2, slot1, "freelist should reuse released ServerFd slot");
+        let gen2 = server.epoll_slots[slot2 as usize].generation;
+        assert_ne!(gen2, gen1);
+        let fresh_tag = encode_epoll_tag(EpollKind::ServerFd as u8, gen2, slot2);
+        assert!(!server.is_tag_current(stale_tag));
+        assert!(server.is_tag_current(fresh_tag));
+
+        // Delivering stale tag must be ignored cleanly without panicking or affecting fd2.
+        if server.is_tag_current(stale_tag) {
+            let (_k, _g, idx) = decode_epoll_tag(stale_tag);
+            let tid_target = server.epoll_slots[idx as usize].target_id;
+            server.handle_server_fd_event(tid_target, libc::EPOLLIN as u32);
+        }
+        assert!(server.fds.get_unix_fd(fd2).is_some());
+        drop(w2);
+        let _ = server.fds.close_fd(
+            fd2,
+            None,
+            &mut server.store,
+            &mut server.sync,
+            &mut server.select,
+            &mut server.completions,
+        );
+        server.sync_server_fd_epoll();
+    }
+
+    #[test]
+    fn abrupt_exit_cleans_locks_asyncs_mutexes_and_delete_on_close() {
+        use crate::protocol::{
+            AsyncData, D3DKMT_MUTEX, D3dkmtMutexAcquireRequest, D3dkmtObjectCreateRequest,
+            FILE_DELETE_ON_CLOSE, FILE_NON_DIRECTORY_FILE, FILE_READ_DATA, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
+        };
+        use crate::standalone::async_io::AsyncQueueType;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file_path = tmp.path().join("abrupt_exit.bin");
+        fs::write(&file_path, b"0123456789abcdef").unwrap();
+
+        let mut server = StandaloneServer::new_for_test();
+        let tid1 = server.spawn_test_thread();
+        let pid1 = server.threads.get(tid1).unwrap().pid;
+        let tid2 = server.spawn_test_thread();
+        let pid2 = server.threads.get(tid2).unwrap().pid;
+
+        // 1. Open file with delete-on-close + hold byte-range lock in pid1.
+        let fd1 = server
+            .fds
+            .open_unix_fd(
+                None,
+                &file_path,
+                ascii_to_utf16(r"\??\C:\abrupt_exit.bin"),
+                libc::O_RDWR,
+                0o600,
+                FILE_READ_DATA | FILE_WRITE_DATA | 0x0001_0000, // DELETE
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_NON_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE,
+                FdOwner::RegularFile,
+                &mut server.sync,
+            )
+            .unwrap();
+        let file_obj = server
+            .store
+            .insert(ObjectKind::File(fd1), ObjectTypeId::File, false, Vec::new());
+        let _fh1 = server
+            .procs
+            .get_mut(pid1)
+            .unwrap()
+            .handles
+            .alloc(file_obj, 0x001F_01FF, 0)
+            .unwrap();
+        server.store.grab_for_handle(file_obj);
+        server.store.release(file_obj);
+        assert!(
+            server
+                .fds
+                .lock_fd(pid1, fd1, 0, 8, false, false, &mut server.store, &mut server.sync)
+                .unwrap()
+                .is_none()
+        );
+
+        // Open a second handle to verify byte-range lock conflicts BEFORE pid1 exits.
+        let fd2 = server
+            .fds
+            .open_unix_fd(
+                None,
+                &file_path,
+                ascii_to_utf16(r"\??\C:\abrupt_exit.bin"),
+                libc::O_RDWR,
+                0o600,
+                FILE_READ_DATA | FILE_WRITE_DATA,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_NON_DIRECTORY_FILE,
+                FdOwner::RegularFile,
+                &mut server.sync,
+            )
+            .unwrap();
+        let lock_conflict =
+            server
+                .fds
+                .lock_fd(pid2, fd2, 0, 8, false, false, &mut server.store, &mut server.sync);
+        assert_eq!(
+            lock_conflict,
+            Err(crate::protocol::STATUS_FILE_LOCK_CONFLICT)
+        );
+
+        // 2. Create a pending AsyncOp owned by tid1/pid1.
+        let (async_id, _async_obj) = server.async_io.create_async(
+            &mut server.store,
+            &mut server.sync,
+            tid1,
+            fd1,
+            AsyncQueueType::Read,
+            AsyncData::default(),
+            Vec::new(),
+            false,
+            None,
+            None,
+        );
+        server.async_io.set_async_pid(async_id, pid1);
+
+        // 3. Create and acquire a D3dkmtMutex in tid1/pid1.
+        let mtx_create_req = D3dkmtObjectCreateRequest {
+            r#type: D3DKMT_MUTEX,
+            fd: -1,
+            value: 0,
+            ..Default::default()
+        };
+        let mtx_reply = server
+            .d3dkmt
+            .d3dkmt_object_create(
+                &mtx_create_req,
+                &[],
+                tid1,
+                &mut server.procs,
+                &server.threads,
+                &mut server.store,
+                &mut server.fds,
+                &mut server.sync,
+            )
+            .unwrap();
+        let mtx_global = mtx_reply.global;
+        let mtx_obj = server
+            .procs
+            .get(pid1)
+            .unwrap()
+            .handles
+            .get(mtx_reply.handle)
+            .unwrap()
+            .obj;
+        let _mtx_h2 = server
+            .procs
+            .get_mut(pid2)
+            .unwrap()
+            .handles
+            .alloc(mtx_obj, 0x001F_0003, 0)
+            .unwrap();
+        server.store.grab_for_handle(mtx_obj);
+        let (acq1_status, _acq1_reply) = server.d3dkmt.d3dkmt_mutex_acquire(
+            &D3dkmtMutexAcquireRequest {
+                mutex: mtx_global,
+                wait_handle: 0,
+                wait_status: 0,
+                ..Default::default()
+            },
+            tid1,
+            &mut server.procs,
+            &server.threads,
+            &mut server.store,
+            &mut server.sync,
+        );
+        assert_eq!(acq1_status, STATUS_SUCCESS);
+
+        // Abrupt exit of tid1 (last thread in pid1)!
+        server.handle_thread_eof(tid1);
+
+        // AsyncOp must be cancelled (no longer pending).
+        let async_done = server
+            .async_io
+            .get(async_id)
+            .is_none_or(|a| a.canceled || a.terminated || !a.pending);
+        assert!(async_done, "abrupt exit must cancel pending AsyncOp");
+
+        // D3dkmtMutex must be abandoned -> pid2 acquire returns STATUS_ABANDONED.
+        let (acq2_status, _acq2_reply) = server.d3dkmt.d3dkmt_mutex_acquire(
+            &D3dkmtMutexAcquireRequest {
+                mutex: mtx_global,
+                wait_handle: 0,
+                wait_status: 0,
+                ..Default::default()
+            },
+            tid2,
+            &mut server.procs,
+            &server.threads,
+            &mut server.store,
+            &mut server.sync,
+        );
+        assert_eq!(acq2_status, crate::protocol::STATUS_ABANDONED);
+
+        // Byte-range lock must have been released -> pid2 can now acquire [0, 8).
+        assert!(
+            server
+                .fds
+                .lock_fd(pid2, fd2, 0, 8, false, false, &mut server.store, &mut server.sync)
+                .unwrap()
+                .is_none()
+        );
+
+        // File must be unlinked once the last inode ref (fd2) closes.
+        let _ = server.fds.close_fd(
+            fd2,
+            Some(pid2),
+            &mut server.store,
+            &mut server.sync,
+            &mut server.select,
+            &mut server.completions,
+        );
+        server.sync_server_fd_epoll();
+        assert!(!file_path.exists(), "delete-on-close file must be unlinked after exit");
+
+        // Clean up remaining handle in pid2.
+        server.handle_thread_eof(tid2);
+        assert_eq!(server.store.type_info(ObjectTypeId::File).handle_count, 0);
+        assert_eq!(server.store.type_info(ObjectTypeId::Section).handle_count, 0);
     }
 }

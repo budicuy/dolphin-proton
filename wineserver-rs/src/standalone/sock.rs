@@ -2866,15 +2866,17 @@ impl SocketEngine {
         }
 
         if self.sockets.get(sock_id).is_some_and(|s| s.reset) {
-            let (reads, writes, accept_recv, pending_listener) = match self.sockets.get_mut(sock_id) {
-                Some(s) => (
-                    std::mem::take(&mut s.read_q),
-                    std::mem::take(&mut s.write_q),
-                    s.accept_recv_req.take(),
-                    s.accept_pending_listener.take(),
-                ),
-                None => (VecDeque::new(), VecDeque::new(), None, None),
-            };
+            let (reads, writes, accept_recv, pending_listener, connect_req) =
+                match self.sockets.get_mut(sock_id) {
+                    Some(s) => (
+                        std::mem::take(&mut s.read_q),
+                        std::mem::take(&mut s.write_q),
+                        s.accept_recv_req.take(),
+                        s.accept_pending_listener.take(),
+                        s.connect_req.take(),
+                    ),
+                    None => (VecDeque::new(), VecDeque::new(), None, None, None),
+                };
             for item in reads {
                 wakeups.extend(async_io.terminate_async(
                     item.async_id,
@@ -2931,6 +2933,21 @@ impl SocketEngine {
                 self.reselect(lid, fds, async_io);
             }
             if let Some(req) = accept_recv {
+                wakeups.extend(async_io.terminate_async(
+                    req.async_id,
+                    STATUS_CONNECTION_RESET,
+                    0,
+                    None,
+                    store,
+                    sync,
+                    select,
+                    completions,
+                    procs,
+                    threads,
+                ));
+                release_async_ref(req.async_obj, async_io, store, sync, select, completions);
+            }
+            if let Some(req) = connect_req {
                 wakeups.extend(async_io.terminate_async(
                     req.async_id,
                     STATUS_CONNECTION_RESET,

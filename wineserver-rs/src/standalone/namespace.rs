@@ -24,7 +24,9 @@ pub struct ResolvedPath {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Namespace {
     pub root: ObjectId,
+    pub device: ObjectId,
     pub dos_devices: ObjectId,
+    pub nls: ObjectId,
     pub base_named_objects: ObjectId,
     pub sessions: ObjectId,
     pub object_types: ObjectId,
@@ -138,11 +140,11 @@ impl Namespace {
         );
 
         let _driver = Self::create_dir(store, root, "Driver");
-        let _device = Self::create_dir(store, root, "Device");
+        let device = Self::create_dir(store, root, "Device");
         let object_types = Self::create_dir(store, root, "ObjectTypes");
         let kernel_objects = Self::create_dir(store, root, "KernelObjects");
         let dos_devices = Self::create_dir(store, root, "??");
-        let _nls = Self::create_dir(store, root, "NLS");
+        let nls = Self::create_dir(store, root, "NLS");
 
         // create_session(0)
         let base_named_objects = Self::create_dir(store, root, "BaseNamedObjects");
@@ -187,6 +189,13 @@ impl Namespace {
         Self::create_link(store, root, "DosDevices", r"\??");
         Self::create_link(store, dos_devices, "GLOBALROOT", r"\");
         Self::create_link(store, dos_devices, "Global", r"\??");
+        // Wave 3B device symlinks under \??.
+        Self::create_link(store, dos_devices, "NUL", r"\Device\Null");
+        Self::create_link(store, dos_devices, "PIPE", r"\Device\NamedPipe");
+        Self::create_link(store, dos_devices, "MAILSLOT", r"\Device\MailSlot");
+        Self::create_link(store, dos_devices, "CON", r"\Device\ConDrv\Console");
+        Self::create_link(store, dos_devices, "CONIN$", r"\Device\ConDrv\CurrentIn");
+        Self::create_link(store, dos_devices, "CONOUT$", r"\Device\ConDrv\CurrentOut");
 
         // Link \REGISTRY directly to RegistryCore's root Key node.
         let registry_root = store.insert(
@@ -200,7 +209,9 @@ impl Namespace {
 
         Self {
             root,
+            device,
             dos_devices,
+            nls,
             base_named_objects,
             sessions,
             object_types,

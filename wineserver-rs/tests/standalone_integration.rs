@@ -1229,7 +1229,7 @@ fn run_sync_suite(tier_name: &str, envs: &[(&str, &str)], expect_ntsync: bool, e
         drop(child);
         main_c.close_handle(child_info.handle);
 
-        // Suspend / Resume thread.
+        // Suspend / Resume thread (cooperative two-phase suspend matches Wine C v932).
         let susp = main_c.call(&make_req(
             RequestCode::SuspendThread,
             &SuspendThreadRequest {
@@ -1239,8 +1239,11 @@ fn run_sync_suite(tier_name: &str, envs: &[(&str, &str)], expect_ntsync: bool, e
             Vec::new(),
             0,
         ));
-        assert_eq!(susp.error(), STATUS_SUCCESS);
-        assert_eq!(decode_reply::<SuspendThreadReply>(&susp).count, 0);
+        assert_eq!(susp.error(), STATUS_PENDING);
+        let susp_body: SuspendThreadReply = decode_reply(&susp);
+        assert_eq!(susp_body.count, 0);
+        assert_ne!(susp_body.wait_handle, 0);
+        main_c.close_handle(susp_body.wait_handle);
         let resm = main_c.call(&make_req(
             RequestCode::ResumeThread,
             &ResumeThreadRequest {

@@ -944,12 +944,6 @@ fn oracle_namespace_traversal_and_object_types() {
             let mut clist = parse_dir_entry_names(&cents.data, decode_reply::<GetDirectoryEntriesReply>(&cents).count);
             rlist.sort();
             clist.sort();
-            if path == r"\??" {
-                // Wave 3B/3C device symlinks (CON/CONIN$/CONOUT$/MAILSLOT/NUL/PIPE) belong to
-                // deferred device/console/named_pipe/mailslot subsystems; verify Wave 3A symlinks match.
-                const DEFERRED_DEV_LINKS: &[&str] = &["CON", "CONIN$", "CONOUT$", "MAILSLOT", "NUL", "PIPE"];
-                clist.retain(|(name, _)| !DEFERRED_DEV_LINKS.contains(&name.as_str()));
-            }
             assert_eq!(rlist, clist, "GetDirectoryEntries mismatch for {path}");
 
             rs.close_handle(rh);

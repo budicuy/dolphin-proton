@@ -1170,14 +1170,7 @@ impl SelectEngine {
         sync: &mut SyncEngine,
     ) -> Result<(u32, Option<WaitWakeup>), u32> {
         let need_sig = self.should_signal_system_apc(target_tid);
-        if need_sig
-            && let Some((unix_pid, unix_tid)) = target_unix
-            && unix_pid > 0
-            && unix_tid > 0
-        {
-            let _ = crate::standalone::thread::send_thread_signal(unix_pid, unix_tid, libc::SIGUSR1);
-        }
-        self.queue_system_apc(
+        let res = self.queue_system_apc(
             target_tid,
             caller_tid,
             call,
@@ -1185,7 +1178,15 @@ impl SelectEngine {
             store,
             caller_handles,
             sync,
-        )
+        )?;
+        if need_sig
+            && let Some((unix_pid, unix_tid)) = target_unix
+            && unix_pid > 0
+            && unix_tid > 0
+        {
+            let _ = crate::standalone::thread::send_thread_signal(unix_pid, unix_tid, libc::SIGUSR1);
+        }
+        Ok(res)
     }
 
     /// Reads the result of a completed system `ThreadApc` and closes `handle`.

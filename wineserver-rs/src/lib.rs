@@ -5,4 +5,5 @@ pub mod proxy;
 pub mod registry;
 pub mod registry_format;
 pub mod server_dir;
+pub mod standalone;
 pub mod wire;

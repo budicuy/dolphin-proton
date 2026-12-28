@@ -24,6 +24,7 @@ pub mod sync;
 pub mod thread;
 pub mod token;
 pub mod user;
+pub mod window;
 pub mod winstation;
 
 use std::cmp::Reverse;

@@ -36,9 +36,11 @@ use crate::registry::PrefixType;
 use crate::standalone::completion::{
     CompletionEngine, CompletionPacket, IO_COMPLETION_MODIFY_STATE,
 };
+use crate::standalone::fd::FdId;
 use crate::standalone::handle::{
     HandleTable, PseudoHandleContext, is_pseudo_handle, resolve_pseudo_handle,
 };
+use crate::standalone::mapping::MemoryView;
 use crate::standalone::namespace::Namespace;
 use crate::standalone::object::{ObjectId, ObjectKind, ObjectStore, ObjectTypeId};
 use crate::standalone::select::{MAXIMUM_SUSPEND_COUNT, SelectEngine, WaitWakeup};
@@ -310,6 +312,8 @@ pub struct Process {
     pub peb: u64,
     pub image: Vec<u16>,
     pub image_info: PeImageInfo,
+    pub views: Vec<MemoryView>,
+    pub exe_file: Option<FdId>,
     pub startup_state: StartupState,
     pub startup_info: Option<ObjectId>,
     pub job: Option<ObjectId>,
@@ -338,6 +342,11 @@ impl Process {
 
     pub fn handle_count(&self) -> usize {
         self.handles.entries().count()
+    }
+
+    pub fn free_mapped_views(&mut self) -> Vec<MemoryView> {
+        self.exe_file = None;
+        std::mem::take(&mut self.views)
     }
 }
 
@@ -557,6 +566,8 @@ impl ProcessTable {
             peb: 0,
             image: Vec::new(),
             image_info: PeImageInfo::default(),
+            views: Vec::new(),
+            exe_file: None,
             startup_state: StartupState::InProgress,
             startup_info: None,
             job: None,
@@ -598,6 +609,8 @@ impl ProcessTable {
                 other_deps.push(si);
             }
             job_obj = proc.job.take();
+            proc.exe_file = None;
+            proc.views.clear();
             handle_deps.extend(proc.handles.drain_all());
         }
         self.ptids.free(pid);
@@ -1647,6 +1660,8 @@ pub fn handle_new_process(
         peb: 0,
         image: Vec::new(),
         image_info: PeImageInfo::default(),
+        views: Vec::new(),
+        exe_file: None,
         startup_state: StartupState::InProgress,
         startup_info: Some(si_obj),
         job: None,
@@ -2119,8 +2134,10 @@ pub fn handle_get_process_image_name(
         return err_reply(STATUS_INVALID_HANDLE);
     }
     let mut name = proc.image.clone();
-    if req.win32 != 0 && name.len() > 6 && name[5] == b':' as u16 {
-        name.drain(0..4);
+    if req.win32 != 0 {
+        if name.len() > 6 && name[5] == b':' as u16 {
+            name.drain(0..4);
+        }
         if name.len() > 1 && name[1] == b'?' as u16 {
             name[1] = BACKSLASH;
         }

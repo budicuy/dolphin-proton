@@ -14,6 +14,7 @@ pub mod named_pipe;
 pub mod namespace;
 pub mod object;
 pub mod process;
+pub mod ptrace;
 pub mod select;
 pub mod sock;
 pub mod sync;

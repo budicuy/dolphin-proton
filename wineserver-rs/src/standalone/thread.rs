@@ -2,24 +2,26 @@ use std::collections::BTreeMap;
 use std::os::fd::{AsRawFd, OwnedFd};
 
 use crate::protocol::{
-    CpuTopologyOverride, FSYNC_USED_BY_SERVER, GET_THREAD_INFO_FLAG_DBG_HIDDEN,
-    GET_THREAD_INFO_FLAG_DISABLE_BOOST, GET_THREAD_INFO_FLAG_LAST, GET_THREAD_INFO_FLAG_TERMINATED,
-    GetInprocAlertFdReply, GetInprocAlertFdRequest, GetNextThreadReply, GetNextThreadRequest,
-    GetThreadContextReply, GetThreadContextRequest, GetThreadInfoReply, GetThreadInfoRequest,
-    GetThreadTimesReply, GetThreadTimesRequest, HANDLE_FLAG_INHERIT, InitFirstThreadReply,
-    InitFirstThreadRequest, InitThreadReply, InitThreadRequest, NewThreadReply, NewThreadRequest,
-    OBJ_INHERIT, OpenThreadReply, OpenThreadRequest, PROCESS_QUERY_INFORMATION, RawReply,
-    RawRequest, ResumeThreadReply,
-    ResumeThreadRequest, SERVER_PROTOCOL_VERSION, SET_THREAD_INFO_AFFINITY,
-    SET_THREAD_INFO_BASE_PRIORITY, SET_THREAD_INFO_DBG_HIDDEN, SET_THREAD_INFO_DESCRIPTION,
-    SET_THREAD_INFO_DISABLE_BOOST, SET_THREAD_INFO_ENTRYPOINT, SET_THREAD_INFO_GROUP_AFFINITY,
-    SET_THREAD_INFO_PRIORITY, SET_THREAD_INFO_TOKEN, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL,
-    STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_NO_MORE_ENTRIES,
-    STATUS_OBJECT_TYPE_MISMATCH, STATUS_PROCESS_IS_TERMINATING, STATUS_PRIVILEGE_NOT_HELD,
-    STATUS_SUCCESS, SetThreadContextReply, SetThreadContextRequest, SetThreadInfoReply,
-    SetThreadInfoRequest, SuspendThreadReply, SuspendThreadRequest, TOKEN_IMPERSONATE,
-    TerminateThreadReply, TerminateThreadRequest, decode_req, encode_reply,
-    parse_object_attributes,
+    ApcCall, ApcResult, ContextData, CpuTopologyOverride, FSYNC_USED_BY_SERVER,
+    GET_THREAD_INFO_FLAG_DBG_HIDDEN, GET_THREAD_INFO_FLAG_DISABLE_BOOST, GET_THREAD_INFO_FLAG_LAST,
+    GET_THREAD_INFO_FLAG_TERMINATED, GetInprocAlertFdReply, GetInprocAlertFdRequest,
+    GetNextThreadReply, GetNextThreadRequest, GetThreadContextReply, GetThreadContextRequest,
+    GetThreadInfoReply, GetThreadInfoRequest, GetThreadTimesReply, GetThreadTimesRequest,
+    HANDLE_FLAG_INHERIT, InitFirstThreadReply, InitFirstThreadRequest, InitThreadReply,
+    InitThreadRequest, NewThreadReply, NewThreadRequest, OBJ_INHERIT, OpenThreadReply,
+    OpenThreadRequest, PROCESS_QUERY_INFORMATION, RawReply, RawRequest, ResumeThreadReply,
+    ResumeThreadRequest, SERVER_CTX_CONTROL, SERVER_CTX_DEBUG_REGISTERS, SERVER_CTX_EXEC_SPACE,
+    SERVER_CTX_EXTENDED_REGISTERS, SERVER_CTX_FLOATING_POINT, SERVER_CTX_INTEGER,
+    SERVER_CTX_SEGMENTS, SERVER_CTX_TLS, SERVER_CTX_VECTOR_REGISTERS, SERVER_PROTOCOL_VERSION,
+    SET_THREAD_INFO_AFFINITY, SET_THREAD_INFO_BASE_PRIORITY, SET_THREAD_INFO_DBG_HIDDEN,
+    SET_THREAD_INFO_DESCRIPTION, SET_THREAD_INFO_DISABLE_BOOST, SET_THREAD_INFO_ENTRYPOINT,
+    SET_THREAD_INFO_GROUP_AFFINITY, SET_THREAD_INFO_PRIORITY, SET_THREAD_INFO_TOKEN,
+    STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
+    STATUS_NO_MORE_ENTRIES, STATUS_OBJECT_TYPE_MISMATCH, STATUS_PROCESS_IS_TERMINATING,
+    STATUS_PRIVILEGE_NOT_HELD, STATUS_SUCCESS, STATUS_USER_APC, SYNCHRONIZE, SelectOp,
+    SetThreadContextReply, SetThreadContextRequest, SetThreadInfoReply, SetThreadInfoRequest,
+    SuspendThreadReply, SuspendThreadRequest, TOKEN_IMPERSONATE, TerminateThreadReply,
+    TerminateThreadRequest, decode_req, encode_reply, parse_object_attributes,
 };
 use crate::registry::PrefixType;
 use crate::standalone::completion::{CompletionEngine, CompletionPacket, CompletionWaitState};
@@ -30,7 +32,11 @@ use crate::standalone::process::{
     on_job_handle_close, release_job_process, resolve_handle, set_process_startup_state,
     supported_machines_for_prefix,
 };
-use crate::standalone::select::{SelectEngine, WaitWakeup, clock_monotonic_ns};
+use crate::standalone::ptrace::{get_debug_registers, set_debug_registers};
+use crate::standalone::select::{
+    STATUS_KERNEL_APC, STATUS_THREAD_WAS_SUSPENDED, SelectEngine, SelectOutcome, WaitWakeup,
+    clock_monotonic_ns,
+};
 use crate::standalone::sync::{InprocSyncHandle, InprocSyncTarget, SyncEngine, SyncTier};
 use crate::standalone::token::TokenStore;
 use crate::wire::{create_pipe_cloexec, send_server_fd_to_client, set_nonblocking};
@@ -56,6 +62,36 @@ pub const THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER: u32 = 0x0000_0004;
 pub const THREAD_CREATE_FLAGS_BYPASS_PROCESS_FREEZE: u32 = 0x0000_0040;
 
 pub const CONTEXT_DATA_SIZE: usize = 1712;
+pub const CTX_NATIVE: usize = 0;
+pub const CTX_WOW: usize = 1;
+
+const _: () = assert!(core::mem::size_of::<ContextData>() == CONTEXT_DATA_SIZE);
+
+/// Server-side cooperative thread context object (matches Wine C `struct context`).
+pub struct ThreadContextObj {
+    pub obj: ObjectId,
+    pub owner_tid: u32,
+    pub sync: Option<InprocSyncHandle>,
+    pub status: u32,
+    pub cooperative: bool,
+    pub regs: [ContextData; 2],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GetThreadContextOutcome {
+    pub status: u32,
+    pub is_self: bool,
+    pub handle: u32,
+    pub data: Vec<u8>,
+    pub wakeups: Vec<WaitWakeup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetThreadContextOutcome {
+    pub status: u32,
+    pub is_self: bool,
+    pub wakeups: Vec<WaitWakeup>,
+}
 
 const LOW_PRIORITY: i32 = 0;
 const LOW_REALTIME_PRIORITY: i32 = 16;
@@ -104,11 +140,17 @@ pub struct Thread {
     pub wait_fd: Option<OwnedFd>,
     pub completion_waiter: Option<CompletionWaitState>,
     pub pending_completion: Option<CompletionPacket>,
+    pub system_regs: u32,
+    pub context: Option<ObjectId>,
+    pub context_queue: Vec<ObjectId>,
+    pub suspend_cookie: u64,
 }
 
 pub struct ThreadTable {
     pub threads: BTreeMap<u32, Thread>,
     pub thread_order: Vec<u32>,
+    pub contexts: Vec<Option<ThreadContextObj>>,
+    context_free: Vec<usize>,
 }
 
 impl Default for ThreadTable {
@@ -122,7 +164,78 @@ impl ThreadTable {
         Self {
             threads: BTreeMap::new(),
             thread_order: Vec::new(),
+            contexts: Vec::new(),
+            context_free: Vec::new(),
         }
+    }
+
+    pub fn alloc_context(
+        &mut self,
+        owner_tid: u32,
+        native_machine: u16,
+        store: &mut ObjectStore,
+        sync: &mut SyncEngine,
+    ) -> ObjectId {
+        let idx = self.context_free.pop().unwrap_or_else(|| {
+            let i = self.contexts.len();
+            self.contexts.push(None);
+            i
+        });
+        let obj = store.insert(
+            ObjectKind::ThreadContext(idx),
+            ObjectTypeId::Type,
+            false,
+            Vec::new(),
+        );
+        let native_ctx = ContextData {
+            machine: native_machine as u32,
+            ..Default::default()
+        };
+        let ctx_sync = sync.create_internal_sync(true, false);
+        self.contexts[idx] = Some(ThreadContextObj {
+            obj,
+            owner_tid,
+            sync: ctx_sync,
+            status: STATUS_PENDING,
+            cooperative: false,
+            regs: [native_ctx, ContextData::default()],
+        });
+        obj
+    }
+
+    pub fn get_context(&self, idx: usize) -> Option<&ThreadContextObj> {
+        self.contexts.get(idx).and_then(Option::as_ref)
+    }
+
+    pub fn get_context_mut(&mut self, idx: usize) -> Option<&mut ThreadContextObj> {
+        self.contexts.get_mut(idx).and_then(Option::as_mut)
+    }
+
+    pub fn destroy_context_object(
+        &mut self,
+        obj: ObjectId,
+        idx: usize,
+        sync: &mut SyncEngine,
+        select: &mut SelectEngine,
+    ) -> Vec<WaitWakeup> {
+        select.clear_object_signaled(obj);
+        let wakeups = select.wake_waiter_abandoned(obj);
+        if let Some(slot) = self.contexts.get_mut(idx)
+            && let Some(mut ctx) = slot.take()
+        {
+            if let Some(inproc) = ctx.sync.take() {
+                sync.destroy_inproc_sync(inproc);
+            }
+            if let Some(thr) = self.threads.get_mut(&ctx.owner_tid) {
+                thr.context_queue.retain(|&o| o != obj);
+                if thr.context == Some(obj) {
+                    thr.context = None;
+                    select.clear_thread_context(ctx.owner_tid);
+                }
+            }
+            self.context_free.push(idx);
+        }
+        wakeups
     }
 
     pub fn get(&self, tid: u32) -> Option<&Thread> {
@@ -197,6 +310,10 @@ impl ThreadTable {
             wait_fd: None,
             completion_waiter: None,
             pending_completion: None,
+            system_regs: 0,
+            context: None,
+            context_queue: Vec::new(),
+            suspend_cookie: 0,
         };
         self.thread_order.push(tid);
         self.threads.insert(tid, thr);
@@ -222,6 +339,10 @@ impl ThreadTable {
             if let Some(tok) = thr.token.take() {
                 to_release.push(tok);
             }
+            if let Some(ctx_obj) = thr.context.take() {
+                to_release.push(ctx_obj);
+            }
+            to_release.append(&mut thr.context_queue);
             to_release.push(thr.process_obj);
         }
         procs.ptids.free(tid);
@@ -470,6 +591,9 @@ fn destroy_removed_object(
                 ));
             }
         }
+        ObjectKind::ThreadContext(idx) => {
+            wakeups.extend(threads.destroy_context_object(obj, idx, sync, select));
+        }
         ObjectKind::ObjectType(_)
         | ObjectKind::Directory(_)
         | ObjectKind::Symlink(_)
@@ -498,7 +622,6 @@ fn destroy_removed_object(
         | ObjectKind::D3dkmtMutex(_)
         | ObjectKind::D3dkmtSharedSync(_)
         | ObjectKind::D3dkmtSharedResource(_)
-        | ObjectKind::ThreadContext(_)
         | ObjectKind::Async(_)
         | ObjectKind::Iosb(_) => {}
     }
@@ -688,7 +811,34 @@ pub fn cleanup_exiting_thread(
     }
 
     completions.cleanup_thread_with_handles(tid, procs, threads, store, sync);
-    let mut wakeups = select.cleanup_thread(tid, store, sync);
+    let mut wakeups = Vec::new();
+    let exiting_ctx = threads.get_mut(tid).and_then(|t| t.context.take());
+    if let Some(ctx_obj) = exiting_ctx {
+        if let Some(ObjectKind::ThreadContext(idx)) = store.get(ctx_obj).map(|h| &h.kind)
+            && let Some(ctx) = threads.get_context_mut(*idx)
+        {
+            ctx.status = STATUS_ACCESS_DENIED;
+            ctx.cooperative = false;
+            if let Some(ref inproc) = ctx.sync {
+                sync.signal_inproc(inproc);
+            }
+        }
+        wakeups.extend(select.mark_object_signaled(ctx_obj, store, sync));
+        select.clear_thread_context(tid);
+        wakeups.extend(release_object_ref(
+            ctx_obj, store, procs, threads, sync, select, tokens, completions,
+        ));
+    }
+    let queued_ctx: Vec<ObjectId> = threads
+        .get_mut(tid)
+        .map(|t| std::mem::take(&mut t.context_queue))
+        .unwrap_or_default();
+    for q_obj in queued_ctx {
+        wakeups.extend(release_object_ref(
+            q_obj, store, procs, threads, sync, select, tokens, completions,
+        ));
+    }
+    wakeups.extend(select.cleanup_thread(tid, store, sync));
     for mtx_obj in sync.abandon_thread_mutexes(tid) {
         wakeups.extend(select.notify_object_signaled(mtx_obj, 1, store, sync));
     }
@@ -837,6 +987,7 @@ pub fn handle_new_thread(
     } else {
         0
     };
+    let parent_system_regs = threads.get(current_tid).map_or(0, |t| t.system_regs);
     let thr = Thread {
         obj: thr_obj,
         process_obj: target_proc_obj,
@@ -868,6 +1019,10 @@ pub fn handle_new_thread(
         wait_fd: None,
         completion_waiter: None,
         pending_completion: None,
+        system_regs: parent_system_regs,
+        context: None,
+        context_queue: Vec::new(),
+        suspend_cookie: 0,
     };
     threads.thread_order.push(tid);
     threads.threads.insert(tid, thr);
@@ -1409,6 +1564,731 @@ pub fn handle_set_thread_info(
     let mut r = encode_reply(&SetThreadInfoReply::default(), Vec::new());
     r.set_error(last_err);
     r
+}
+
+/// Send a Unix signal to a specific thread via `SYS_tgkill(unix_pid, unix_tid, sig)`.
+pub fn send_thread_signal(unix_pid: i32, unix_tid: i32, sig: i32) -> bool {
+    if unix_pid <= 0 || unix_tid <= 0 {
+        return false;
+    }
+    let rc = unsafe { libc::syscall(libc::SYS_tgkill, unix_pid, unix_tid, sig) };
+    if rc == 0 {
+        return true;
+    }
+    let err = unsafe { *libc::__errno_location() };
+    if err == libc::ENOSYS {
+        return unsafe { libc::kill(unix_pid, sig) } == 0;
+    }
+    false
+}
+
+/// Stop a thread cooperatively at the Unix level via `SYS_tgkill(unix_pid, unix_tid, SIGUSR1)`.
+pub fn stop_thread(unix_pid: i32, unix_tid: i32) {
+    let _ = send_thread_signal(unix_pid, unix_tid, libc::SIGUSR1);
+}
+
+/// Copy selected register groups from `from` into `to` (matches Wine C `copy_context()`).
+pub fn copy_context(to: &mut ContextData, from: &ContextData, flags: u32) {
+    debug_assert_eq!(to.machine, from.machine);
+    if (flags & SERVER_CTX_CONTROL) != 0 {
+        to.ctl = from.ctl;
+    }
+    if (flags & SERVER_CTX_INTEGER) != 0 {
+        to.integer = from.integer;
+    }
+    if (flags & SERVER_CTX_SEGMENTS) != 0 {
+        to.seg = from.seg;
+    }
+    if (flags & SERVER_CTX_FLOATING_POINT) != 0 {
+        to.fp = from.fp;
+    }
+    if (flags & SERVER_CTX_DEBUG_REGISTERS) != 0 {
+        to.debug = from.debug;
+    }
+    if (flags & SERVER_CTX_EXTENDED_REGISTERS) != 0 {
+        to.ext = from.ext;
+    }
+    if (flags & SERVER_CTX_VECTOR_REGISTERS) != 0 {
+        to.vector = from.vector;
+    }
+    if (flags & SERVER_CTX_EXEC_SPACE) != 0 {
+        to.exec_space = from.exec_space;
+    }
+    if (flags & SERVER_CTX_TLS) != 0 {
+        to.tls = from.tls;
+    }
+}
+
+pub fn context_to_bytes(ctx: &ContextData) -> Vec<u8> {
+    let mut out = vec![0u8; CONTEXT_DATA_SIZE];
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            (ctx as *const ContextData).cast::<u8>(),
+            out.as_mut_ptr(),
+            CONTEXT_DATA_SIZE,
+        );
+    }
+    out
+}
+
+pub fn context_from_bytes(bytes: &[u8]) -> Option<ContextData> {
+    if bytes.len() < CONTEXT_DATA_SIZE {
+        return None;
+    }
+    let mut ctx = ContextData::default();
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            (&mut ctx as *mut ContextData).cast::<u8>(),
+            CONTEXT_DATA_SIZE,
+        );
+    }
+    Some(ctx)
+}
+
+/// Allocates a pending `ThreadContextObj` for `tid` if none exists, signals `SIGUSR1`
+/// when the target process finished initialization, and wakes any cooperative-suspend waiter.
+pub fn stop_thread_obj(
+    tid: u32,
+    procs: &ProcessTable,
+    threads: &mut ThreadTable,
+    store: &mut ObjectStore,
+    sync: &mut SyncEngine,
+    select: &mut SelectEngine,
+) -> Vec<WaitWakeup> {
+    let Some((pid, unix_pid, unix_tid, already_has_ctx)) = threads
+        .get(tid)
+        .map(|t| (t.pid, t.unix_pid, t.unix_tid, t.context.is_some()))
+    else {
+        return Vec::new();
+    };
+    if already_has_ctx {
+        return Vec::new();
+    }
+    let ctx_obj = threads.alloc_context(tid, procs.native_machine, store, sync);
+    if let Some(t) = threads.get_mut(tid) {
+        t.context = Some(ctx_obj);
+    }
+    let wakeups = select.set_thread_context_active(tid, true, false);
+    if !wakeups.is_empty()
+        && let Some(ObjectKind::ThreadContext(idx)) = store.get(ctx_obj).map(|h| &h.kind)
+        && let Some(ctx) = threads.get_context_mut(*idx)
+    {
+        ctx.cooperative = true;
+    }
+    if procs
+        .get(pid)
+        .is_some_and(|p| p.startup_state == StartupState::Done)
+        && unix_pid > 0
+        && unix_tid > 0
+    {
+        stop_thread(unix_pid, unix_tid);
+    }
+    wakeups
+}
+
+fn get_context_from_handle(
+    procs: &ProcessTable,
+    threads: &ThreadTable,
+    store: &ObjectStore,
+    current_tid: u32,
+    handle: u32,
+) -> Result<(ObjectId, usize), u32> {
+    let (obj, _access) = resolve_handle(procs, threads, current_tid, handle)?;
+    let hdr = store.get(obj).ok_or(STATUS_INVALID_HANDLE)?;
+    let ObjectKind::ThreadContext(idx) = hdr.kind else {
+        return Err(STATUS_OBJECT_TYPE_MISMATCH);
+    };
+    if threads.get_context(idx).is_none() {
+        return Err(STATUS_INVALID_HANDLE);
+    }
+    Ok((obj, idx))
+}
+
+/// Two-phase `suspend_thread` implementing Wine C v932 `wait_handle` / `waited_handle`.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_suspend_thread_cooperative(
+    procs: &mut ProcessTable,
+    threads: &mut ThreadTable,
+    store: &mut ObjectStore,
+    sync: &mut SyncEngine,
+    select: &mut SelectEngine,
+    tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
+    current_tid: u32,
+    raw: &RawRequest,
+) -> (RawReply, Vec<WaitWakeup>) {
+    let req: SuspendThreadRequest = decode_req(raw);
+    let Some(cur_pid) = threads.get(current_tid).map(|t| t.pid) else {
+        return (err_reply(STATUS_INVALID_HANDLE), Vec::new());
+    };
+
+    if req.waited_handle != 0 {
+        let (_ctx_obj, idx) = match get_context_from_handle(procs, threads, store, current_tid, req.waited_handle) {
+            Ok(pair) => pair,
+            Err(e) => return (err_reply(e), Vec::new()),
+        };
+        let status = threads
+            .get_context(idx)
+            .map_or(STATUS_INVALID_HANDLE, |c| c.status);
+        let mut wakeups = Vec::new();
+        if let Some(p) = procs.get_mut(cur_pid)
+            && let Ok(closed_obj) = p.handles.close(req.waited_handle)
+        {
+            wakeups = release_object_from_handle(
+                closed_obj, store, procs, threads, sync, select, tokens, completions,
+            );
+        }
+        return (err_reply(status), wakeups);
+    }
+
+    let tid = match get_thread_from_handle(
+        procs,
+        threads,
+        store,
+        current_tid,
+        req.handle,
+        THREAD_SUSPEND_RESUME,
+    ) {
+        Ok(t) => t,
+        Err(e) => return (err_reply(e), Vec::new()),
+    };
+    if threads
+        .get(tid)
+        .is_some_and(|t| t.state != ThreadState::Running)
+    {
+        return (err_reply(STATUS_ACCESS_DENIED), Vec::new());
+    }
+    let is_self = tid == current_tid;
+    let was_suspended = select.is_suspended(tid);
+    let old_ret = match select.suspend_thread_state(tid, is_self) {
+        Ok(v) => v,
+        Err(e) => return (err_reply(e), Vec::new()),
+    };
+    let mut wakeups = Vec::new();
+    if !was_suspended {
+        wakeups.extend(stop_thread_obj(tid, procs, threads, store, sync, select));
+    }
+    let old_count = old_ret & 0x7FFF_FFFF;
+    if let Some(t) = threads.get_mut(tid) {
+        t.suspend_count = old_count + 1;
+    }
+
+    let mut wait_handle = 0u32;
+    let mut status = STATUS_SUCCESS;
+    if !is_self
+        && let Some(ctx_obj) = threads.get(tid).and_then(|t| t.context)
+        && let Some(ObjectKind::ThreadContext(idx)) = store.get(ctx_obj).map(|h| &h.kind)
+        && threads
+            .get_context(*idx)
+            .is_some_and(|c| c.status == STATUS_PENDING)
+        && let Some(p) = procs.get_mut(cur_pid)
+        && let Ok(h) = p.handles.alloc(ctx_obj, SYNCHRONIZE, 0)
+    {
+        store.grab_for_handle(ctx_obj);
+        wait_handle = h;
+        status = STATUS_PENDING;
+    }
+
+    let mut reply = encode_reply(
+        &SuspendThreadReply {
+            count: old_ret as i32,
+            wait_handle,
+            ..Default::default()
+        },
+        Vec::new(),
+    );
+    if status != STATUS_SUCCESS {
+        reply.set_error(status);
+    }
+    (reply, wakeups)
+}
+
+/// Cooperative two-phase `get_thread_context` matching Wine C v932 `server/thread.c`.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_get_thread_context_cooperative(
+    procs: &mut ProcessTable,
+    threads: &mut ThreadTable,
+    store: &mut ObjectStore,
+    sync: &mut SyncEngine,
+    select: &mut SelectEngine,
+    tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
+    current_tid: u32,
+    req: &GetThreadContextRequest,
+    reply_max_size: usize,
+) -> Result<GetThreadContextOutcome, u32> {
+    if reply_max_size < 2 * CONTEXT_DATA_SIZE {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let cur_pid = threads.get(current_tid).ok_or(STATUS_INVALID_HANDLE)?.pid;
+    let mut wakeups = Vec::new();
+    let is_self: bool;
+    let ctx_obj: ObjectId;
+    let ctx_idx: usize;
+
+    if req.context != 0 {
+        let (obj, idx) = get_context_from_handle(procs, threads, store, current_tid, req.context)?;
+        store.grab(obj);
+        if let Some(p) = procs.get_mut(cur_pid)
+            && let Ok(closed_obj) = p.handles.close(req.context)
+        {
+            wakeups.extend(release_object_from_handle(
+                closed_obj, store, procs, threads, sync, select, tokens, completions,
+            ));
+        }
+        is_self = false;
+        ctx_obj = obj;
+        ctx_idx = idx;
+    } else {
+        let tid = get_thread_from_handle(
+            procs,
+            threads,
+            store,
+            current_tid,
+            req.handle,
+            THREAD_GET_CONTEXT,
+        )?;
+        let (target_pid, is_system, state, unix_tid, system_regs) = {
+            let t = threads.get(tid).ok_or(STATUS_INVALID_HANDLE)?;
+            (t.pid, t.is_system, t.state, t.unix_tid, t.system_regs)
+        };
+        let target_machine = procs.get(target_pid).ok_or(STATUS_INVALID_HANDLE)?.machine;
+        if req.machine != procs.native_machine && req.machine != target_machine {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        if is_system {
+            return Err(STATUS_ACCESS_DENIED);
+        }
+        if state != ThreadState::Running {
+            return Err(STATUS_UNSUCCESSFUL);
+        }
+        is_self = tid == current_tid;
+        if !is_self {
+            wakeups.extend(stop_thread_obj(tid, procs, threads, store, sync, select));
+        }
+        let maybe_ctx = threads.get(tid).and_then(|t| t.context);
+        if let Some(obj) = maybe_ctx {
+            let Some(&ObjectKind::ThreadContext(idx)) = store.get(obj).map(|h| &h.kind) else {
+                return Err(STATUS_INVALID_HANDLE);
+            };
+            if unix_tid != -1
+                && let Some(ctx) = threads.get_context_mut(idx)
+                && (SERVER_CTX_DEBUG_REGISTERS & !ctx.regs[CTX_NATIVE].flags) != 0
+            {
+                get_debug_registers(unix_tid, system_regs, &mut ctx.regs[CTX_NATIVE])?;
+            }
+            store.grab(obj);
+            ctx_obj = obj;
+            ctx_idx = idx;
+        } else {
+            // Self fast-path (no active cooperative context).
+            let mut ctx = ContextData {
+                machine: procs.native_machine as u32,
+                ..Default::default()
+            };
+            get_debug_registers(unix_tid, system_regs, &mut ctx)?;
+            return Ok(GetThreadContextOutcome {
+                status: STATUS_SUCCESS,
+                is_self: true,
+                handle: 0,
+                data: context_to_bytes(&ctx),
+                wakeups,
+            });
+        }
+    }
+
+    let outcome = {
+        let Some(ctx) = threads.get_context(ctx_idx) else {
+            wakeups.extend(release_object_ref(
+                ctx_obj, store, procs, threads, sync, select, tokens, completions,
+            ));
+            return Err(STATUS_INVALID_HANDLE);
+        };
+        if ctx.status == STATUS_SUCCESS {
+            let mut native_flags = req.flags;
+            let mut wow_flags = 0u32;
+            if ctx.regs[CTX_WOW].machine != 0 && req.machine as u32 == ctx.regs[CTX_WOW].machine {
+                native_flags = req.native_flags;
+                wow_flags = req.flags & !native_flags;
+            }
+            let mut data = Vec::with_capacity(
+                (usize::from(native_flags != 0) + usize::from(wow_flags != 0)) * CONTEXT_DATA_SIZE,
+            );
+            if native_flags != 0 {
+                let mut out = ContextData {
+                    machine: ctx.regs[CTX_NATIVE].machine,
+                    ..Default::default()
+                };
+                copy_context(&mut out, &ctx.regs[CTX_NATIVE], native_flags);
+                out.flags = native_flags;
+                data.extend_from_slice(&context_to_bytes(&out));
+            }
+            if wow_flags != 0 {
+                let mut out = ContextData {
+                    machine: ctx.regs[CTX_WOW].machine,
+                    ..Default::default()
+                };
+                copy_context(&mut out, &ctx.regs[CTX_WOW], wow_flags);
+                out.flags = wow_flags;
+                data.extend_from_slice(&context_to_bytes(&out));
+            }
+            Ok((STATUS_SUCCESS, 0u32, data))
+        } else if ctx.status == STATUS_PENDING {
+            let handle = procs
+                .get_mut(cur_pid)
+                .ok_or(STATUS_INVALID_HANDLE)
+                .and_then(|p| p.handles.alloc(ctx_obj, SYNCHRONIZE, 0));
+            match handle {
+                Ok(h) => {
+                    store.grab_for_handle(ctx_obj);
+                    Ok((STATUS_PENDING, h, Vec::new()))
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            Ok((ctx.status, 0u32, Vec::new()))
+        }
+    };
+
+    wakeups.extend(release_object_ref(
+        ctx_obj, store, procs, threads, sync, select, tokens, completions,
+    ));
+    let (status, handle, data) = outcome?;
+    Ok(GetThreadContextOutcome {
+        status,
+        is_self,
+        handle,
+        data,
+        wakeups,
+    })
+}
+
+/// Cooperative `set_thread_context` matching Wine C v932 `server/thread.c`.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_set_thread_context_cooperative(
+    procs: &ProcessTable,
+    threads: &mut ThreadTable,
+    store: &mut ObjectStore,
+    sync: &mut SyncEngine,
+    select: &mut SelectEngine,
+    current_tid: u32,
+    req: &SetThreadContextRequest,
+    raw_data: &[u8],
+) -> Result<SetThreadContextOutcome, u32> {
+    let ctx_count = raw_data.len() / CONTEXT_DATA_SIZE;
+    if ctx_count == 0 || ctx_count > 2 || ctx_count * CONTEXT_DATA_SIZE != raw_data.len() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let tid = get_thread_from_handle(
+        procs,
+        threads,
+        store,
+        current_tid,
+        req.handle,
+        THREAD_SET_CONTEXT,
+    )?;
+    let native_ctx = context_from_bytes(&raw_data[..CONTEXT_DATA_SIZE]).ok_or(STATUS_INVALID_PARAMETER)?;
+    let wow_ctx = if ctx_count == 2 {
+        Some(
+            context_from_bytes(&raw_data[CONTEXT_DATA_SIZE..2 * CONTEXT_DATA_SIZE])
+                .ok_or(STATUS_INVALID_PARAMETER)?,
+        )
+    } else {
+        None
+    };
+
+    let (target_pid, is_system, state, unix_tid) = {
+        let t = threads.get(tid).ok_or(STATUS_INVALID_HANDLE)?;
+        (t.pid, t.is_system, t.state, t.unix_tid)
+    };
+    let target_machine = procs.get(target_pid).ok_or(STATUS_INVALID_HANDLE)?.machine;
+    if native_ctx.machine != procs.native_machine as u32 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    if let Some(ref wc) = wow_ctx
+        && wc.machine != target_machine as u32
+    {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    if is_system {
+        return Err(STATUS_ACCESS_DENIED);
+    }
+    if state == ThreadState::Terminated {
+        return Err(STATUS_UNSUCCESSFUL);
+    }
+
+    let is_self = tid == current_tid;
+    let mut wakeups = Vec::new();
+    if !is_self {
+        wakeups.extend(stop_thread_obj(tid, procs, threads, store, sync, select));
+    }
+
+    let dr_flags = SERVER_CTX_DEBUG_REGISTERS & native_ctx.flags;
+    if dr_flags != 0 {
+        let mut sys_regs = threads.get(tid).map_or(0, |t| t.system_regs);
+        set_debug_registers(unix_tid, &mut sys_regs, &native_ctx)?;
+        if let Some(t) = threads.get_mut(tid) {
+            t.system_regs = sys_regs;
+        }
+    }
+
+    if let Some(ctx_obj) = threads.get(tid).and_then(|t| t.context)
+        && let Some(ObjectKind::ThreadContext(idx)) = store.get(ctx_obj).map(|h| &h.kind)
+        && let Some(ctx) = threads.get_context_mut(*idx)
+    {
+        let is_pending = ctx.status == STATUS_PENDING;
+        let mut native_flags = native_ctx.flags & !SERVER_CTX_EXEC_SPACE;
+
+        if let Some(ref wc) = wow_ctx
+            && (is_pending || ctx.regs[CTX_WOW].machine != 0)
+        {
+            let wow_flags = wc.flags & !(req.native_flags | SERVER_CTX_EXEC_SPACE);
+            if is_pending {
+                ctx.regs[CTX_WOW].machine = wc.machine;
+            } else {
+                native_flags &= req.native_flags;
+            }
+            copy_context(&mut ctx.regs[CTX_WOW], wc, wow_flags);
+            ctx.regs[CTX_WOW].flags |= wow_flags;
+        }
+
+        if native_flags != 0 {
+            copy_context(&mut ctx.regs[CTX_NATIVE], &native_ctx, native_flags);
+            ctx.regs[CTX_NATIVE].flags |= native_flags;
+        }
+    }
+
+    Ok(SetThreadContextOutcome {
+        status: STATUS_SUCCESS,
+        is_self,
+        wakeups,
+    })
+}
+
+/// Wine C v932 `DECL_HANDLER(select)` with trailing `ContextData` varargs in both
+/// request and reply directions.
+#[allow(clippy::too_many_arguments)]
+pub fn select_with_context(
+    pid: u32,
+    tid: u32,
+    cookie: u64,
+    flags: u32,
+    timeout: i64,
+    op: &SelectOp,
+    op_size: usize,
+    prev_apc: u32,
+    prev_result: ApcResult,
+    ctx_bytes: &[u8],
+    reply_max_size: usize,
+    procs: &mut ProcessTable,
+    threads: &mut ThreadTable,
+    store: &mut ObjectStore,
+    sync: &mut SyncEngine,
+    select: &mut SelectEngine,
+    tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
+    now_mono_ns: i64,
+    now_real_ns: i64,
+) -> SelectOutcome {
+    let native_machine = procs.native_machine;
+    let Some(proc_machine) = procs.get(pid).map(|p| p.machine) else {
+        return SelectOutcome::err(STATUS_INVALID_HANDLE);
+    };
+
+    let mut ctx_wakeups = Vec::new();
+    if !ctx_bytes.is_empty() {
+        let ctx_count = ctx_bytes.len() / CONTEXT_DATA_SIZE;
+        if ctx_count * CONTEXT_DATA_SIZE != ctx_bytes.len() {
+            return SelectOutcome::err(STATUS_INVALID_PARAMETER);
+        }
+        let max_ctx = 1 + usize::from(proc_machine != native_machine);
+        if ctx_count > max_ctx {
+            return SelectOutcome::err(STATUS_INVALID_PARAMETER);
+        }
+        let Some(first) = context_from_bytes(&ctx_bytes[..CONTEXT_DATA_SIZE]) else {
+            return SelectOutcome::err(STATUS_INVALID_PARAMETER);
+        };
+        let second = if ctx_count > 1 {
+            context_from_bytes(&ctx_bytes[CONTEXT_DATA_SIZE..2 * CONTEXT_DATA_SIZE])
+        } else {
+            None
+        };
+        let (native_in, wow_in) = if first.machine == native_machine as u32 {
+            if let Some(ref w) = second
+                && w.machine != proc_machine as u32
+            {
+                return SelectOutcome::err(STATUS_INVALID_PARAMETER);
+            }
+            (Some(first), second)
+        } else if first.machine == proc_machine as u32 {
+            if second.is_some() {
+                return SelectOutcome::err(STATUS_INVALID_PARAMETER);
+            }
+            (None, Some(first))
+        } else {
+            return SelectOutcome::err(STATUS_INVALID_PARAMETER);
+        };
+
+        let ctx_obj = if let Some(existing) = threads.get(tid).and_then(|t| t.context) {
+            let Some(&ObjectKind::ThreadContext(idx)) = store.get(existing).map(|h| &h.kind) else {
+                return SelectOutcome::err(STATUS_INVALID_HANDLE);
+            };
+            let Some(ctx) = threads.get_context_mut(idx) else {
+                return SelectOutcome::err(STATUS_INVALID_HANDLE);
+            };
+            if ctx.status != STATUS_PENDING {
+                return SelectOutcome::err(STATUS_INVALID_PARAMETER);
+            }
+            if wow_in.is_some() {
+                ctx.regs[CTX_NATIVE].flags &= !ctx.regs[CTX_WOW].flags;
+            } else {
+                ctx.regs[CTX_WOW].flags = 0;
+                ctx.regs[CTX_WOW].machine = 0;
+            }
+            existing
+        } else {
+            let obj = threads.alloc_context(tid, native_machine, store, sync);
+            if let Some(t) = threads.get_mut(tid) {
+                t.context = Some(obj);
+            }
+            obj
+        };
+
+        if let Some(ObjectKind::ThreadContext(idx)) = store.get(ctx_obj).map(|h| &h.kind)
+            && let Some(ctx) = threads.get_context_mut(*idx)
+        {
+            if let Some(ref nc) = native_in {
+                let copy_flags = nc.flags & !(ctx.regs[CTX_NATIVE].flags | SERVER_CTX_DEBUG_REGISTERS);
+                copy_context(&mut ctx.regs[CTX_NATIVE], nc, copy_flags);
+            }
+            if let Some(ref wc) = wow_in {
+                ctx.regs[CTX_WOW].machine = proc_machine as u32;
+                let copy_flags = wc.flags & !ctx.regs[CTX_WOW].flags;
+                copy_context(&mut ctx.regs[CTX_WOW], wc, copy_flags);
+            }
+            ctx.status = STATUS_SUCCESS;
+            ctx.cooperative = false;
+            if let Some(ref inproc) = ctx.sync {
+                sync.signal_inproc(inproc);
+            }
+        }
+        if let Some(t) = threads.get_mut(tid) {
+            t.suspend_cookie = cookie;
+        }
+        let _ = select.set_thread_context_active(tid, true, false);
+        ctx_wakeups.extend(select.mark_object_signaled(ctx_obj, store, sync));
+    }
+
+    let mut outcome = match procs.processes.get_mut(&pid) {
+        Some(proc) => select.select_op(
+            pid,
+            tid,
+            cookie,
+            flags,
+            timeout,
+            op,
+            op_size,
+            prev_apc,
+            prev_result,
+            store,
+            &mut proc.handles,
+            sync,
+            now_mono_ns,
+            now_real_ns,
+        ),
+        None => SelectOutcome::err(STATUS_INVALID_HANDLE),
+    };
+    if !ctx_wakeups.is_empty() {
+        ctx_wakeups.extend(outcome.wakeups);
+        outcome.wakeups = ctx_wakeups;
+    }
+
+    if outcome.status == STATUS_THREAD_WAS_SUSPENDED
+        && let Some(ctx_obj) = threads.get(tid).and_then(|t| t.context)
+        && let Some(ObjectKind::ThreadContext(idx)) = store.get(ctx_obj).map(|h| &h.kind)
+        && let Some(ctx) = threads.get_context_mut(*idx)
+    {
+        ctx.cooperative = true;
+    }
+
+    let apc_sz = core::mem::size_of::<ApcCall>();
+    if outcome.status != STATUS_USER_APC
+        && outcome.status != STATUS_KERNEL_APC
+        && outcome.signaled != 0
+        && reply_max_size >= apc_sz + CONTEXT_DATA_SIZE
+        && threads.get(tid).is_some_and(|t| t.suspend_cookie == cookie)
+        && let Some(ctx_obj) = threads.get_mut(tid).and_then(|t| t.context.take())
+    {
+        if let Some(ObjectKind::ThreadContext(idx)) = store.get(ctx_obj).map(|h| &h.kind)
+            && let Some(ctx) = threads.get_context(*idx)
+            && (ctx.regs[CTX_NATIVE].flags != 0 || ctx.regs[CTX_WOW].flags != 0)
+        {
+            let ctx_count = if ctx.regs[CTX_WOW].flags != 0 { 2 } else { 1 };
+            let total = (apc_sz + ctx_count * CONTEXT_DATA_SIZE).min(reply_max_size);
+            let mut bytes = vec![0u8; total];
+            let payload_len = total - apc_sz;
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    ctx.regs.as_ptr().cast::<u8>(),
+                    bytes.as_mut_ptr().add(apc_sz),
+                    payload_len,
+                );
+            }
+            outcome.context_data = Some(bytes);
+        }
+        select.clear_thread_context(tid);
+        outcome.wakeups.extend(release_object_ref(
+            ctx_obj, store, procs, threads, sync, select, tokens, completions,
+        ));
+    }
+
+    outcome
+}
+
+/// Filters an outgoing `WakeUpReply` for cooperative suspend/context delivery
+/// (matches Wine C `server/thread.c` `send_thread_wakeup()` lines 1259-1267).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_thread_wakeup(
+    mut wakeup: WaitWakeup,
+    procs: &mut ProcessTable,
+    threads: &mut ThreadTable,
+    store: &mut ObjectStore,
+    sync: &mut SyncEngine,
+    select: &mut SelectEngine,
+    tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
+) -> (WaitWakeup, Vec<WaitWakeup>) {
+    let tid = wakeup.tid;
+    let signaled = wakeup.reply.signaled as u32;
+    let mut extra_wakeups = Vec::new();
+    if signaled != STATUS_KERNEL_APC
+        && signaled != STATUS_USER_APC
+        && let Some((suspend_cookie, Some(ctx_obj))) =
+            threads.get(tid).map(|t| (t.suspend_cookie, t.context))
+        && suspend_cookie == wakeup.reply.cookie
+    {
+        let has_pending_regs = store
+            .get(ctx_obj)
+            .and_then(|h| match h.kind {
+                ObjectKind::ThreadContext(idx) => threads.get_context(idx),
+                _ => None,
+            })
+            .is_some_and(|c| c.regs[CTX_NATIVE].flags != 0 || c.regs[CTX_WOW].flags != 0);
+        if !has_pending_regs {
+            if let Some(t) = threads.get_mut(tid) {
+                t.context = None;
+            }
+            select.clear_thread_context(tid);
+            extra_wakeups.extend(release_object_ref(
+                ctx_obj, store, procs, threads, sync, select, tokens, completions,
+            ));
+        } else {
+            // Wake via fake kernel APC so the client calls select to receive the updated context.
+            wakeup.reply.signaled = STATUS_KERNEL_APC as i32;
+        }
+    }
+    (wakeup, extra_wakeups)
 }
 
 pub fn handle_suspend_thread(
@@ -2441,5 +3321,378 @@ mod tests {
         assert_eq!(next_tid(&mut procs, &mut store, h_tid3), Err(STATUS_NO_MORE_ENTRIES));
         // Starting from the still-open terminated handle skips to tid3.
         assert_eq!(next_tid(&mut procs, &mut store, h2), Ok(tid3));
+    }
+
+    #[test]
+    fn cooperative_cross_thread_context_capture_and_restore() {
+        use crate::protocol::{
+            ApcCall, ApcResult, ContextData, IMAGE_FILE_MACHINE_AMD64, SELECT_COOPERATIVE_SUSPEND,
+            SELECT_INTERRUPTIBLE, SERVER_CTX_CONTROL, SERVER_CTX_INTEGER, SelectOp, SelectOpcode,
+            TIMEOUT_INFINITE,
+        };
+        use crate::standalone::select::{STATUS_THREAD_WAS_SUSPENDED, clock_realtime_ns};
+
+        let mut store = ObjectStore::new();
+        let mut sync = SyncEngine::detect(0, true, true);
+        let mut select = SelectEngine::new();
+        let mut tokens = TokenStore::new();
+        let mut procs = ProcessTable::new(IMAGE_FILE_MACHINE_AMD64);
+        let mut threads = ThreadTable::new();
+        let mut completions = CompletionEngine::new();
+
+        let (pid, _proc_obj) = procs.create_bootstrap_process(
+            &mut store,
+            &mut sync,
+            &mut tokens,
+            None,
+            IMAGE_FILE_MACHINE_AMD64,
+        );
+        procs.get_mut(pid).unwrap().startup_state = StartupState::Done;
+        let (tid_a, _obj_a) = threads
+            .create_bootstrap_thread(&mut procs, &mut store, &mut sync, pid, None, false, false, false)
+            .unwrap();
+        let (tid_b, obj_b) = threads
+            .create_bootstrap_thread(&mut procs, &mut store, &mut sync, pid, None, false, false, false)
+            .unwrap();
+        let h_b = procs
+            .get_mut(pid)
+            .unwrap()
+            .handles
+            .alloc(obj_b, THREAD_ALL_ACCESS, 0)
+            .unwrap();
+        assert!(store.grab_for_handle(obj_b));
+
+        // 1. Thread A calls get_thread_context on Thread B (phase 1) -> STATUS_PENDING + handle.
+        let get_req = GetThreadContextRequest {
+            handle: h_b,
+            context: 0,
+            flags: SERVER_CTX_INTEGER | SERVER_CTX_CONTROL,
+            native_flags: 0,
+            machine: IMAGE_FILE_MACHINE_AMD64,
+            ..Default::default()
+        };
+        let phase1 = handle_get_thread_context_cooperative(
+            &mut procs,
+            &mut threads,
+            &mut store,
+            &mut sync,
+            &mut select,
+            &mut tokens,
+            &mut completions,
+            tid_a,
+            &get_req,
+            2 * CONTEXT_DATA_SIZE,
+        )
+        .unwrap();
+        assert_eq!(phase1.status, STATUS_PENDING);
+        assert!(!phase1.is_self);
+        assert_ne!(phase1.handle, 0);
+
+        // 2. Thread B enters select carrying trailing ContextData -> signals ThreadContext.
+        let mut b_ctx = ContextData {
+            machine: IMAGE_FILE_MACHINE_AMD64 as u32,
+            flags: SERVER_CTX_INTEGER | SERVER_CTX_CONTROL,
+            ..Default::default()
+        };
+        b_ctx.integer.x86_64_regs.rax = 0x1122_3344_5566_7788;
+        b_ctx.ctl.x86_64_regs.rip = 0x0000_7FFF_DEAD_BEEF;
+        let b_ctx_bytes = context_to_bytes(&b_ctx);
+        let mut noop_op = SelectOp::default();
+        noop_op.op = SelectOpcode::Wait as i32;
+        let now_mono = clock_monotonic_ns();
+        let now_real = clock_realtime_ns();
+        let sel_b = select_with_context(
+            pid,
+            tid_b,
+            0xB001,
+            SELECT_INTERRUPTIBLE,
+            TIMEOUT_INFINITE,
+            &noop_op,
+            4,
+            0,
+            ApcResult::default(),
+            &b_ctx_bytes,
+            core::mem::size_of::<ApcCall>() + 2 * CONTEXT_DATA_SIZE,
+            &mut procs,
+            &mut threads,
+            &mut store,
+            &mut sync,
+            &mut select,
+            &mut tokens,
+            &mut completions,
+            now_mono,
+            now_real,
+        );
+        assert_eq!(sel_b.status, STATUS_PENDING);
+
+        // 3. Thread A completes phase-2 get_thread_context -> receives Thread B's registers.
+        let phase2_req = GetThreadContextRequest {
+            context: phase1.handle,
+            flags: SERVER_CTX_INTEGER | SERVER_CTX_CONTROL,
+            machine: IMAGE_FILE_MACHINE_AMD64,
+            ..Default::default()
+        };
+        let phase2 = handle_get_thread_context_cooperative(
+            &mut procs,
+            &mut threads,
+            &mut store,
+            &mut sync,
+            &mut select,
+            &mut tokens,
+            &mut completions,
+            tid_a,
+            &phase2_req,
+            2 * CONTEXT_DATA_SIZE,
+        )
+        .unwrap();
+        assert_eq!(phase2.status, STATUS_SUCCESS);
+        assert_eq!(phase2.data.len(), CONTEXT_DATA_SIZE);
+        let got = context_from_bytes(&phase2.data).unwrap();
+        unsafe {
+            assert_eq!(got.integer.x86_64_regs.rax, 0x1122_3344_5566_7788);
+            assert_eq!(got.ctl.x86_64_regs.rip, 0x0000_7FFF_DEAD_BEEF);
+        }
+        // Phase 2 closes the context handle automatically.
+        assert!(procs.get(pid).unwrap().handles.get(phase1.handle).is_none());
+
+        // 4. Thread A calls set_thread_context on Thread B with updated integer regs.
+        let mut new_ctx = ContextData {
+            machine: IMAGE_FILE_MACHINE_AMD64 as u32,
+            flags: SERVER_CTX_INTEGER,
+            ..Default::default()
+        };
+        new_ctx.integer.x86_64_regs.rax = 0xCAFE_BABE_0000_0001;
+        let set_out = handle_set_thread_context_cooperative(
+            &procs,
+            &mut threads,
+            &mut store,
+            &mut sync,
+            &mut select,
+            tid_a,
+            &SetThreadContextRequest {
+                handle: h_b,
+                native_flags: 0,
+                ..Default::default()
+            },
+            &context_to_bytes(&new_ctx),
+        )
+        .unwrap();
+        assert_eq!(set_out.status, STATUS_SUCCESS);
+        assert!(!set_out.is_self);
+
+        // 5. Thread B enters select with matching cookie and immediate timeout (0) -> reply carries updated ContextData.
+        let sel_b2 = select_with_context(
+            pid,
+            tid_b,
+            0xB001,
+            SELECT_INTERRUPTIBLE,
+            0,
+            &noop_op,
+            4,
+            0,
+            ApcResult::default(),
+            &[],
+            core::mem::size_of::<ApcCall>() + 2 * CONTEXT_DATA_SIZE,
+            &mut procs,
+            &mut threads,
+            &mut store,
+            &mut sync,
+            &mut select,
+            &mut tokens,
+            &mut completions,
+            now_mono,
+            now_real,
+        );
+        let trailing = sel_b2.context_data.expect("expected trailing ContextData");
+        let apc_sz = core::mem::size_of::<ApcCall>();
+        assert!(trailing.len() >= apc_sz + CONTEXT_DATA_SIZE);
+        let restored = context_from_bytes(&trailing[apc_sz..apc_sz + CONTEXT_DATA_SIZE]).unwrap();
+        assert_ne!(restored.flags & SERVER_CTX_INTEGER, 0);
+        unsafe {
+            assert_eq!(restored.integer.x86_64_regs.rax, 0xCAFE_BABE_0000_0001);
+        }
+        assert!(threads.get(tid_b).unwrap().context.is_none());
+
+        // 6. Two-phase suspend_thread (wait_handle / waited_handle) + cooperative suspend wakeup.
+        let (sus_rep, _w) = handle_suspend_thread_cooperative(
+            &mut procs,
+            &mut threads,
+            &mut store,
+            &mut sync,
+            &mut select,
+            &mut tokens,
+            &mut completions,
+            tid_a,
+            &encode_req(
+                RequestCode::SuspendThread,
+                &SuspendThreadRequest {
+                    handle: h_b,
+                    waited_handle: 0,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        assert_eq!(sus_rep.error(), STATUS_PENDING);
+        let wait_h = sus_rep.read_u32(12);
+        assert_ne!(wait_h, 0);
+
+        // Thread B enters cooperative-suspend select -> immediately gets STATUS_THREAD_WAS_SUSPENDED.
+        let sel_b_coop = select_with_context(
+            pid,
+            tid_b,
+            0xB002,
+            SELECT_INTERRUPTIBLE | SELECT_COOPERATIVE_SUSPEND,
+            TIMEOUT_INFINITE,
+            &noop_op,
+            4,
+            0,
+            ApcResult::default(),
+            &[],
+            core::mem::size_of::<ApcCall>() + CONTEXT_DATA_SIZE,
+            &mut procs,
+            &mut threads,
+            &mut store,
+            &mut sync,
+            &mut select,
+            &mut tokens,
+            &mut completions,
+            now_mono,
+            now_real,
+        );
+        assert_eq!(sel_b_coop.status, STATUS_THREAD_WAS_SUSPENDED);
+
+        // Thread B submits its context -> signals wait_h.
+        let _ = select_with_context(
+            pid,
+            tid_b,
+            0xB003,
+            SELECT_INTERRUPTIBLE,
+            TIMEOUT_INFINITE,
+            &noop_op,
+            4,
+            0,
+            ApcResult::default(),
+            &b_ctx_bytes,
+            core::mem::size_of::<ApcCall>() + CONTEXT_DATA_SIZE,
+            &mut procs,
+            &mut threads,
+            &mut store,
+            &mut sync,
+            &mut select,
+            &mut tokens,
+            &mut completions,
+            now_mono,
+            now_real,
+        );
+
+        // Thread A completes phase-2 suspend_thread with waited_handle.
+        let (sus_rep2, _w2) = handle_suspend_thread_cooperative(
+            &mut procs,
+            &mut threads,
+            &mut store,
+            &mut sync,
+            &mut select,
+            &mut tokens,
+            &mut completions,
+            tid_a,
+            &encode_req(
+                RequestCode::SuspendThread,
+                &SuspendThreadRequest {
+                    handle: 0,
+                    waited_handle: wait_h,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        assert_eq!(sus_rep2.error(), STATUS_SUCCESS);
+        assert!(procs.get(pid).unwrap().handles.get(wait_h).is_none());
+
+        // 7. ThreadContext cleanup on thread exit wakes waiter with no leak.
+        let (tid_c, obj_c) = threads
+            .create_bootstrap_thread(&mut procs, &mut store, &mut sync, pid, None, false, false, false)
+            .unwrap();
+        let h_c = procs
+            .get_mut(pid)
+            .unwrap()
+            .handles
+            .alloc(obj_c, THREAD_ALL_ACCESS, 0)
+            .unwrap();
+        assert!(store.grab_for_handle(obj_c));
+        let p1_c = handle_get_thread_context_cooperative(
+            &mut procs,
+            &mut threads,
+            &mut store,
+            &mut sync,
+            &mut select,
+            &mut tokens,
+            &mut completions,
+            tid_a,
+            &GetThreadContextRequest {
+                handle: h_c,
+                flags: SERVER_CTX_INTEGER,
+                machine: IMAGE_FILE_MACHINE_AMD64,
+                ..Default::default()
+            },
+            2 * CONTEXT_DATA_SIZE,
+        )
+        .unwrap();
+        assert_eq!(p1_c.status, STATUS_PENDING);
+        let ctx_c_obj = procs.get(pid).unwrap().handles.get(p1_c.handle).unwrap().obj;
+        let mut wait_op_c = SelectOp::default();
+        wait_op_c.op = SelectOpcode::Wait as i32;
+        unsafe {
+            wait_op_c.wait.handles[0] = p1_c.handle;
+        }
+        let wait_a = select.select_op(
+            pid,
+            tid_a,
+            0xA001,
+            0,
+            TIMEOUT_INFINITE,
+            &wait_op_c,
+            8,
+            0,
+            ApcResult::default(),
+            &mut store,
+            &mut procs.get_mut(pid).unwrap().handles,
+            &mut sync,
+            now_mono,
+            now_real,
+        );
+        assert_eq!(wait_a.status, STATUS_PENDING);
+
+        let exit_wakeups = cleanup_exiting_thread(
+            tid_c,
+            &mut procs,
+            &mut threads,
+            &mut store,
+            &mut sync,
+            &mut select,
+            &mut tokens,
+            &mut completions,
+        );
+        assert!(exit_wakeups.iter().any(|w| w.tid == tid_a));
+        let p2_c = handle_get_thread_context_cooperative(
+            &mut procs,
+            &mut threads,
+            &mut store,
+            &mut sync,
+            &mut select,
+            &mut tokens,
+            &mut completions,
+            tid_a,
+            &GetThreadContextRequest {
+                context: p1_c.handle,
+                flags: SERVER_CTX_INTEGER,
+                machine: IMAGE_FILE_MACHINE_AMD64,
+                ..Default::default()
+            },
+            2 * CONTEXT_DATA_SIZE,
+        )
+        .unwrap();
+        assert_eq!(p2_c.status, STATUS_ACCESS_DENIED);
+        assert!(store.get(ctx_c_obj).is_none());
     }
 }

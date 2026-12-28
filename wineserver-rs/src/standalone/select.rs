@@ -2,11 +2,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::protocol::{
     ApcCall, ApcResult, ApcResultUnmapView, ApcType, EVENT_OP_SET, MAXIMUM_WAIT_OBJECTS,
-    SELECT_ALERTABLE, SELECT_INTERRUPTIBLE, STATUS_ABANDONED_WAIT_0, STATUS_ACCESS_DENIED,
-    STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_OBJECT_TYPE_MISMATCH, STATUS_PENDING,
-    STATUS_SUCCESS, STATUS_SUSPEND_COUNT_EXCEEDED, STATUS_TIMEOUT, STATUS_USER_APC, SYNCHRONIZE,
-    SelectOp, SelectOpKeyedEvent, SelectOpSignalAndWait, SelectOpcode, TIMEOUT_INFINITE,
-    WakeUpReply,
+    SELECT_ALERTABLE, SELECT_COOPERATIVE_SUSPEND, SELECT_INTERRUPTIBLE, STATUS_ABANDONED_WAIT_0,
+    STATUS_ACCESS_DENIED, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
+    STATUS_OBJECT_TYPE_MISMATCH, STATUS_PENDING, STATUS_SUCCESS, STATUS_SUSPEND_COUNT_EXCEEDED,
+    STATUS_TIMEOUT, STATUS_USER_APC, SYNCHRONIZE, SelectOp, SelectOpKeyedEvent,
+    SelectOpSignalAndWait, SelectOpcode, TIMEOUT_INFINITE, WakeUpReply,
 };
 use crate::standalone::handle::HandleTable;
 use crate::standalone::object::{ObjectId, ObjectKind, ObjectStore, ObjectTypeId};
@@ -14,6 +14,7 @@ use crate::standalone::sync::{InprocSyncHandle, SyncEngine};
 
 pub const STATUS_WAIT_0: u32 = 0x0000_0000;
 pub const STATUS_KERNEL_APC: u32 = 0x0000_0100;
+pub const STATUS_THREAD_WAS_SUSPENDED: u32 = 0x4000_0001;
 pub const KEYEDEVENT_WAIT: u32 = 0x0001;
 pub const KEYEDEVENT_WAKE: u32 = 0x0002;
 pub const MAXIMUM_SUSPEND_COUNT: u32 = 127;
@@ -92,6 +93,7 @@ pub struct PendingWait {
     pub wait_all: bool,
     pub alertable: bool,
     pub interruptible: bool,
+    pub cooperative_suspend: bool,
     pub targets: Vec<ObjectId>,
     pub keyed_key: Option<u64>,
     pub keyed_release: bool,
@@ -131,16 +133,18 @@ pub struct SelectOutcome {
     pub signaled: i32,
     pub apc_handle: u32,
     pub apc_call: Option<ApcCall>,
+    pub context_data: Option<Vec<u8>>,
     pub wakeups: Vec<WaitWakeup>,
 }
 
 impl SelectOutcome {
-    fn err(status: u32) -> Self {
+    pub fn err(status: u32) -> Self {
         Self {
             status,
             signaled: 0,
             apc_handle: 0,
             apc_call: None,
+            context_data: None,
             wakeups: Vec::new(),
         }
     }
@@ -151,6 +155,7 @@ impl SelectOutcome {
             signaled: 1,
             apc_handle: 0,
             apc_call: None,
+            context_data: None,
             wakeups,
         }
     }
@@ -161,6 +166,7 @@ impl SelectOutcome {
             signaled: 0,
             apc_handle: 0,
             apc_call: None,
+            context_data: None,
             wakeups,
         }
     }
@@ -226,6 +232,7 @@ fn is_normal_waitable(kind: &ObjectKind) -> bool {
             | ObjectKind::StartupInfo(_)
             | ObjectKind::IoCompletion(_)
             | ObjectKind::Async(_)
+            | ObjectKind::ThreadContext(_)
     )
 }
 
@@ -315,6 +322,8 @@ pub struct SelectEngine {
     apcs: Slab<ApcEntry>,
     suspend_counts: HashMap<u32, u32>,
     external_signaled: HashSet<ObjectId>,
+    active_contexts: HashSet<u32>,
+    cooperative_contexts: HashSet<u32>,
 }
 
 impl Default for SelectEngine {
@@ -334,11 +343,75 @@ impl SelectEngine {
             apcs: Slab::default(),
             suspend_counts: HashMap::new(),
             external_signaled: HashSet::new(),
+            active_contexts: HashSet::new(),
+            cooperative_contexts: HashSet::new(),
         }
     }
 
     pub fn is_suspended(&self, tid: u32) -> bool {
+        if self.cooperative_contexts.contains(&tid) {
+            return false;
+        }
         self.suspend_counts.get(&tid).copied().unwrap_or(0) > 0
+    }
+
+    pub fn is_in_apc_wait(&self, tid: u32) -> bool {
+        self.is_suspended(tid) || self.waits.get(&tid).is_some_and(|w| w.interruptible)
+    }
+
+    /// Returns true if queuing a system APC (e.g. `APC_ASYNC_IO`) to `tid` requires
+    /// sending `SIGUSR1` (matches Wine C `server/thread.c` `queue_apc()`).
+    pub fn should_signal_system_apc(&self, tid: u32) -> bool {
+        !self.has_system_apc(tid) && !self.is_in_apc_wait(tid)
+    }
+
+    pub fn has_thread_context(&self, tid: u32) -> bool {
+        self.active_contexts.contains(&tid)
+    }
+
+    pub fn is_thread_cooperative(&self, tid: u32) -> bool {
+        self.cooperative_contexts.contains(&tid)
+    }
+
+    /// Updates cooperative context tracking for `tid`.
+    /// When a pending context becomes active while `tid` is waiting with
+    /// `SELECT_COOPERATIVE_SUSPEND`, wakes `tid` with `STATUS_THREAD_WAS_SUSPENDED`
+    /// and marks it cooperative (matches Wine C `check_wait()` line 1222).
+    pub fn set_thread_context_active(
+        &mut self,
+        tid: u32,
+        active: bool,
+        cooperative: bool,
+    ) -> Vec<WaitWakeup> {
+        if active {
+            self.active_contexts.insert(tid);
+        } else {
+            self.active_contexts.remove(&tid);
+        }
+        if cooperative {
+            self.cooperative_contexts.insert(tid);
+        } else {
+            self.cooperative_contexts.remove(&tid);
+        }
+        if active
+            && let Some(wait) = self.waits.get(&tid)
+            && wait.cooperative_suspend
+            && !(wait.interruptible && self.has_system_apc(tid))
+        {
+            self.cooperative_contexts.insert(tid);
+            let removed = self.cancel_thread_wait(tid).expect("wait present");
+            return vec![WaitWakeup::new(
+                tid,
+                removed.cookie,
+                STATUS_THREAD_WAS_SUSPENDED,
+            )];
+        }
+        Vec::new()
+    }
+
+    pub fn clear_thread_context(&mut self, tid: u32) {
+        self.active_contexts.remove(&tid);
+        self.cooperative_contexts.remove(&tid);
     }
 
     pub fn pending_wait(&self, tid: u32) -> Option<&PendingWait> {
@@ -373,7 +446,8 @@ impl SelectEngine {
             | ObjectKind::Job(_)
             | ObjectKind::StartupInfo(_)
             | ObjectKind::IoCompletion(_)
-            | ObjectKind::Async(_) => self.external_signaled.contains(&obj),
+            | ObjectKind::Async(_)
+            | ObjectKind::ThreadContext(_) => self.external_signaled.contains(&obj),
             _ => sync.is_signaled(obj, store, tid),
         }
     }
@@ -630,20 +704,28 @@ impl SelectEngine {
         sync: &mut SyncEngine,
         now_mono_ns: i64,
     ) -> Vec<WaitWakeup> {
-        let (interruptible, alertable, keyed_info, deadline_ns, cookie) = match self.waits.get(&tid) {
-            Some(w) => (
-                w.interruptible,
-                w.alertable,
-                w.keyed_key.and_then(|k| w.targets.first().map(|&o| (o, k, w.keyed_release))),
-                w.deadline_ns,
-                w.cookie,
-            ),
-            None => return Vec::new(),
-        };
+        let (interruptible, cooperative_suspend, alertable, keyed_info, deadline_ns, cookie) =
+            match self.waits.get(&tid) {
+                Some(w) => (
+                    w.interruptible,
+                    w.cooperative_suspend,
+                    w.alertable,
+                    w.keyed_key
+                        .and_then(|k| w.targets.first().map(|&o| (o, k, w.keyed_release))),
+                    w.deadline_ns,
+                    w.cookie,
+                ),
+                None => return Vec::new(),
+            };
 
         if interruptible && self.has_system_apc(tid) {
             self.cancel_thread_wait(tid);
             return vec![WaitWakeup::new(tid, cookie, STATUS_KERNEL_APC)];
+        }
+        if cooperative_suspend && self.active_contexts.contains(&tid) {
+            self.cooperative_contexts.insert(tid);
+            self.cancel_thread_wait(tid);
+            return vec![WaitWakeup::new(tid, cookie, STATUS_THREAD_WAS_SUSPENDED)];
         }
         if self.is_suspended(tid) {
             return Vec::new();
@@ -683,15 +765,18 @@ impl SelectEngine {
         now_mono_ns: i64,
         mut wakeups: Vec<WaitWakeup>,
     ) -> SelectOutcome {
-        let (interruptible, alertable, keyed_info, deadline_ns) = match self.waits.get(&tid) {
-            Some(w) => (
-                w.interruptible,
-                w.alertable,
-                w.keyed_key.and_then(|k| w.targets.first().map(|&o| (o, k, w.keyed_release))),
-                w.deadline_ns,
-            ),
-            None => return SelectOutcome::pending(wakeups),
-        };
+        let (interruptible, cooperative_suspend, alertable, keyed_info, deadline_ns) =
+            match self.waits.get(&tid) {
+                Some(w) => (
+                    w.interruptible,
+                    w.cooperative_suspend,
+                    w.alertable,
+                    w.keyed_key
+                        .and_then(|k| w.targets.first().map(|&o| (o, k, w.keyed_release))),
+                    w.deadline_ns,
+                ),
+                None => return SelectOutcome::pending(wakeups),
+            };
 
         // Match Wine C check_wait() ordering:
         // 1. Interruptible system APC (even if suspended)
@@ -703,6 +788,7 @@ impl SelectEngine {
                     signaled: 1,
                     apc_handle,
                     apc_call: Some(call),
+                    context_data: None,
                     wakeups,
                 },
                 Err((err, fail_wakeups)) => {
@@ -710,6 +796,13 @@ impl SelectEngine {
                     SelectOutcome::completed(err, wakeups)
                 }
             };
+        }
+
+        // 1b. Cooperative suspend check (matches Wine C server/thread.c:1222)
+        if cooperative_suspend && self.active_contexts.contains(&tid) {
+            self.cooperative_contexts.insert(tid);
+            self.cancel_thread_wait(tid);
+            return SelectOutcome::completed(STATUS_THREAD_WAS_SUSPENDED, wakeups);
         }
 
         // 2. Suspended threads may not acquire locks, complete waits, or run user APCs
@@ -738,6 +831,7 @@ impl SelectEngine {
                 signaled: 1,
                 apc_handle: 0,
                 apc_call: call,
+                context_data: None,
                 wakeups,
             };
         }
@@ -787,6 +881,7 @@ impl SelectEngine {
         };
         let alertable = (flags & SELECT_ALERTABLE) != 0;
         let interruptible = (flags & SELECT_INTERRUPTIBLE) != 0;
+        let cooperative_suspend = (flags & SELECT_COOPERATIVE_SUSPEND) != 0;
         let deadline_ns = timeout_to_deadline_ns(timeout, now_mono_ns, now_real_ns);
 
         match opcode {
@@ -799,6 +894,7 @@ impl SelectEngine {
                         wait_all: false,
                         alertable,
                         interruptible,
+                        cooperative_suspend,
                         targets: Vec::new(),
                         keyed_key: None,
                         keyed_release: false,
@@ -827,6 +923,7 @@ impl SelectEngine {
                         wait_all: opcode == SelectOpcode::WaitAll,
                         alertable,
                         interruptible,
+                        cooperative_suspend,
                         targets,
                         keyed_key: None,
                         keyed_release: false,
@@ -851,6 +948,7 @@ impl SelectEngine {
                         wait_all: false,
                         alertable,
                         interruptible,
+                        cooperative_suspend,
                         targets,
                         keyed_key: None,
                         keyed_release: false,
@@ -916,6 +1014,7 @@ impl SelectEngine {
                         wait_all: false,
                         alertable,
                         interruptible,
+                        cooperative_suspend,
                         targets: vec![entry.obj],
                         keyed_key: Some(ke.key),
                         keyed_release,
@@ -1053,6 +1152,40 @@ impl SelectEngine {
             None
         };
         Ok((caller_handle, wakeup))
+    }
+
+    /// Queues a system APC (including `APC_ASYNC_IO`) and sends `SIGUSR1` via
+    /// `SYS_tgkill(unix_pid, unix_tid, SIGUSR1)` if the target thread's system APC
+    /// queue was empty and it is not already in an interruptible/suspended wait.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_system_apc_with_signal(
+        &mut self,
+        target_tid: u32,
+        target_unix: Option<(i32, i32)>,
+        caller_tid: u32,
+        call: ApcCall,
+        reserve_handle: u32,
+        store: &mut ObjectStore,
+        caller_handles: &mut HandleTable,
+        sync: &mut SyncEngine,
+    ) -> Result<(u32, Option<WaitWakeup>), u32> {
+        let need_sig = self.should_signal_system_apc(target_tid);
+        if need_sig
+            && let Some((unix_pid, unix_tid)) = target_unix
+            && unix_pid > 0
+            && unix_tid > 0
+        {
+            let _ = crate::standalone::thread::send_thread_signal(unix_pid, unix_tid, libc::SIGUSR1);
+        }
+        self.queue_system_apc(
+            target_tid,
+            caller_tid,
+            call,
+            reserve_handle,
+            store,
+            caller_handles,
+            sync,
+        )
     }
 
     /// Reads the result of a completed system `ThreadApc` and closes `handle`.
@@ -1207,6 +1340,8 @@ impl SelectEngine {
         const STATUS_THREAD_IS_TERMINATING: u32 = 0xC000_004B;
         self.cancel_thread_wait(tid);
         self.suspend_counts.remove(&tid);
+        self.active_contexts.remove(&tid);
+        self.cooperative_contexts.remove(&tid);
         self.user_apcs.remove(&tid);
         let mut wakeups = Vec::new();
         if let Some(sys_queue) = self.system_apcs.remove(&tid) {
@@ -1856,5 +1991,46 @@ mod tests {
         assert_eq!(res.signaled, 1);
         assert_eq!(env.sync.query_semaphore(&env.store, &handles, sem.handle), Ok((1, 2)));
         assert!(env.select.pending_wait(70).is_none());
+    }
+
+    #[test]
+    fn cooperative_suspend_wakes_with_thread_was_suspended_and_apc_signal_flag() {
+        let mut env = TestEnv::new();
+        let mut handles = HandleTable::new();
+        let now_mono = 7_000_000_000i64;
+        let now_real = 1_700_000_000_000_000_000i64;
+        let tid = 80u32;
+
+        // Not waiting, not suspended, empty sys APC queue -> should signal SIGUSR1.
+        assert!(env.select.should_signal_system_apc(tid));
+
+        // Thread enters cooperative-suspend wait.
+        let (op, op_sz) = make_wait_op(SelectOpcode::Wait, &[]);
+        let res = env.select.select_op(
+            1,
+            tid,
+            800,
+            crate::protocol::SELECT_COOPERATIVE_SUSPEND | SELECT_INTERRUPTIBLE,
+            TIMEOUT_INFINITE,
+            &op,
+            op_sz,
+            0,
+            ApcResult::default(),
+            &mut env.store,
+            &mut handles,
+            &mut env.sync,
+            now_mono,
+            now_real,
+        );
+        assert_eq!(res.status, STATUS_PENDING);
+        // Inside interruptible wait -> no SIGUSR1 needed.
+        assert!(!env.select.should_signal_system_apc(tid));
+
+        // Activating context wakes cooperative waiter with STATUS_THREAD_WAS_SUSPENDED.
+        let wakeups = env.select.set_thread_context_active(tid, true, false);
+        assert_eq!(wakeups.len(), 1);
+        assert_eq!(wakeups[0].tid, tid);
+        assert_eq!(wakeups[0].reply.signaled, STATUS_THREAD_WAS_SUSPENDED as i32);
+        assert!(env.select.is_thread_cooperative(tid));
     }
 }

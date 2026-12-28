@@ -654,12 +654,30 @@ impl NamedPipeEngine {
         wakeups
     }
 
-    pub fn prune_waiters(&mut self, async_io: &AsyncEngine) {
+    pub fn prune_waiters(
+        &mut self,
+        async_io: &mut AsyncEngine,
+        store: &mut ObjectStore,
+        sync: &mut SyncEngine,
+        select: &mut SelectEngine,
+        completions: &mut CompletionEngine,
+    ) {
+        let mut dropped = Vec::new();
         for &pipe_id in &self.active_pipes {
             if let Some(pipe) = self.pipes.get_mut(pipe_id) {
-                pipe.waiters
-                    .retain(|&wid| async_io.get(wid).is_some_and(|op| !op.terminated && !op.canceled));
+                pipe.waiters.retain(|&wid| {
+                    let keep = async_io
+                        .get(wid)
+                        .is_some_and(|op| !op.terminated && !op.canceled);
+                    if !keep {
+                        dropped.push(wid);
+                    }
+                    keep
+                });
             }
+        }
+        for wid in dropped {
+            Self::release_async_after_terminate(wid, async_io, store, sync, select, completions);
         }
     }
 
@@ -2569,7 +2587,8 @@ impl NamedPipeEngine {
         &mut self,
         obj: ObjectId,
         async_id: Option<AsyncId>,
-        store: &ObjectStore,
+        async_io: &AsyncEngine,
+        store: &mut ObjectStore,
         fds: &FdCore,
     ) -> Result<(u32, Vec<WaitWakeup>), u32> {
         let end_id = match self.classify_target(store, obj)? {
@@ -2587,9 +2606,12 @@ impl NamedPipeEngine {
             && self.has_readable_data(pid, fds)
         {
             if let Some(aid) = async_id
-                && let Some(e) = self.ends.get_mut(end_id)
+                && self.ends.get(end_id).is_some()
             {
-                e.wait_q.push_back(aid);
+                Self::grab_async_ref(aid, async_io, store);
+                if let Some(e) = self.ends.get_mut(end_id) {
+                    e.wait_q.push_back(aid);
+                }
             }
             return Ok((STATUS_PENDING, Vec::new()));
         }
@@ -4242,7 +4264,7 @@ mod tests {
         let flush_aid = h.new_async(h.cli_tid, cli_fd, AsyncQueueType::Wait);
         let (fst, _) = h
             .pipes
-            .handle_pipe_flush(cli_obj, Some(flush_aid), &h.store, &h.fds)
+            .handle_pipe_flush(cli_obj, Some(flush_aid), &h.async_io, &mut h.store, &h.fds)
             .unwrap();
         assert_eq!(fst, STATUS_PENDING);
         let (_, drained, _) = h

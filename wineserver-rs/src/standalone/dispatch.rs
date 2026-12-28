@@ -5080,7 +5080,13 @@ pub fn dispatch_request(
             let kind = server.store.get(obj).map(|h| h.kind.clone());
             match kind {
                 Some(ObjectKind::PipeServer(_)) | Some(ObjectKind::PipeEnd(_)) => {
-                    match server.pipes.handle_pipe_flush(obj, None, &server.store, &server.fds) {
+                    match server.pipes.handle_pipe_flush(
+                        obj,
+                        None,
+                        &server.async_io,
+                        &mut server.store,
+                        &server.fds,
+                    ) {
                         Ok((status, wakeups)) => {
                             server.flush_wakeups(wakeups);
                             encode_reply_into(reply, &FlushReply::default());

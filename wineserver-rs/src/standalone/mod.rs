@@ -6,6 +6,7 @@ pub mod fd;
 pub mod file;
 pub mod handle;
 pub mod mapping;
+pub mod named_pipe;
 pub mod namespace;
 pub mod object;
 pub mod process;

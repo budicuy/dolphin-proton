@@ -465,6 +465,24 @@ impl HookEngine {
         sess: &SessionShm,
     ) -> Vec<HookCountUpdate> {
         let desktop_id = winsta.get_thread_desktop_id(threads, store, tid);
+        let mut updates = Vec::new();
+
+        // Force-destroy the exiting thread's own local hook table (mirroring
+        // Wine C `hook_table_destroy` at server/hook.c:295-304) so active chains
+        // on a terminating thread cannot leak hooks, user handles, or desktop_users.
+        if let Some(local) = self.local_tables.remove(&tid) {
+            for chain in local.hooks {
+                for hid in chain {
+                    if let Some(hook) = self.hooks.get(&hid)
+                        && hook.proc_addr != 0
+                    {
+                        collect_hook_count_updates(hook, winsta, threads, -1, &mut updates);
+                    }
+                    self.free_hook(hid, winsta, threads, user_handles, sess);
+                }
+            }
+        }
+
         let mut to_remove = Vec::new();
         if let Some(did) = desktop_id
             && let Some(global) = self.global_tables.get(&did)
@@ -479,18 +497,17 @@ impl HookEngine {
                 }
             }
         }
-        for (&table_tid, local) in &self.local_tables {
+        for local in self.local_tables.values() {
             for chain in &local.hooks {
                 for &hid in chain {
                     if let Some(hook) = self.hooks.get(&hid)
-                        && (table_tid == tid || hook.thread == Some(tid) || hook.owner == tid)
+                        && (hook.thread == Some(tid) || hook.owner == tid)
                     {
                         to_remove.push(hid);
                     }
                 }
             }
         }
-        let mut updates = Vec::new();
         for hid in to_remove {
             self.remove_hook_by_id(hid, winsta, threads, user_handles, sess, &mut updates);
         }
@@ -1969,5 +1986,134 @@ mod tests {
             env.hooks.hooks_count_for_thread(env.desktop_id, tid2, pid2)[we_idx],
             0
         );
+    }
+
+    #[test]
+    fn remove_thread_hooks_force_destroys_active_local_chain() {
+        let mut env = Env::new();
+        let (_pid2, tid2) = env.spawn_second_process_and_thread(0x000F_01FF);
+        let gm_idx = (WH_GETMESSAGE - WH_MINHOOK) as usize;
+
+        // Install two local WH_GETMESSAGE hooks on tid2.
+        let (rep1, _) = env.hooks.handle_set_hook(
+            tid2,
+            &env.winsta,
+            &env.procs,
+            &mut env.threads,
+            &env.store,
+            &mut env.user_handles,
+            &env.sess,
+            &make_req(
+                RequestCode::SetHook,
+                &SetHookRequest {
+                    id: WH_GETMESSAGE,
+                    tid: tid2,
+                    event_min: EVENT_MIN,
+                    event_max: EVENT_MAX,
+                    proc: 0x8001,
+                    flags: WINEVENT_INCONTEXT,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        assert_eq!(rep1.error(), STATUS_SUCCESS);
+        let h1 = decode_reply_fixed::<SetHookReply>(&rep1).handle;
+
+        let (rep2, _) = env.hooks.handle_set_hook(
+            tid2,
+            &env.winsta,
+            &env.procs,
+            &mut env.threads,
+            &env.store,
+            &mut env.user_handles,
+            &env.sess,
+            &make_req(
+                RequestCode::SetHook,
+                &SetHookRequest {
+                    id: WH_GETMESSAGE,
+                    tid: tid2,
+                    event_min: EVENT_MIN,
+                    event_max: EVENT_MAX,
+                    proc: 0x8002,
+                    flags: WINEVENT_INCONTEXT,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        assert_eq!(rep2.error(), STATUS_SUCCESS);
+        let h2 = decode_reply_fixed::<SetHookReply>(&rep2).handle;
+        assert_eq!(env.threads.get(tid2).unwrap().desktop_users, 2);
+
+        // Start a hook chain so local_tables[tid2].counts[gm_idx] == 1.
+        let (start_rep, _) = env.hooks.handle_start_hook_chain(
+            tid2,
+            &env.winsta,
+            &env.procs,
+            &env.threads,
+            &env.store,
+            &make_req(
+                RequestCode::StartHookChain,
+                &StartHookChainRequest {
+                    id: WH_GETMESSAGE,
+                    event: EVENT_MIN,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        assert_eq!(start_rep.error(), STATUS_SUCCESS);
+        assert_eq!(decode_reply_fixed::<StartHookChainReply>(&start_rep).handle, h2);
+
+        // Remove h2 mid-chain (deferred: proc_addr = 0, still alive until finish/teardown).
+        let (rem2, rem2_upd) = env.hooks.handle_remove_hook(
+            tid2,
+            &env.winsta,
+            &mut env.threads,
+            &mut env.user_handles,
+            &env.sess,
+            &make_req(
+                RequestCode::RemoveHook,
+                &RemoveHookRequest {
+                    handle: h2,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        assert_eq!(rem2.error(), STATUS_SUCCESS);
+        assert_eq!(rem2_upd.len(), 1);
+        assert!(env.user_handles.get(h2).is_some());
+
+        // Thread teardown without finish_hook_chain must force-destroy tid2's local table,
+        // freeing both h1 and deferred h2, releasing desktop_users, and emitting delta=-1
+        // only once (for live h1, not double-decrementing already-removed h2).
+        let teardown_upd = env.hooks.remove_thread_hooks(
+            tid2,
+            &env.winsta,
+            &mut env.threads,
+            &env.store,
+            &mut env.user_handles,
+            &env.sess,
+        );
+        assert_eq!(
+            teardown_upd,
+            vec![HookCountUpdate {
+                desktop_id: env.desktop_id,
+                target_tid: Some(tid2),
+                hook_index: gm_idx,
+                delta: -1,
+            }]
+        );
+        assert_eq!(env.user_handles.get(h1), None);
+        assert_eq!(env.user_handles.get(h2), None);
+        assert!(!env.hooks.local_tables.contains_key(&tid2));
+        assert!(env.hooks.hooks.is_empty());
+        assert_eq!(env.threads.get(tid2).unwrap().desktop_users, 0);
     }
 }

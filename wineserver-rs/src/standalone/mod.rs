@@ -18,6 +18,7 @@ pub mod namespace;
 pub mod object;
 pub mod process;
 pub mod ptrace;
+pub mod queue;
 pub mod region;
 pub mod select;
 pub mod shm;

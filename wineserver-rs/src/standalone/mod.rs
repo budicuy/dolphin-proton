@@ -23,6 +23,7 @@ pub mod sync;
 pub mod thread;
 pub mod token;
 pub mod user;
+pub mod winstation;
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};

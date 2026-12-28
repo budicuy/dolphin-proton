@@ -326,7 +326,22 @@ pub struct Process {
     pub pending_client_fds: Vec<(i32, OwnedFd)>,
     pub threads: Vec<u32>,
     pub cpu_override: CpuTopologyOverride,
+    pub winstation: Option<ObjectId>,
+    pub winstation_handle: u32,
+    pub desktop: Option<ObjectId>,
+    pub desktop_handle: u32,
+    pub rawinput_devices: Vec<RawinputDevice>,
 }
+
+/// Wire layout matching Wine C `struct rawinput_device` (`include/wine/server_protocol.h:871`).
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct RawinputDevice {
+    pub usage: u32,
+    pub flags: u32,
+    pub target: u32,
+}
+const _: () = assert!(core::mem::size_of::<RawinputDevice>() == 12);
 
 impl Process {
     pub fn push_pending_fd(&mut self, client_fd: i32, server_fd: OwnedFd) {
@@ -348,6 +363,29 @@ impl Process {
     pub fn free_mapped_views(&mut self) -> Vec<MemoryView> {
         self.exe_file = None;
         std::mem::take(&mut self.views)
+    }
+
+    /// Signals this process's GUI `idle_event` (used when its message queue goes idle
+    /// so `WaitForInputIdle` wakes up), returning any awakened waiters.
+    pub fn signal_idle_event(
+        &self,
+        store: &ObjectStore,
+        sync: &mut SyncEngine,
+        select: &mut SelectEngine,
+    ) -> Vec<WaitWakeup> {
+        let Some(ev_obj) = self.idle_event else {
+            return Vec::new();
+        };
+        if let Some(outcome) = sync.signal_event_object(store, ev_obj) {
+            select.notify_object_signaled(outcome.obj, outcome.wake_count, store, sync)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Replaces the process's GUI `idle_event` object.
+    pub fn set_process_idle_event(&mut self, event: Option<ObjectId>) {
+        self.idle_event = event;
     }
 }
 
@@ -581,6 +619,11 @@ impl ProcessTable {
             pending_client_fds: Vec::new(),
             threads: Vec::new(),
             cpu_override: CpuTopologyOverride::default(),
+            winstation: None,
+            winstation_handle: 0,
+            desktop: None,
+            desktop_handle: 0,
+            rawinput_devices: Vec::new(),
         };
         self.processes.insert(pid, proc);
         (pid, proc_obj)
@@ -1683,6 +1726,11 @@ pub fn handle_new_process(
         pending_client_fds: Vec::new(),
         threads: Vec::new(),
         cpu_override: CpuTopologyOverride::default(),
+        winstation: None,
+        winstation_handle: 0,
+        desktop: None,
+        desktop_handle: 0,
+        rawinput_devices: Vec::new(),
     };
     procs.processes.insert(pid, proc);
 

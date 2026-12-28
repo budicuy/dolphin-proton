@@ -1,6 +1,7 @@
 pub mod async_io;
 pub mod atom;
 pub mod change;
+pub mod class;
 pub mod completion;
 pub mod console;
 pub mod d3dkmt;

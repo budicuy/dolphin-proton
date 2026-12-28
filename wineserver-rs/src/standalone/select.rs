@@ -224,6 +224,8 @@ fn is_normal_waitable(kind: &ObjectKind) -> bool {
             | ObjectKind::Thread(_)
             | ObjectKind::Job(_)
             | ObjectKind::StartupInfo(_)
+            | ObjectKind::IoCompletion(_)
+            | ObjectKind::Async(_)
     )
 }
 
@@ -364,7 +366,9 @@ impl SelectEngine {
             ObjectKind::Process(_)
             | ObjectKind::Thread(_)
             | ObjectKind::Job(_)
-            | ObjectKind::StartupInfo(_) => self.external_signaled.contains(&obj),
+            | ObjectKind::StartupInfo(_)
+            | ObjectKind::IoCompletion(_)
+            | ObjectKind::Async(_) => self.external_signaled.contains(&obj),
             _ => sync.is_signaled(obj, store, tid),
         }
     }
@@ -438,7 +442,7 @@ impl SelectEngine {
         Some(wait)
     }
 
-    fn has_user_apc(&self, tid: u32) -> bool {
+    pub fn has_user_apc(&self, tid: u32) -> bool {
         self.user_apcs.get(&tid).is_some_and(|q| !q.is_empty())
     }
 
@@ -1098,6 +1102,23 @@ impl SelectEngine {
                         break;
                     }
                 }
+            }
+        }
+        wakeups
+    }
+
+    /// Wakes every non-suspended waiter currently targeting `obj` with `STATUS_ABANDONED_WAIT_0`.
+    pub fn wake_waiter_abandoned(&mut self, obj: ObjectId) -> Vec<WaitWakeup> {
+        let Some(candidates) = self.obj_waiters.get(&obj).cloned() else {
+            return Vec::new();
+        };
+        let mut wakeups = Vec::new();
+        for tid in candidates {
+            if self.is_suspended(tid) {
+                continue;
+            }
+            if let Some(wait) = self.cancel_thread_wait(tid) {
+                wakeups.push(WaitWakeup::new(tid, wait.cookie, STATUS_ABANDONED_WAIT_0));
             }
         }
         wakeups

@@ -105,6 +105,7 @@ fn release_handle_obj(server: &mut StandaloneServer, obj: ObjectId) {
         &mut server.sync,
         &mut server.select,
         &mut server.tokens,
+        &mut server.completions,
     );
     if let Some(kid) = key_id {
         server.registry.dec_key_handle_count(kid);
@@ -726,7 +727,7 @@ fn handle_set_object_permanence(server: &mut StandaloneServer, tid: u32, req: &R
         server.store.make_permanent(obj);
     } else if !want_permanent && was_permanent {
         server.store.make_temporary(obj);
-        release_object_ref(
+        let wakeups = release_object_ref(
             obj,
             &mut server.store,
             &mut server.procs,
@@ -734,7 +735,9 @@ fn handle_set_object_permanence(server: &mut StandaloneServer, tid: u32, req: &R
             &mut server.sync,
             &mut server.select,
             &mut server.tokens,
+            &mut server.completions,
         );
+        server.flush_wakeups(wakeups);
     }
     reply.set_error(STATUS_SUCCESS);
 }
@@ -2303,6 +2306,7 @@ pub fn dispatch_request(
                 &mut server.sync,
                 &mut server.select,
                 &mut server.tokens,
+                &mut server.completions,
                 tid,
                 req,
             );
@@ -2344,6 +2348,7 @@ pub fn dispatch_request(
                 &mut server.sync,
                 &mut server.select,
                 &mut server.tokens,
+                &mut server.completions,
                 tid,
                 req,
             );
@@ -2376,6 +2381,7 @@ pub fn dispatch_request(
                     &mut server.sync,
                     &mut server.select,
                     &mut server.tokens,
+                    &mut server.completions,
                     tid,
                     req,
                 ),
@@ -2452,6 +2458,7 @@ pub fn dispatch_request(
                 &mut server.sync,
                 &mut server.select,
                 &mut server.tokens,
+                &mut server.completions,
                 tid,
                 req,
             );
@@ -2512,6 +2519,7 @@ pub fn dispatch_request(
                 &mut server.sync,
                 &mut server.select,
                 &mut server.tokens,
+                &mut server.completions,
                 tid,
                 req,
             );
@@ -2529,6 +2537,7 @@ pub fn dispatch_request(
                 &mut server.sync,
                 &mut server.select,
                 &mut server.tokens,
+                &mut server.completions,
                 tid,
                 req,
             );
@@ -2593,6 +2602,7 @@ pub fn dispatch_request(
                     &mut server.sync,
                     &mut server.select,
                     &mut server.tokens,
+                    &mut server.completions,
                     tid,
                     req,
                 ),
@@ -2656,6 +2666,7 @@ pub fn dispatch_request(
                     &mut server.sync,
                     &mut server.select,
                     &mut server.tokens,
+                    &mut server.completions,
                     tid,
                     req,
                 ),
@@ -2673,6 +2684,7 @@ pub fn dispatch_request(
                     &mut server.sync,
                     &mut server.select,
                     &mut server.tokens,
+                    &mut server.completions,
                     tid,
                     req,
                 ),
@@ -2694,19 +2706,19 @@ pub fn dispatch_request(
         }
         RequestCode::AssignJob => {
             server.stats.record_rust(code);
-            assign_reply(
-                reply,
-                process::handle_assign_job(
-                    &mut server.procs,
-                    &mut server.threads,
-                    &mut server.store,
-                    &mut server.sync,
-                    &mut server.select,
-                    &mut server.tokens,
-                    tid,
-                    req,
-                ),
+            let (r, wakeups) = process::handle_assign_job(
+                &mut server.procs,
+                &mut server.threads,
+                &mut server.store,
+                &mut server.sync,
+                &mut server.select,
+                &mut server.tokens,
+                &mut server.completions,
+                tid,
+                req,
             );
+            server.flush_wakeups(wakeups);
+            assign_reply(reply, r);
         }
         RequestCode::ProcessInJob => {
             server.stats.record_rust(code);
@@ -2730,16 +2742,19 @@ pub fn dispatch_request(
         }
         RequestCode::SetJobCompletionPort => {
             server.stats.record_rust(code);
-            assign_reply(
-                reply,
-                process::handle_set_job_completion_port(
-                    &mut server.procs,
-                    &server.threads,
-                    &server.store,
-                    tid,
-                    req,
-                ),
+            let (r, wakeups) = process::handle_set_job_completion_port(
+                &mut server.procs,
+                &mut server.threads,
+                &mut server.store,
+                &mut server.sync,
+                &mut server.select,
+                &mut server.tokens,
+                &mut server.completions,
+                tid,
+                req,
             );
+            server.flush_wakeups(wakeups);
+            assign_reply(reply, r);
         }
         RequestCode::GetJobInfo => {
             server.stats.record_rust(code);
@@ -2759,6 +2774,7 @@ pub fn dispatch_request(
                 &mut server.sync,
                 &mut server.select,
                 &mut server.tokens,
+                &mut server.completions,
                 tid,
                 req,
             );

@@ -1,4 +1,6 @@
+pub mod async_io;
 pub mod atom;
+pub mod completion;
 pub mod dispatch;
 pub mod handle;
 pub mod namespace;
@@ -25,7 +27,9 @@ use crate::protocol::{
 };
 use crate::registry::{KeyId, Registry, StandaloneNotify, ascii_to_utf16};
 use crate::server_dir::SERVER_SOCKET_NAME;
+use crate::standalone::async_io::AsyncEngine;
 use crate::standalone::atom::AtomTables;
+use crate::standalone::completion::CompletionEngine;
 use crate::standalone::namespace::Namespace;
 use crate::standalone::object::{ObjectId, ObjectKind, ObjectStore};
 use crate::standalone::process::{
@@ -371,6 +375,8 @@ pub struct StandaloneServer {
     pub atoms: AtomTables,
     pub procs: ProcessTable,
     pub threads: ThreadTable,
+    pub completions: CompletionEngine,
+    pub async_io: AsyncEngine,
     pub key_objects: HashMap<KeyId, ObjectId>,
     timer_heap: BinaryHeap<Reverse<TimerHeapEntry>>,
     timer_gens: HashMap<ObjectId, u64>,
@@ -426,6 +432,8 @@ impl StandaloneServer {
             atoms: AtomTables::new(),
             procs: ProcessTable::new(native_machine),
             threads: ThreadTable::new(),
+            completions: CompletionEngine::new(),
+            async_io: AsyncEngine::new(),
             key_objects,
             timer_heap: BinaryHeap::new(),
             timer_gens: HashMap::new(),
@@ -510,6 +518,8 @@ impl StandaloneServer {
             atoms: AtomTables::new(),
             procs: ProcessTable::new(native_machine),
             threads: ThreadTable::new(),
+            completions: CompletionEngine::new(),
+            async_io: AsyncEngine::new(),
             key_objects,
             timer_heap: BinaryHeap::new(),
             timer_gens: HashMap::new(),
@@ -1015,7 +1025,7 @@ impl StandaloneServer {
                 false,
                 false,
             ) else {
-                release_object_ref(
+                let wakeups = release_object_ref(
                     proc_obj,
                     &mut self.store,
                     &mut self.procs,
@@ -1023,7 +1033,9 @@ impl StandaloneServer {
                     &mut self.sync,
                     &mut self.select,
                     &mut self.tokens,
+                    &mut self.completions,
                 );
+                self.flush_wakeups(wakeups);
                 continue;
             };
             self.had_client = true;
@@ -1089,6 +1101,7 @@ impl StandaloneServer {
             &mut self.sync,
             &mut self.select,
             &mut self.tokens,
+            &mut self.completions,
         );
         self.flush_wakeups(wakeups);
         self.reconcile_exited_processes(&before_keys, &before_pids);

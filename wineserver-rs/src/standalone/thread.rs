@@ -22,11 +22,13 @@ use crate::protocol::{
     parse_object_attributes,
 };
 use crate::registry::PrefixType;
+use crate::standalone::completion::{CompletionEngine, CompletionPacket, CompletionWaitState};
 use crate::standalone::object::{ObjectId, ObjectKind, ObjectStore, ObjectTypeId};
 use crate::standalone::process::{
     PROCESS_PRIOCLASS_REALTIME, ProcessTable, STATUS_INVALID_CID, STATUS_PENDING, StartupState,
-    current_nt_time, err_reply, get_process_from_handle, on_job_handle_close, release_job_process,
-    resolve_handle, set_process_startup_state, supported_machines_for_prefix,
+    current_nt_time, detach_job_obj_for_pid, err_reply, get_process_from_handle,
+    on_job_handle_close, release_job_process, resolve_handle, set_process_startup_state,
+    supported_machines_for_prefix,
 };
 use crate::standalone::select::{SelectEngine, WaitWakeup, clock_monotonic_ns};
 use crate::standalone::sync::{InprocSyncHandle, InprocSyncTarget, SyncEngine, SyncTier};
@@ -100,6 +102,8 @@ pub struct Thread {
     pub request_fd: Option<OwnedFd>,
     pub reply_fd: Option<OwnedFd>,
     pub wait_fd: Option<OwnedFd>,
+    pub completion_waiter: Option<CompletionWaitState>,
+    pub pending_completion: Option<CompletionPacket>,
 }
 
 pub struct ThreadTable {
@@ -191,6 +195,8 @@ impl ThreadTable {
             request_fd,
             reply_fd: None,
             wait_fd: None,
+            completion_waiter: None,
+            pending_completion: None,
         };
         self.thread_order.push(tid);
         self.threads.insert(tid, thr);
@@ -393,7 +399,9 @@ fn destroy_removed_object(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
-) {
+    completions: &mut CompletionEngine,
+) -> Vec<WaitWakeup> {
+    let mut wakeups = Vec::new();
     match removed_kind {
         ObjectKind::Event(_)
         | ObjectKind::KeyedEvent(_)
@@ -401,48 +409,75 @@ fn destroy_removed_object(
         | ObjectKind::Semaphore(_)
         | ObjectKind::Timer(_) => sync.destroy_object(&removed_kind),
         ObjectKind::ThreadApc(_) => select.destroy_apc_object(&removed_kind, sync),
+        ObjectKind::IoCompletion(idx) => {
+            select.clear_object_signaled(obj);
+            completions.destroy_completion_object(idx, sync);
+        }
         ObjectKind::Token(idx) => {
             tokens.remove(idx);
         }
         ObjectKind::Job(idx) => {
             select.clear_object_signaled(obj);
-            if let Some(parent_obj) = procs.destroy_job_object(idx, sync) {
-                release_object_ref(parent_obj, store, procs, threads, sync, select, tokens);
+            for dep in procs.destroy_job_object(idx, sync) {
+                wakeups.extend(release_object_ref(
+                    dep, store, procs, threads, sync, select, tokens, completions,
+                ));
             }
         }
         ObjectKind::StartupInfo(idx) => {
             select.clear_object_signaled(obj);
             if let Some(proc_obj) = procs.destroy_startup_info_object(idx, sync) {
-                release_object_ref(proc_obj, store, procs, threads, sync, select, tokens);
+                wakeups.extend(release_object_ref(
+                    proc_obj, store, procs, threads, sync, select, tokens, completions,
+                ));
             }
         }
         ObjectKind::Process(pid) => {
             select.clear_object_signaled(obj);
-            let (handle_deps, other_deps) = procs.destroy_process_object(pid, sync);
+            let (handle_deps, other_deps, job_obj, never_started) =
+                procs.destroy_process_object(pid, sync);
+            if let Some(j_obj) = job_obj {
+                wakeups.extend(detach_job_obj_for_pid(
+                    procs,
+                    store,
+                    threads,
+                    sync,
+                    select,
+                    tokens,
+                    completions,
+                    j_obj,
+                    pid,
+                    never_started,
+                    false,
+                ));
+            }
             for dep in handle_deps {
-                let _ = release_object_from_handle(
-                    dep, store, procs, threads, sync, select, tokens,
-                );
+                wakeups.extend(release_object_from_handle(
+                    dep, store, procs, threads, sync, select, tokens, completions,
+                ));
             }
             for dep in other_deps {
-                release_object_ref(dep, store, procs, threads, sync, select, tokens);
+                wakeups.extend(release_object_ref(
+                    dep, store, procs, threads, sync, select, tokens, completions,
+                ));
             }
         }
         ObjectKind::Thread(tid) => {
             select.clear_object_signaled(obj);
             for dep in threads.destroy_thread_object(tid, procs, sync) {
-                release_object_ref(dep, store, procs, threads, sync, select, tokens);
+                wakeups.extend(release_object_ref(
+                    dep, store, procs, threads, sync, select, tokens, completions,
+                ));
             }
         }
         ObjectKind::ObjectType(_)
         | ObjectKind::Directory(_)
         | ObjectKind::Symlink(_)
         | ObjectKind::Key(_)
-        // Wave 3B object kinds (teardown wired in Tasks 2-10)
+        // Wave 3B object kinds (teardown wired in Tasks 3-10)
         | ObjectKind::File(_)
         | ObjectKind::Dir(_)
         | ObjectKind::Mapping(_)
-        | ObjectKind::IoCompletion(_)
         | ObjectKind::NamedPipeDevice
         | ObjectKind::PipeServer(_)
         | ObjectKind::PipeEnd(_)
@@ -467,6 +502,7 @@ fn destroy_removed_object(
         | ObjectKind::Async(_)
         | ObjectKind::Iosb(_) => {}
     }
+    wakeups
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -478,9 +514,14 @@ pub fn release_object_ref(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
-) {
+    completions: &mut CompletionEngine,
+) -> Vec<WaitWakeup> {
     if let Some(removed) = store.release(obj) {
-        destroy_removed_object(obj, removed.kind, store, procs, threads, sync, select, tokens);
+        destroy_removed_object(
+            obj, removed.kind, store, procs, threads, sync, select, tokens, completions,
+        )
+    } else {
+        Vec::new()
     }
 }
 
@@ -493,10 +534,18 @@ pub fn release_object_from_handle(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
 ) -> Vec<WaitWakeup> {
-    let wakeups = on_job_handle_close(obj, procs, threads, store, sync, select, tokens);
+    let mut wakeups = on_job_handle_close(
+        obj, procs, threads, store, sync, select, tokens, completions,
+    );
+    wakeups.extend(
+        completions.on_completion_handle_close(obj, store, procs, threads, sync, select),
+    );
     if let Some(removed) = store.release_from_handle(obj) {
-        destroy_removed_object(obj, removed.kind, store, procs, threads, sync, select, tokens);
+        wakeups.extend(destroy_removed_object(
+            obj, removed.kind, store, procs, threads, sync, select, tokens, completions,
+        ));
     } else if let Some(hdr) = store.get(obj)
         && hdr.handle_count == 0
         && let ObjectKind::StartupInfo(si_idx) = hdr.kind
@@ -505,7 +554,9 @@ pub fn release_object_from_handle(
     {
         // Break the StartupInfo <-> Process cycle once no handle can query StartupInfo anymore.
         si.process_pid = None;
-        release_object_ref(proc_obj, store, procs, threads, sync, select, tokens);
+        wakeups.extend(release_object_ref(
+            proc_obj, store, procs, threads, sync, select, tokens, completions,
+        ));
     }
     wakeups
 }
@@ -523,6 +574,7 @@ pub fn cleanup_exiting_process(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
 ) -> Vec<WaitWakeup> {
     let Some(proc_obj) = procs.get(pid).map(|p| p.obj) else {
         return Vec::new();
@@ -532,8 +584,9 @@ pub fn cleanup_exiting_process(
 
     let (drained_handles, idle_event, is_system) = {
         let Some(p) = procs.get_mut(pid) else {
-            release_object_ref(proc_obj, store, procs, threads, sync, select, tokens);
-            return Vec::new();
+            return release_object_ref(
+                proc_obj, store, procs, threads, sync, select, tokens, completions,
+            );
         };
         p.end_time = current_nt_time();
         p.is_terminating = true;
@@ -554,11 +607,13 @@ pub fn cleanup_exiting_process(
     let mut wakeups = Vec::new();
     for obj in drained_handles {
         wakeups.extend(release_object_from_handle(
-            obj, store, procs, threads, sync, select, tokens,
+            obj, store, procs, threads, sync, select, tokens, completions,
         ));
     }
     if let Some(ev) = idle_event {
-        release_object_ref(ev, store, procs, threads, sync, select, tokens);
+        wakeups.extend(release_object_ref(
+            ev, store, procs, threads, sync, select, tokens, completions,
+        ));
     }
     wakeups.extend(set_process_startup_state(
         procs,
@@ -567,10 +622,13 @@ pub fn cleanup_exiting_process(
         sync,
         select,
         tokens,
+        completions,
         pid,
         StartupState::Aborted,
     ));
-    release_job_process(procs, store, threads, sync, select, tokens, pid, false);
+    wakeups.extend(release_job_process(
+        procs, store, threads, sync, select, tokens, completions, pid, false,
+    ));
     if let Some(shm) = sync.fsync_shm_mut() {
         shm.cleanup_process(pid);
     }
@@ -582,7 +640,9 @@ pub fn cleanup_exiting_process(
         }
     }
     wakeups.extend(select.mark_object_signaled(proc_obj, store, sync));
-    release_object_ref(proc_obj, store, procs, threads, sync, select, tokens);
+    wakeups.extend(release_object_ref(
+        proc_obj, store, procs, threads, sync, select, tokens, completions,
+    ));
     wakeups
 }
 
@@ -599,6 +659,7 @@ pub fn cleanup_exiting_thread(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
 ) -> Vec<WaitWakeup> {
     let Some((pid, thr_obj, exit_code, is_system, already_terminated)) =
         threads.get(tid).map(|t| {
@@ -626,6 +687,7 @@ pub fn cleanup_exiting_thread(
         t.suspend_count = 0;
     }
 
+    completions.cleanup_thread_with_handles(tid, procs, threads, store, sync);
     let mut wakeups = select.cleanup_thread(tid, store, sync);
     for mtx_obj in sync.abandon_thread_mutexes(tid) {
         wakeups.extend(select.notify_object_signaled(mtx_obj, 1, store, sync));
@@ -659,11 +721,13 @@ pub fn cleanup_exiting_thread(
 
     if became_empty {
         wakeups.extend(cleanup_exiting_process(
-            pid, procs, threads, store, sync, select, tokens,
+            pid, procs, threads, store, sync, select, tokens, completions,
         ));
     }
 
-    release_object_ref(thr_obj, store, procs, threads, sync, select, tokens);
+    wakeups.extend(release_object_ref(
+        thr_obj, store, procs, threads, sync, select, tokens, completions,
+    ));
     wakeups
 }
 
@@ -675,6 +739,7 @@ pub fn handle_new_thread(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
     current_tid: u32,
     raw: &RawRequest,
 ) -> (RawReply, Vec<WaitWakeup>) {
@@ -801,6 +866,8 @@ pub fn handle_new_thread(
         request_fd: Some(request_fd),
         reply_fd: None,
         wait_fd: None,
+        completion_waiter: None,
+        pending_completion: None,
     };
     threads.thread_order.push(tid);
     threads.threads.insert(tid, thr);
@@ -822,8 +889,9 @@ pub fn handle_new_thread(
             h
         }
         Err(e) => {
-            let wakeups =
-                cleanup_exiting_thread(tid, procs, threads, store, sync, select, tokens);
+            let wakeups = cleanup_exiting_thread(
+                tid, procs, threads, store, sync, select, tokens, completions,
+            );
             return (err_reply(e), wakeups);
         }
     };
@@ -1028,6 +1096,7 @@ pub fn handle_terminate_thread(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
     current_tid: u32,
     raw: &RawRequest,
 ) -> (RawReply, Vec<WaitWakeup>) {
@@ -1048,7 +1117,9 @@ pub fn handle_terminate_thread(
     }
     let is_self = target_tid == current_tid;
     let wakeups = if !is_self {
-        cleanup_exiting_thread(target_tid, procs, threads, store, sync, select, tokens)
+        cleanup_exiting_thread(
+            target_tid, procs, threads, store, sync, select, tokens, completions,
+        )
     } else {
         Vec::new()
     };
@@ -1216,6 +1287,7 @@ pub fn handle_set_thread_info(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
     current_tid: u32,
     raw: &RawRequest,
 ) -> RawReply {
@@ -1281,7 +1353,9 @@ pub fn handle_set_thread_info(
         if req.token == 0 {
             let old = threads.get_mut(tid).and_then(|t| t.token.take());
             if let Some(old_obj) = old {
-                release_object_ref(old_obj, store, procs, threads, sync, select, tokens);
+                let _ = release_object_ref(
+                    old_obj, store, procs, threads, sync, select, tokens, completions,
+                );
             }
         } else {
             match resolve_handle(procs, threads, current_tid, req.token) {
@@ -1295,7 +1369,9 @@ pub fn handle_set_thread_info(
                         store.grab(obj);
                         let old = threads.get_mut(tid).and_then(|t| t.token.replace(obj));
                         if let Some(old_obj) = old {
-                            release_object_ref(old_obj, store, procs, threads, sync, select, tokens);
+                            let _ = release_object_ref(
+                                old_obj, store, procs, threads, sync, select, tokens, completions,
+                            );
                         }
                     }
                 }
@@ -1696,6 +1772,7 @@ mod tests {
         let mut tokens = TokenStore::new();
         let mut procs = ProcessTable::new(IMAGE_FILE_MACHINE_AMD64);
         let mut threads = ThreadTable::new();
+        let mut completions = CompletionEngine::new();
 
         let (pid, proc_obj) = procs.create_bootstrap_process(
             &mut store,
@@ -1767,6 +1844,7 @@ mod tests {
             &mut sync,
             &mut select,
             &mut tokens,
+            &mut completions,
         );
 
         assert!(threads.get(tid).unwrap().signaled);
@@ -1778,7 +1856,7 @@ mod tests {
         assert_eq!(procs.running_process_count, 0);
 
         // Drop initial creator ref on proc_obj; thr_obj retains a process ref until freed.
-        release_object_ref(
+        let _ = release_object_ref(
             proc_obj,
             &mut store,
             &mut procs,
@@ -1786,9 +1864,10 @@ mod tests {
             &mut sync,
             &mut select,
             &mut tokens,
+            &mut completions,
         );
         // Release external inspection refs and confirm full object cleanup.
-        release_object_ref(
+        let _ = release_object_ref(
             thr_obj,
             &mut store,
             &mut procs,
@@ -1796,8 +1875,9 @@ mod tests {
             &mut sync,
             &mut select,
             &mut tokens,
+            &mut completions,
         );
-        release_object_ref(
+        let _ = release_object_ref(
             proc_obj,
             &mut store,
             &mut procs,
@@ -1805,6 +1885,7 @@ mod tests {
             &mut sync,
             &mut select,
             &mut tokens,
+            &mut completions,
         );
         assert!(threads.get(tid).is_none());
         assert!(procs.get(pid).is_none());
@@ -1921,6 +2002,7 @@ mod tests {
         let mut sync = SyncEngine::detect(0, true, true);
         let mut select = SelectEngine::new();
         let mut tokens = TokenStore::new();
+        let mut completions = CompletionEngine::new();
         let mut procs = ProcessTable::new(IMAGE_FILE_MACHINE_AMD64);
         let mut threads = ThreadTable::new();
         let (pid, _) = procs.create_bootstrap_process(
@@ -1951,6 +2033,7 @@ mod tests {
             &mut sync,
             &mut select,
             &mut tokens,
+            &mut completions,
             tid1,
             &encode_req(RequestCode::NewThread, &nt_req, Vec::new()),
         );
@@ -2006,6 +2089,7 @@ mod tests {
             &mut sync,
             &mut select,
             &mut tokens,
+            &mut completions,
             tid1,
             &encode_req(
                 RequestCode::TerminateThread,
@@ -2043,6 +2127,7 @@ mod tests {
         assert_eq!(sync.tier(), SyncTier::ServerOnly);
         let mut select = SelectEngine::new();
         let mut tokens = TokenStore::new();
+        let mut completions = CompletionEngine::new();
         let mut procs = ProcessTable::new(IMAGE_FILE_MACHINE_AMD64);
         let mut threads = ThreadTable::new();
 
@@ -2065,6 +2150,7 @@ mod tests {
             &mut sync,
             &mut select,
             &mut tokens,
+            &mut completions,
             parent_tid,
             &encode_req(
                 RequestCode::CreateJob,
@@ -2086,6 +2172,7 @@ mod tests {
             &mut sync,
             &mut select,
             &mut tokens,
+            &mut completions,
             parent_tid,
             &encode_req(
                 RequestCode::NewProcess,
@@ -2114,6 +2201,7 @@ mod tests {
             &mut sync,
             &mut select,
             &mut tokens,
+            &mut completions,
             parent_tid,
             &encode_req(
                 RequestCode::NewThread,
@@ -2176,6 +2264,7 @@ mod tests {
             &mut sync,
             &mut select,
             &mut tokens,
+            &mut completions,
             child_tid,
             &encode_req(
                 RequestCode::InitProcessDone,
@@ -2199,6 +2288,7 @@ mod tests {
             &mut sync,
             &mut select,
             &mut tokens,
+            &mut completions,
             parent_tid,
             &encode_req(
                 RequestCode::TerminateJob,
@@ -2226,6 +2316,7 @@ mod tests {
         let mut sync = SyncEngine::detect(0, true, true);
         let mut select = SelectEngine::new();
         let mut tokens = TokenStore::new();
+        let mut completions = CompletionEngine::new();
         let mut procs = ProcessTable::new(IMAGE_FILE_MACHINE_AMD64);
         let mut threads = ThreadTable::new();
         let (pid, _) = procs.create_bootstrap_process(
@@ -2248,6 +2339,7 @@ mod tests {
             &mut sync,
             &mut select,
             &mut tokens,
+            &mut completions,
             tid1,
             &encode_req(
                 RequestCode::NewThread,
@@ -2272,6 +2364,7 @@ mod tests {
             &mut sync,
             &mut select,
             &mut tokens,
+            &mut completions,
             tid1,
             &encode_req(
                 RequestCode::NewThread,
@@ -2294,6 +2387,7 @@ mod tests {
             &mut sync,
             &mut select,
             &mut tokens,
+            &mut completions,
             tid1,
             &encode_req(
                 RequestCode::TerminateThread,

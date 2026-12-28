@@ -13,7 +13,8 @@ use crate::protocol::{
     GetProcessVmCountersRequest, GetStartupInfoReply, GetStartupInfoRequest,
     GrantProcessAdminTokenReply, GrantProcessAdminTokenRequest, HANDLE_FLAG_INHERIT,
     IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_I386, InitProcessDoneReply,
-    InitProcessDoneRequest, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, ListProcessesReply,
+    InitProcessDoneRequest, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO,
+    JOB_OBJECT_MSG_EXIT_PROCESS, JOB_OBJECT_MSG_NEW_PROCESS, ListProcessesReply,
     ListProcessesRequest, MakeProcessSystemReply, MakeProcessSystemRequest, NewProcessReply,
     NewProcessRequest, OBJ_CASE_INSENSITIVE, OBJ_INHERIT, OBJ_PERMANENT, OpenJobReply,
     OpenJobRequest, OpenProcessReply, OpenProcessRequest, PROCESS_QUERY_INFORMATION,
@@ -32,6 +33,9 @@ use crate::protocol::{
     decode_req, encode_reply, parse_object_attributes,
 };
 use crate::registry::PrefixType;
+use crate::standalone::completion::{
+    CompletionEngine, CompletionPacket, IO_COMPLETION_MODIFY_STATE,
+};
 use crate::standalone::handle::{
     HandleTable, PseudoHandleContext, is_pseudo_handle, resolve_pseudo_handle,
 };
@@ -573,11 +577,14 @@ impl ProcessTable {
         &mut self,
         pid: u32,
         sync: &mut SyncEngine,
-    ) -> (Vec<ObjectId>, Vec<ObjectId>) {
+    ) -> (Vec<ObjectId>, Vec<ObjectId>, Option<ObjectId>, bool) {
         self.process_order.retain(|&p| p != pid);
         let mut handle_deps = Vec::new();
         let mut other_deps = Vec::new();
+        let mut job_obj = None;
+        let mut never_started = false;
         if let Some(mut proc) = self.processes.remove(&pid) {
+            never_started = proc.start_time == 0 && proc.running_threads == 0;
             if let Some(h) = proc.sync.take() {
                 sync.destroy_inproc_sync(h);
             }
@@ -590,27 +597,31 @@ impl ProcessTable {
             if let Some(si) = proc.startup_info.take() {
                 other_deps.push(si);
             }
-            if let Some(job) = proc.job.take() {
-                other_deps.push(job);
-            }
+            job_obj = proc.job.take();
             handle_deps.extend(proc.handles.drain_all());
         }
         self.ptids.free(pid);
-        (handle_deps, other_deps)
+        (handle_deps, other_deps, job_obj, never_started)
     }
 
-    pub fn destroy_job_object(&mut self, idx: usize, sync: &mut SyncEngine) -> Option<ObjectId> {
-        let mut job = self.jobs.remove(idx)?;
+    pub fn destroy_job_object(&mut self, idx: usize, sync: &mut SyncEngine) -> Vec<ObjectId> {
+        let mut deps = Vec::new();
+        let Some(mut job) = self.jobs.remove(idx) else {
+            return deps;
+        };
         if let Some(h) = job.sync.take() {
             sync.destroy_inproc_sync(h);
+        }
+        if let Some(port) = job.completion_port.take() {
+            deps.push(port);
         }
         if let Some((parent_idx, parent_obj)) = job.parent.take() {
             if let Some(parent) = self.jobs.get_mut(parent_idx) {
                 parent.child_job_list.retain(|&c| c != idx);
             }
-            return Some(parent_obj);
+            deps.push(parent_obj);
         }
-        None
+        deps
     }
 
     pub fn destroy_startup_info_object(
@@ -769,6 +780,7 @@ pub(crate) fn set_process_startup_state(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
     pid: u32,
     state: StartupState,
 ) -> Vec<WaitWakeup> {
@@ -792,7 +804,88 @@ pub(crate) fn set_process_startup_state(
             }
         }
         wakeups.extend(select.mark_object_signaled(obj, store, sync));
-        release_object_ref(obj, store, procs, threads, sync, select, tokens);
+        wakeups.extend(release_object_ref(
+            obj, store, procs, threads, sync, select, tokens, completions,
+        ));
+    }
+    wakeups
+}
+
+/// Posts a job completion message (`JOB_OBJECT_MSG_*`) to `job_idx`'s attached
+/// `IoCompletion` port, if any. Supports `JOB_OBJECT_MSG_NEW_PROCESS` (`6`),
+/// `JOB_OBJECT_MSG_EXIT_PROCESS` (`7`), `JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS` (`8`),
+/// and `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO` (`4`).
+#[allow(clippy::too_many_arguments)]
+pub fn notify_job_completion(
+    procs: &ProcessTable,
+    job_idx: usize,
+    msg: u32,
+    pid: u32,
+    store: &ObjectStore,
+    sync: &mut SyncEngine,
+    select: &mut SelectEngine,
+    completions: &mut CompletionEngine,
+    threads: &mut ThreadTable,
+) -> Vec<WaitWakeup> {
+    let Some((Some(port_obj), key)) = procs
+        .get_job(job_idx)
+        .map(|j| (j.completion_port, j.completion_key))
+    else {
+        return Vec::new();
+    };
+    let pkt = CompletionPacket {
+        ckey: key,
+        cvalue: pid as u64,
+        status: STATUS_SUCCESS,
+        information: msg as u64,
+    };
+    completions.add_completion_to_obj(port_obj, pkt, store, sync, select, threads)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_job_completion_existing_processes(
+    procs: &ProcessTable,
+    job_idx: usize,
+    completion_job_idx: usize,
+    store: &ObjectStore,
+    sync: &mut SyncEngine,
+    select: &mut SelectEngine,
+    completions: &mut CompletionEngine,
+    threads: &mut ThreadTable,
+) -> Vec<WaitWakeup> {
+    let Some((children, pids)) = procs
+        .get_job(job_idx)
+        .map(|j| (j.child_job_list.clone(), j.process_list.clone()))
+    else {
+        return Vec::new();
+    };
+    let mut wakeups = Vec::new();
+    for child_idx in children {
+        wakeups.extend(add_job_completion_existing_processes(
+            procs,
+            child_idx,
+            completion_job_idx,
+            store,
+            sync,
+            select,
+            completions,
+            threads,
+        ));
+    }
+    for pid in pids {
+        if procs.get(pid).is_some_and(|p| p.running_threads > 0) {
+            wakeups.extend(notify_job_completion(
+                procs,
+                completion_job_idx,
+                JOB_OBJECT_MSG_NEW_PROCESS,
+                pid,
+                store,
+                sync,
+                select,
+                completions,
+                threads,
+            ));
+        }
     }
     wakeups
 }
@@ -828,13 +921,14 @@ fn add_job_process(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
     job_idx: usize,
     job_obj: ObjectId,
     pid: u32,
-) -> Result<(), u32> {
+) -> Result<Vec<WaitWakeup>, u32> {
     let old_job_obj = procs.get(pid).ok_or(STATUS_INVALID_HANDLE)?.job;
     if old_job_obj == Some(job_obj) {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let mut common_parent_idx = None;
@@ -883,6 +977,7 @@ fn add_job_process(
         job.process_list.push(pid);
     }
 
+    let mut notify_jobs = Vec::new();
     let mut cur = Some(job_idx);
     while let Some(j_idx) = cur {
         if Some(j_idx) == common_parent_idx {
@@ -891,6 +986,7 @@ fn add_job_process(
         let next = if let Some(j) = procs.get_job_mut(j_idx) {
             j.num_processes = j.num_processes.saturating_add(1);
             j.total_processes = j.total_processes.saturating_add(1);
+            notify_jobs.push(j_idx);
             j.parent.map(|(p, _)| p)
         } else {
             None
@@ -898,15 +994,118 @@ fn add_job_process(
         cur = next;
     }
 
-    if let Some(old_obj) = old_job_release {
-        release_object_ref(old_obj, store, procs, threads, sync, select, tokens);
+    let mut wakeups = Vec::new();
+    for j_idx in notify_jobs {
+        wakeups.extend(notify_job_completion(
+            procs,
+            j_idx,
+            JOB_OBJECT_MSG_NEW_PROCESS,
+            pid,
+            store,
+            sync,
+            select,
+            completions,
+            threads,
+        ));
     }
-    Ok(())
+    if let Some(old_obj) = old_job_release {
+        wakeups.extend(release_object_ref(
+            old_obj, store, procs, threads, sync, select, tokens, completions,
+        ));
+    }
+    Ok(wakeups)
+}
+
+/// Detaches `pid` from `job_obj`'s job chain, decrements active (and optionally
+/// total) counters up the chain, posts `EXIT_PROCESS` / `ACTIVE_PROCESS_ZERO`
+/// unless `suppress_notifications` is set, and releases `job_obj`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn detach_job_obj_for_pid(
+    procs: &mut ProcessTable,
+    store: &mut ObjectStore,
+    threads: &mut ThreadTable,
+    sync: &mut SyncEngine,
+    select: &mut SelectEngine,
+    tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
+    job_obj: ObjectId,
+    pid: u32,
+    decrement_total: bool,
+    suppress_notifications: bool,
+) -> Vec<WaitWakeup> {
+    let direct_idx = job_idx_from_obj(store, job_obj);
+    if let Some(j_idx) = direct_idx
+        && let Some(j) = procs.get_job_mut(j_idx)
+    {
+        j.process_list.retain(|&p| p != pid);
+    }
+    let mut notify_chain = Vec::new();
+    let mut cur = direct_idx;
+    while let Some(j_idx) = cur {
+        let step = if let Some(j) = procs.get_job_mut(j_idx) {
+            let was_nonzero = j.num_processes > 0;
+            if j.num_processes > 0 {
+                j.num_processes -= 1;
+            }
+            if decrement_total && j.total_processes > 0 {
+                j.total_processes -= 1;
+            }
+            Some((
+                j_idx,
+                j.terminating,
+                was_nonzero,
+                j.num_processes,
+                j.parent.map(|(p, _)| p),
+            ))
+        } else {
+            None
+        };
+        let Some((idx, terminating, was_nonzero, num_processes, next)) = step else {
+            break;
+        };
+        if !suppress_notifications {
+            notify_chain.push((idx, terminating, was_nonzero, num_processes));
+        }
+        cur = next;
+    }
+    let mut wakeups = Vec::new();
+    for (j_idx, terminating, was_nonzero, num_processes) in notify_chain {
+        if !terminating && !decrement_total {
+            wakeups.extend(notify_job_completion(
+                procs,
+                j_idx,
+                JOB_OBJECT_MSG_EXIT_PROCESS,
+                pid,
+                store,
+                sync,
+                select,
+                completions,
+                threads,
+            ));
+        }
+        if was_nonzero && num_processes == 0 {
+            wakeups.extend(notify_job_completion(
+                procs,
+                j_idx,
+                JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO,
+                0,
+                store,
+                sync,
+                select,
+                completions,
+                threads,
+            ));
+        }
+    }
+    wakeups.extend(release_object_ref(
+        job_obj, store, procs, threads, sync, select, tokens, completions,
+    ));
+    wakeups
 }
 
 /// Detaches `pid` from its job chain, clears `proc.job`, decrements active (and
 /// optionally total, on aborted `new_process` rollback) counters up the chain,
-/// and releases the job object reference owned by `proc`.
+/// posts job exit/zero notifications when not rolling back, and releases the job ref.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn release_job_process(
     procs: &mut ProcessTable,
@@ -915,35 +1114,27 @@ pub(crate) fn release_job_process(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
     pid: u32,
     decrement_total: bool,
-) {
+) -> Vec<WaitWakeup> {
     let job_obj = procs.get_mut(pid).and_then(|p| p.job.take());
     let Some(obj) = job_obj else {
-        return;
+        return Vec::new();
     };
-    let direct_idx = job_idx_from_obj(store, obj);
-    if let Some(j_idx) = direct_idx
-        && let Some(j) = procs.get_job_mut(j_idx)
-    {
-        j.process_list.retain(|&p| p != pid);
-    }
-    let mut cur = direct_idx;
-    while let Some(j_idx) = cur {
-        let next = if let Some(j) = procs.get_job_mut(j_idx) {
-            if j.num_processes > 0 {
-                j.num_processes -= 1;
-            }
-            if decrement_total && j.total_processes > 0 {
-                j.total_processes -= 1;
-            }
-            j.parent.map(|(p, _)| p)
-        } else {
-            None
-        };
-        cur = next;
-    }
-    release_object_ref(obj, store, procs, threads, sync, select, tokens);
+    detach_job_obj_for_pid(
+        procs,
+        store,
+        threads,
+        sync,
+        select,
+        tokens,
+        completions,
+        obj,
+        pid,
+        decrement_total,
+        decrement_total,
+    )
 }
 
 fn collect_job_pids(procs: &ProcessTable, job_idx: usize, out: &mut Vec<u32>) {
@@ -975,6 +1166,7 @@ pub(crate) fn terminate_process_internal(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
 ) -> Vec<WaitWakeup> {
     let Some(proc_obj) = procs.get(pid).map(|p| p.obj) else {
         return Vec::new();
@@ -1011,11 +1203,13 @@ pub(crate) fn terminate_process_internal(
             break;
         };
         wakeups.extend(cleanup_exiting_thread(
-            tid, procs, threads, store, sync, select, tokens,
+            tid, procs, threads, store, sync, select, tokens, completions,
         ));
     }
 
-    release_object_ref(proc_obj, store, procs, threads, sync, select, tokens);
+    wakeups.extend(release_object_ref(
+        proc_obj, store, procs, threads, sync, select, tokens, completions,
+    ));
     wakeups
 }
 
@@ -1029,6 +1223,7 @@ pub(crate) fn terminate_job_internal(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
 ) -> Vec<WaitWakeup> {
     let Some((job_obj, children, pids)) = procs.get_job(job_idx).map(|j| {
         (j.obj, j.child_job_list.clone(), j.process_list.clone())
@@ -1039,7 +1234,7 @@ pub(crate) fn terminate_job_internal(
     let mut wakeups = Vec::new();
     for child_idx in children {
         wakeups.extend(terminate_job_internal(
-            child_idx, exit_code, procs, threads, store, sync, select, tokens,
+            child_idx, exit_code, procs, threads, store, sync, select, tokens, completions,
         ));
     }
     if let Some(j) = procs.get_job_mut(job_idx) {
@@ -1048,7 +1243,7 @@ pub(crate) fn terminate_job_internal(
     for pid in pids {
         if procs.get(pid).is_some_and(|p| p.running_threads > 0) {
             wakeups.extend(terminate_process_internal(
-                pid, None, exit_code, procs, threads, store, sync, select, tokens,
+                pid, None, exit_code, procs, threads, store, sync, select, tokens, completions,
             ));
         }
     }
@@ -1060,7 +1255,9 @@ pub(crate) fn terminate_job_internal(
         }
     }
     wakeups.extend(select.mark_object_signaled(job_obj, store, sync));
-    release_object_ref(job_obj, store, procs, threads, sync, select, tokens);
+    wakeups.extend(release_object_ref(
+        job_obj, store, procs, threads, sync, select, tokens, completions,
+    ));
     wakeups
 }
 
@@ -1075,6 +1272,7 @@ pub fn on_job_handle_close(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
 ) -> Vec<WaitWakeup> {
     let Some(hdr) = store.get(job_obj) else {
         return Vec::new();
@@ -1089,7 +1287,9 @@ pub fn on_job_handle_close(
         .get_job(job_idx)
         .is_some_and(|j| (j.limit_flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0)
     {
-        return terminate_job_internal(job_idx, 0, procs, threads, store, sync, select, tokens);
+        return terminate_job_internal(
+            job_idx, 0, procs, threads, store, sync, select, tokens, completions,
+        );
     }
     Vec::new()
 }
@@ -1179,6 +1379,7 @@ pub fn handle_new_process(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
     current_tid: u32,
     raw: &RawRequest,
 ) -> (RawReply, Vec<WaitWakeup>) {
@@ -1302,8 +1503,10 @@ pub fn handle_new_process(
 
     let (parent_group_id, parent_affinity, parent_debug_children) = {
         let Some(parent) = procs.get(parent_pid) else {
-            release_object_ref(tok_obj, store, procs, threads, sync, select, tokens);
-            return err(STATUS_INVALID_HANDLE);
+            let wakeups = release_object_ref(
+                tok_obj, store, procs, threads, sync, select, tokens, completions,
+            );
+            return (err_reply(STATUS_INVALID_HANDLE), wakeups);
         };
         (parent.group_id, parent.affinity, parent.debug_children)
     };
@@ -1459,6 +1662,7 @@ pub fn handle_new_process(
     procs.processes.insert(pid, proc);
 
     // Inherit parent job chain unless breakaway applies.
+    let mut wakeups = Vec::new();
     if let Some(mut cur_job_obj) = parent_job {
         while let Some(j_idx) = job_idx_from_obj(store, cur_job_obj) {
             let Some((limit_flags, parent_next)) = procs
@@ -1471,7 +1675,20 @@ pub fn handle_new_process(
                 || ((req.flags & PROCESS_CREATE_FLAGS_BREAKAWAY) != 0
                     && (limit_flags & JOB_OBJECT_LIMIT_BREAKAWAY_OK) != 0);
             if !breakaway {
-                let _ = add_job_process(procs, store, threads, sync, select, tokens, j_idx, cur_job_obj, pid);
+                if let Ok(jw) = add_job_process(
+                    procs,
+                    store,
+                    threads,
+                    sync,
+                    select,
+                    tokens,
+                    completions,
+                    j_idx,
+                    cur_job_obj,
+                    pid,
+                ) {
+                    wakeups.extend(jw);
+                }
                 break;
             }
             match parent_next {
@@ -1481,41 +1698,68 @@ pub fn handle_new_process(
         }
     }
     for (j_idx, j_obj) in validated_jobs {
-        if let Err(e) = add_job_process(procs, store, threads, sync, select, tokens, j_idx, j_obj, pid)
-        {
-            release_job_process(procs, store, threads, sync, select, tokens, pid, true);
-            let wakeups = set_process_startup_state(
-                procs,
-                store,
-                threads,
-                sync,
-                select,
-                tokens,
-                pid,
-                StartupState::Aborted,
-            );
-            release_object_ref(si_obj, store, procs, threads, sync, select, tokens);
-            release_object_ref(proc_obj, store, procs, threads, sync, select, tokens);
-            return (err_reply(e), wakeups);
+        match add_job_process(
+            procs,
+            store,
+            threads,
+            sync,
+            select,
+            tokens,
+            completions,
+            j_idx,
+            j_obj,
+            pid,
+        ) {
+            Ok(jw) => wakeups.extend(jw),
+            Err(e) => {
+                wakeups.extend(release_job_process(
+                    procs, store, threads, sync, select, tokens, completions, pid, true,
+                ));
+                wakeups.extend(set_process_startup_state(
+                    procs,
+                    store,
+                    threads,
+                    sync,
+                    select,
+                    tokens,
+                    completions,
+                    pid,
+                    StartupState::Aborted,
+                ));
+                wakeups.extend(release_object_ref(
+                    si_obj, store, procs, threads, sync, select, tokens, completions,
+                ));
+                wakeups.extend(release_object_ref(
+                    proc_obj, store, procs, threads, sync, select, tokens, completions,
+                ));
+                return (err_reply(e), wakeups);
+            }
         }
     }
 
     let info_handle = match alloc_handle_in_process(procs, store, cur_pid, si_obj, SYNCHRONIZE, 0) {
         Ok(h) => h,
         Err(e) => {
-            release_job_process(procs, store, threads, sync, select, tokens, pid, true);
-            let wakeups = set_process_startup_state(
+            wakeups.extend(release_job_process(
+                procs, store, threads, sync, select, tokens, completions, pid, true,
+            ));
+            wakeups.extend(set_process_startup_state(
                 procs,
                 store,
                 threads,
                 sync,
                 select,
                 tokens,
+                completions,
                 pid,
                 StartupState::Aborted,
-            );
-            release_object_ref(si_obj, store, procs, threads, sync, select, tokens);
-            release_object_ref(proc_obj, store, procs, threads, sync, select, tokens);
+            ));
+            wakeups.extend(release_object_ref(
+                si_obj, store, procs, threads, sync, select, tokens, completions,
+            ));
+            wakeups.extend(release_object_ref(
+                proc_obj, store, procs, threads, sync, select, tokens, completions,
+            ));
             return (err_reply(e), wakeups);
         }
     };
@@ -1530,15 +1774,16 @@ pub fn handle_new_process(
     ) {
         Ok(h) => h,
         Err(e) => {
-            let mut wakeups = Vec::new();
             if let Some(cp) = procs.get_mut(cur_pid)
                 && let Ok(closed) = cp.handles.close(info_handle)
             {
                 wakeups.extend(release_object_from_handle(
-                    closed, store, procs, threads, sync, select, tokens,
+                    closed, store, procs, threads, sync, select, tokens, completions,
                 ));
             }
-            release_job_process(procs, store, threads, sync, select, tokens, pid, true);
+            wakeups.extend(release_job_process(
+                procs, store, threads, sync, select, tokens, completions, pid, true,
+            ));
             wakeups.extend(set_process_startup_state(
                 procs,
                 store,
@@ -1546,18 +1791,27 @@ pub fn handle_new_process(
                 sync,
                 select,
                 tokens,
+                completions,
                 pid,
                 StartupState::Aborted,
             ));
-            release_object_ref(si_obj, store, procs, threads, sync, select, tokens);
-            release_object_ref(proc_obj, store, procs, threads, sync, select, tokens);
+            wakeups.extend(release_object_ref(
+                si_obj, store, procs, threads, sync, select, tokens, completions,
+            ));
+            wakeups.extend(release_object_ref(
+                proc_obj, store, procs, threads, sync, select, tokens, completions,
+            ));
             return (err_reply(e), wakeups);
         }
     };
 
     // Release creator refs; caller handles and StartupInfo <-> Process hold ownership.
-    release_object_ref(si_obj, store, procs, threads, sync, select, tokens);
-    release_object_ref(proc_obj, store, procs, threads, sync, select, tokens);
+    wakeups.extend(release_object_ref(
+        si_obj, store, procs, threads, sync, select, tokens, completions,
+    ));
+    wakeups.extend(release_object_ref(
+        proc_obj, store, procs, threads, sync, select, tokens, completions,
+    ));
 
     let reply = NewProcessReply {
         info: info_handle,
@@ -1565,7 +1819,7 @@ pub fn handle_new_process(
         handle: proc_handle,
         ..Default::default()
     };
-    (encode_reply(&reply, Vec::new()), Vec::new())
+    (encode_reply(&reply, Vec::new()), wakeups)
 }
 
 pub fn handle_get_new_process_info(
@@ -1644,6 +1898,7 @@ pub fn handle_init_process_done(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
     current_tid: u32,
     raw: &RawRequest,
 ) -> (RawReply, Vec<WaitWakeup>) {
@@ -1663,13 +1918,14 @@ pub fn handle_init_process_done(
     if let Some(thr) = threads.get_mut(current_tid) {
         thr.teb = req.teb;
     }
-    let wakeups = set_process_startup_state(
+    let mut wakeups = set_process_startup_state(
         procs,
         store,
         threads,
         sync,
         select,
         tokens,
+        completions,
         cur_pid,
         StartupState::Done,
     );
@@ -1679,7 +1935,9 @@ pub fn handle_init_process_done(
         if let Some(p) = procs.get_mut(cur_pid) {
             p.idle_event = ev_obj;
         } else if let Some(obj) = ev_obj {
-            release_object_ref(obj, store, procs, threads, sync, select, tokens);
+            wakeups.extend(release_object_ref(
+                obj, store, procs, threads, sync, select, tokens, completions,
+            ));
         }
     }
 
@@ -1699,6 +1957,7 @@ pub fn handle_terminate_process(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
     current_tid: u32,
     raw: &RawRequest,
 ) -> (RawReply, Vec<WaitWakeup>) {
@@ -1732,6 +1991,7 @@ pub fn handle_terminate_process(
         sync,
         select,
         tokens,
+        completions,
     );
     let reply = TerminateProcessReply {
         self_: i32::from(is_self),
@@ -1955,6 +2215,7 @@ pub fn handle_set_process_info(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
     current_tid: u32,
     raw: &RawRequest,
 ) -> RawReply {
@@ -2042,7 +2303,9 @@ pub fn handle_set_process_info(
                 store.grab(new_tok_obj);
                 let old_tok = procs.get_mut(pid).and_then(|p| p.token.replace(new_tok_obj));
                 if let Some(old) = old_tok {
-                    release_object_ref(old, store, procs, threads, sync, select, tokens);
+                    let _ = release_object_ref(
+                        old, store, procs, threads, sync, select, tokens, completions,
+                    );
                 }
             }
             Err(e) => last_err = e,
@@ -2284,6 +2547,7 @@ pub fn handle_grant_process_admin_token(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
     current_tid: u32,
     raw: &RawRequest,
 ) -> RawReply {
@@ -2313,7 +2577,7 @@ pub fn handle_grant_process_admin_token(
     );
     let old_tok = procs.get_mut(pid).and_then(|p| p.token.replace(tok_obj));
     if let Some(old) = old_tok {
-        release_object_ref(old, store, procs, threads, sync, select, tokens);
+        let _ = release_object_ref(old, store, procs, threads, sync, select, tokens, completions);
     }
     encode_reply(&GrantProcessAdminTokenReply::default(), Vec::new())
 }
@@ -2327,6 +2591,7 @@ pub fn handle_create_job(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
     current_tid: u32,
     raw: &RawRequest,
 ) -> RawReply {
@@ -2410,7 +2675,9 @@ pub fn handle_create_job(
         && let Err(e) = ns.insert_named(store, parent_dir, leaf, job_obj, case_insensitive)
     {
         store.make_temporary(job_obj);
-        release_object_ref(job_obj, store, procs, threads, sync, select, tokens);
+        let _ = release_object_ref(
+            job_obj, store, procs, threads, sync, select, tokens, completions,
+        );
         return err_reply(e);
     }
     let handle = match alloc_handle_in_process(procs, store, cur_pid, job_obj, access, attr.attributes)
@@ -2421,11 +2688,15 @@ pub fn handle_create_job(
                 ns.unlink_named(store, job_obj);
             }
             store.make_temporary(job_obj);
-            release_object_ref(job_obj, store, procs, threads, sync, select, tokens);
+            let _ = release_object_ref(
+                job_obj, store, procs, threads, sync, select, tokens, completions,
+            );
             return err_reply(e);
         }
     };
-    release_object_ref(job_obj, store, procs, threads, sync, select, tokens);
+    let _ = release_object_ref(
+        job_obj, store, procs, threads, sync, select, tokens, completions,
+    );
     encode_reply(
         &CreateJobReply {
             handle,
@@ -2493,9 +2764,10 @@ pub fn handle_assign_job(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
     current_tid: u32,
     raw: &RawRequest,
-) -> RawReply {
+) -> (RawReply, Vec<WaitWakeup>) {
     let req: AssignJobRequest = decode_req(raw);
     let (job_idx, job_obj) = match get_job_from_handle(
         procs,
@@ -2506,7 +2778,7 @@ pub fn handle_assign_job(
         JOB_OBJECT_ASSIGN_PROCESS,
     ) {
         Ok(j) => j,
-        Err(e) => return err_reply(e),
+        Err(e) => return (err_reply(e), Vec::new()),
     };
     let pid = match get_process_from_handle(
         procs,
@@ -2517,16 +2789,26 @@ pub fn handle_assign_job(
         PROCESS_SET_QUOTA | PROCESS_TERMINATE,
     ) {
         Ok(p) => p,
-        Err(e) => return err_reply(e),
+        Err(e) => return (err_reply(e), Vec::new()),
     };
     if procs.get(pid).is_some_and(|p| p.running_threads == 0) {
-        return err_reply(STATUS_PROCESS_IS_TERMINATING);
+        return (err_reply(STATUS_PROCESS_IS_TERMINATING), Vec::new());
     }
-    if let Err(e) = add_job_process(procs, store, threads, sync, select, tokens, job_idx, job_obj, pid)
-    {
-        return err_reply(e);
+    match add_job_process(
+        procs,
+        store,
+        threads,
+        sync,
+        select,
+        tokens,
+        completions,
+        job_idx,
+        job_obj,
+        pid,
+    ) {
+        Ok(wakeups) => (encode_reply(&AssignJobReply::default(), Vec::new()), wakeups),
+        Err(e) => (err_reply(e), Vec::new()),
     }
-    encode_reply(&AssignJobReply::default(), Vec::new())
 }
 
 pub fn handle_process_in_job(
@@ -2597,13 +2879,18 @@ pub fn handle_set_job_limits(
     encode_reply(&SetJobLimitsReply::default(), Vec::new())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn handle_set_job_completion_port(
     procs: &mut ProcessTable,
-    threads: &ThreadTable,
-    store: &ObjectStore,
+    threads: &mut ThreadTable,
+    store: &mut ObjectStore,
+    sync: &mut SyncEngine,
+    select: &mut SelectEngine,
+    tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
     current_tid: u32,
     raw: &RawRequest,
-) -> RawReply {
+) -> (RawReply, Vec<WaitWakeup>) {
     let req: SetJobCompletionPortRequest = decode_req(raw);
     let (job_idx, _) = match get_job_from_handle(
         procs,
@@ -2614,31 +2901,63 @@ pub fn handle_set_job_completion_port(
         JOB_OBJECT_SET_ATTRIBUTES,
     ) {
         Ok(j) => j,
-        Err(e) => return err_reply(e),
+        Err(e) => return (err_reply(e), Vec::new()),
     };
     if req.port == 0 {
-        if let Some(j) = procs.get_job_mut(job_idx) {
-            j.completion_port = None;
+        let old_port = procs.get_job_mut(job_idx).and_then(|j| {
             j.completion_key = 0;
-        }
-        return encode_reply(&SetJobCompletionPortReply::default(), Vec::new());
+            j.completion_port.take()
+        });
+        let wakeups = if let Some(port_obj) = old_port {
+            release_object_ref(
+                port_obj, store, procs, threads, sync, select, tokens, completions,
+            )
+        } else {
+            Vec::new()
+        };
+        return (
+            encode_reply(&SetJobCompletionPortReply::default(), Vec::new()),
+            wakeups,
+        );
     }
     if procs
         .get_job(job_idx)
         .is_some_and(|j| j.completion_port.is_some())
     {
-        return err_reply(STATUS_INVALID_PARAMETER);
+        return (err_reply(STATUS_INVALID_PARAMETER), Vec::new());
     }
-    match resolve_handle(procs, threads, current_tid, req.port) {
-        Ok((obj, _)) => {
-            if store.get(obj).is_some() {
-                err_reply(STATUS_OBJECT_TYPE_MISMATCH)
-            } else {
-                err_reply(STATUS_INVALID_HANDLE)
-            }
-        }
-        Err(e) => err_reply(e),
+    let (port_obj, port_access) = match resolve_handle(procs, threads, current_tid, req.port) {
+        Ok(v) => v,
+        Err(e) => return (err_reply(e), Vec::new()),
+    };
+    let Some(hdr) = store.get(port_obj) else {
+        return (err_reply(STATUS_INVALID_HANDLE), Vec::new());
+    };
+    if !matches!(hdr.kind, ObjectKind::IoCompletion(_)) {
+        return (err_reply(STATUS_OBJECT_TYPE_MISMATCH), Vec::new());
     }
+    if (port_access & IO_COMPLETION_MODIFY_STATE) != IO_COMPLETION_MODIFY_STATE {
+        return (err_reply(STATUS_ACCESS_DENIED), Vec::new());
+    }
+    store.grab(port_obj);
+    if let Some(j) = procs.get_job_mut(job_idx) {
+        j.completion_port = Some(port_obj);
+        j.completion_key = req.key;
+    }
+    let wakeups = add_job_completion_existing_processes(
+        procs,
+        job_idx,
+        job_idx,
+        store,
+        sync,
+        select,
+        completions,
+        threads,
+    );
+    (
+        encode_reply(&SetJobCompletionPortReply::default(), Vec::new()),
+        wakeups,
+    )
 }
 
 pub fn handle_get_job_info(
@@ -2694,6 +3013,7 @@ pub fn handle_terminate_job(
     sync: &mut SyncEngine,
     select: &mut SelectEngine,
     tokens: &mut TokenStore,
+    completions: &mut CompletionEngine,
     current_tid: u32,
     raw: &RawRequest,
 ) -> (RawReply, Vec<WaitWakeup>) {
@@ -2709,8 +3029,17 @@ pub fn handle_terminate_job(
         Ok(j) => j,
         Err(e) => return (err_reply(e), Vec::new()),
     };
-    let wakeups =
-        terminate_job_internal(job_idx, req.status, procs, threads, store, sync, select, tokens);
+    let wakeups = terminate_job_internal(
+        job_idx,
+        req.status,
+        procs,
+        threads,
+        store,
+        sync,
+        select,
+        tokens,
+        completions,
+    );
     (encode_reply(&TerminateJobReply::default(), Vec::new()), wakeups)
 }
 
@@ -2882,6 +3211,7 @@ mod tests {
         sync: SyncEngine,
         select: SelectEngine,
         tokens: TokenStore,
+        completions: CompletionEngine,
         parent_pid: u32,
         parent_tid: u32,
     }
@@ -2910,6 +3240,7 @@ mod tests {
                 sync,
                 select,
                 tokens,
+                completions: CompletionEngine::new(),
                 parent_pid: pid,
                 parent_tid: tid,
             }
@@ -3023,6 +3354,7 @@ mod tests {
             &mut h.sync,
             &mut h.select,
             &mut h.tokens,
+            &mut h.completions,
             h.parent_tid,
             &raw_np,
         );
@@ -3057,6 +3389,7 @@ mod tests {
             &mut h.sync,
             &mut h.select,
             &mut h.tokens,
+            &mut h.completions,
             h.parent_tid,
             &encode_req(RequestCode::NewProcess, &np2, encode_obj_attr(0, 0, &trailing)),
         );
@@ -3086,6 +3419,7 @@ mod tests {
             &mut h.sync,
             &mut h.select,
             &mut h.tokens,
+            &mut h.completions,
             h.parent_tid,
             &cj_raw,
         );
@@ -3103,8 +3437,19 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(
-            handle_set_job_completion_port(&mut h.procs, &h.threads, &h.store, h.parent_tid, &port_zero)
-                .error(),
+            handle_set_job_completion_port(
+                &mut h.procs,
+                &mut h.threads,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.tokens,
+                &mut h.completions,
+                h.parent_tid,
+                &port_zero,
+            )
+            .0
+            .error(),
             STATUS_SUCCESS
         );
 
@@ -3119,8 +3464,19 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(
-            handle_set_job_completion_port(&mut h.procs, &h.threads, &h.store, h.parent_tid, &port_bad)
-                .error(),
+            handle_set_job_completion_port(
+                &mut h.procs,
+                &mut h.threads,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.tokens,
+                &mut h.completions,
+                h.parent_tid,
+                &port_bad,
+            )
+            .0
+            .error(),
             STATUS_INVALID_HANDLE
         );
 
@@ -3135,8 +3491,19 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(
-            handle_set_job_completion_port(&mut h.procs, &h.threads, &h.store, h.parent_tid, &port_ev)
-                .error(),
+            handle_set_job_completion_port(
+                &mut h.procs,
+                &mut h.threads,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.tokens,
+                &mut h.completions,
+                h.parent_tid,
+                &port_ev,
+            )
+            .0
+            .error(),
             STATUS_OBJECT_TYPE_MISMATCH
         );
     }
@@ -3184,6 +3551,7 @@ mod tests {
             &mut h.sync,
             &mut h.select,
             &mut h.tokens,
+            &mut h.completions,
             h.parent_tid,
             &encode_req(RequestCode::NewProcess, &np_req, encode_obj_attr(0, 0, &raw_info)),
         );
@@ -3218,6 +3586,7 @@ mod tests {
             &mut h.sync,
             &mut h.select,
             &mut h.tokens,
+            &mut h.completions,
             h.parent_tid,
             &encode_req(
                 RequestCode::NewThread,
@@ -3261,6 +3630,7 @@ mod tests {
             &mut h.sync,
             &mut h.select,
             &mut h.tokens,
+            &mut h.completions,
             child_tid,
             &encode_req(
                 RequestCode::InitProcessDone,
@@ -3421,6 +3791,7 @@ mod tests {
                 &mut h.sync,
                 &mut h.select,
                 &mut h.tokens,
+                &mut h.completions,
                 h.parent_tid,
                 &encode_req(
                     RequestCode::SetProcessInfo,
@@ -3479,6 +3850,7 @@ mod tests {
                 &mut h.sync,
                 &mut h.select,
                 &mut h.tokens,
+                &mut h.completions,
                 h.parent_tid,
                 &encode_req(
                     RequestCode::GrantProcessAdminToken,
@@ -3564,6 +3936,7 @@ mod tests {
             &mut h.sync,
             &mut h.select,
             &mut h.tokens,
+            &mut h.completions,
             h.parent_tid,
             &encode_req(
                 RequestCode::CreateJob,
@@ -3602,6 +3975,7 @@ mod tests {
                 &mut h.sync,
                 &mut h.select,
                 &mut h.tokens,
+                &mut h.completions,
                 h.parent_tid,
                 &encode_req(
                     RequestCode::AssignJob,
@@ -3613,6 +3987,7 @@ mod tests {
                     Vec::new(),
                 ),
             )
+            .0
             .error(),
             STATUS_SUCCESS
         );
@@ -3662,6 +4037,7 @@ mod tests {
                 &mut h.sync,
                 &mut h.select,
                 &mut h.tokens,
+                &mut h.completions,
                 h.parent_tid,
                 &encode_req(
                     RequestCode::TerminateJob,
@@ -3693,6 +4069,7 @@ mod tests {
             &mut h.sync,
             &mut h.select,
             &mut h.tokens,
+            &mut h.completions,
             h.parent_tid,
             &encode_req(
                 RequestCode::CreateJob,
@@ -3718,6 +4095,7 @@ mod tests {
             &mut h.sync,
             &mut h.select,
             &mut h.tokens,
+            &mut h.completions,
             h.parent_tid,
             &encode_req(
                 RequestCode::NewProcess,
@@ -3747,6 +4125,7 @@ mod tests {
             &mut h.sync,
             &mut h.select,
             &mut h.tokens,
+            &mut h.completions,
             h.parent_tid,
             &encode_req(
                 RequestCode::NewThread,
@@ -3772,6 +4151,7 @@ mod tests {
             &mut h.sync,
             &mut h.select,
             &mut h.tokens,
+            &mut h.completions,
         );
         assert!(!h.procs.get_job(job_idx).unwrap().process_list.contains(&pid1));
         assert!(h.procs.get(pid1).unwrap().job.is_none());
@@ -3788,6 +4168,7 @@ mod tests {
                 &mut h.sync,
                 &mut h.select,
                 &mut h.tokens,
+                &mut h.completions,
             );
         }
         assert!(h.procs.get(pid1).is_none());
@@ -3803,6 +4184,7 @@ mod tests {
             &mut h.sync,
             &mut h.select,
             &mut h.tokens,
+            &mut h.completions,
             h.parent_tid,
             &encode_req(
                 RequestCode::NewProcess,
@@ -3865,6 +4247,7 @@ mod tests {
             &mut h.sync,
             &mut h.select,
             &mut h.tokens,
+            &mut h.completions,
             h.parent_tid,
             &encode_req(
                 RequestCode::NewThread,
@@ -3885,6 +4268,7 @@ mod tests {
             &mut h.sync,
             &mut h.select,
             &mut h.tokens,
+            &mut h.completions,
             h.parent_tid,
             &encode_req(
                 RequestCode::TerminateJob,
@@ -3909,6 +4293,7 @@ mod tests {
             &mut h.sync,
             &mut h.select,
             &mut h.tokens,
+            &mut h.completions,
             h.parent_tid,
             &encode_req(
                 RequestCode::CreateJob,
@@ -3929,19 +4314,21 @@ mod tests {
             &mut h.sync,
             &mut h.select,
             &mut h.tokens,
+            &mut h.completions,
             job2_idx,
             job2_obj,
             pid2,
         )
         .unwrap();
         assert_eq!(h.procs.get_job(job2_idx).unwrap().total_processes, 1);
-        release_job_process(
+        let _ = release_job_process(
             &mut h.procs,
             &mut h.store,
             &mut h.threads,
             &mut h.sync,
             &mut h.select,
             &mut h.tokens,
+            &mut h.completions,
             pid2,
             true,
         );
@@ -3963,6 +4350,7 @@ mod tests {
             &mut h.sync,
             &mut h.select,
             &mut h.tokens,
+            &mut h.completions,
             h.parent_tid,
             &encode_req(
                 RequestCode::NewProcess,
@@ -4008,6 +4396,7 @@ mod tests {
             &mut h.sync,
             &mut h.select,
             &mut h.tokens,
+            &mut h.completions,
             h.parent_tid,
             &encode_req(
                 RequestCode::NewThread,
@@ -4098,6 +4487,7 @@ mod tests {
             &mut h.sync,
             &mut h.select,
             &mut h.tokens,
+            &mut h.completions,
             h.parent_tid,
             &encode_req(
                 RequestCode::NewProcess,
@@ -4120,6 +4510,7 @@ mod tests {
             &mut h.sync,
             &mut h.select,
             &mut h.tokens,
+            &mut h.completions,
             h.parent_tid,
             &encode_req(
                 RequestCode::NewThread,
@@ -4163,5 +4554,729 @@ mod tests {
             .select
             .resume_thread_state(child_tid, &h.store, &mut h.sync, 0);
         assert_eq!(prev_count, 1);
+    }
+
+    #[test]
+    fn job_completion_port_receives_new_exit_and_zero_messages() {
+        use crate::protocol::{JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS, RemoveCompletionRequest};
+        use crate::standalone::completion::{
+            IO_COMPLETION_ALL_ACCESS, IO_COMPLETION_QUERY_STATE, RemoveCompletionOutcome,
+        };
+
+        let mut h = Harness::new();
+        let (port_h, st) = h
+            .completions
+            .create_completion(
+                &mut h.store,
+                &h.ns,
+                &mut h.procs,
+                &h.threads,
+                &mut h.sync,
+                h.parent_tid,
+                IO_COMPLETION_ALL_ACCESS,
+                0,
+                &encode_obj_attr(0, 0, &[]),
+            )
+            .unwrap();
+        assert_eq!(st, STATUS_SUCCESS);
+        let port_ro_h = h
+            .procs
+            .get_mut(h.parent_pid)
+            .unwrap()
+            .handles
+            .dup_same(port_h, IO_COMPLETION_QUERY_STATE, 0, 0)
+            .unwrap()
+            .0;
+        let port_obj = h.procs.get(h.parent_pid).unwrap().handles.get(port_h).unwrap().obj;
+        h.store.grab_for_handle(port_obj);
+
+        let cj = handle_create_job(
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &h.ns,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            &mut h.completions,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::CreateJob,
+                &CreateJobRequest {
+                    access: 0x001F_003F,
+                    ..Default::default()
+                },
+                encode_obj_attr(0, 0, &[]),
+            ),
+        );
+        let jh = cj.read_u32(8);
+        let job_obj = h.procs.get(h.parent_pid).unwrap().handles.get(jh).unwrap().obj;
+        let job_idx = job_idx_from_obj(&h.store, job_obj).unwrap();
+
+        // Missing IO_COMPLETION_MODIFY_STATE -> STATUS_ACCESS_DENIED.
+        assert_eq!(
+            handle_set_job_completion_port(
+                &mut h.procs,
+                &mut h.threads,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.tokens,
+                &mut h.completions,
+                h.parent_tid,
+                &encode_req(
+                    RequestCode::SetJobCompletionPort,
+                    &SetJobCompletionPortRequest {
+                        job: jh,
+                        port: port_ro_h,
+                        key: 0x5555,
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                ),
+            )
+            .0
+            .error(),
+            STATUS_ACCESS_DENIED
+        );
+
+        // Attach real IOCP port.
+        assert_eq!(
+            handle_set_job_completion_port(
+                &mut h.procs,
+                &mut h.threads,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.tokens,
+                &mut h.completions,
+                h.parent_tid,
+                &encode_req(
+                    RequestCode::SetJobCompletionPort,
+                    &SetJobCompletionPortRequest {
+                        job: jh,
+                        port: port_h,
+                        key: 0x5555,
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                ),
+            )
+            .0
+            .error(),
+            STATUS_SUCCESS
+        );
+        // Setting a second port while one is already attached fails.
+        assert_eq!(
+            handle_set_job_completion_port(
+                &mut h.procs,
+                &mut h.threads,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.tokens,
+                &mut h.completions,
+                h.parent_tid,
+                &encode_req(
+                    RequestCode::SetJobCompletionPort,
+                    &SetJobCompletionPortRequest {
+                        job: jh,
+                        port: port_h,
+                        key: 0x9999,
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                ),
+            )
+            .0
+            .error(),
+            STATUS_INVALID_PARAMETER
+        );
+
+        // Spawn child, start its thread, then assign to job -> JOB_OBJECT_MSG_NEW_PROCESS.
+        let (_cs, ss) = create_unix_socketpair().unwrap();
+        h.procs.get_mut(h.parent_pid).unwrap().push_pending_fd(82, ss);
+        let (np, _) = handle_new_process(
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            &mut h.completions,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::NewProcess,
+                &NewProcessRequest {
+                    socket_fd: 82,
+                    access: PROCESS_ALL_ACCESS,
+                    machine: IMAGE_FILE_MACHINE_AMD64,
+                    ..Default::default()
+                },
+                encode_obj_attr(0, 0, &[]),
+            ),
+        );
+        let child_pid = np.read_u32(12);
+        let child_h = np.read_u32(16);
+        let (nt, _) = crate::standalone::thread::handle_new_thread(
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            &mut h.completions,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::NewThread,
+                &crate::protocol::NewThreadRequest {
+                    process: child_h,
+                    access: crate::standalone::thread::THREAD_ALL_ACCESS,
+                    request_fd: -1,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        let child_tid = nt.read_u32(8);
+
+        assert_eq!(
+            handle_assign_job(
+                &mut h.procs,
+                &mut h.threads,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.tokens,
+                &mut h.completions,
+                h.parent_tid,
+                &encode_req(
+                    RequestCode::AssignJob,
+                    &AssignJobRequest {
+                        job: jh,
+                        process: child_h,
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                ),
+            )
+            .0
+            .error(),
+            STATUS_SUCCESS
+        );
+
+        let pop_msg = |h: &mut Harness| -> CompletionPacket {
+            match h
+                .completions
+                .handle_remove_completion(
+                    h.parent_tid,
+                    &RemoveCompletionRequest {
+                        handle: port_h,
+                        alertable: 0,
+                        ..Default::default()
+                    },
+                    &mut h.store,
+                    &mut h.sync,
+                    &mut h.select,
+                    &mut h.procs,
+                    &mut h.threads,
+                )
+                .unwrap()
+            {
+                RemoveCompletionOutcome::Immediate(pkt) => pkt,
+                other => panic!("expected Immediate packet, got {other:?}"),
+            }
+        };
+        assert_eq!(
+            pop_msg(&mut h),
+            CompletionPacket {
+                ckey: 0x5555,
+                cvalue: child_pid as u64,
+                status: STATUS_SUCCESS,
+                information: JOB_OBJECT_MSG_NEW_PROCESS as u64,
+            }
+        );
+
+        // Exit child -> EXIT_PROCESS followed by ACTIVE_PROCESS_ZERO.
+        let _ = cleanup_exiting_thread(
+            child_tid,
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            &mut h.completions,
+        );
+        assert_eq!(
+            pop_msg(&mut h),
+            CompletionPacket {
+                ckey: 0x5555,
+                cvalue: child_pid as u64,
+                status: STATUS_SUCCESS,
+                information: JOB_OBJECT_MSG_EXIT_PROCESS as u64,
+            }
+        );
+        assert_eq!(
+            pop_msg(&mut h),
+            CompletionPacket {
+                ckey: 0x5555,
+                cvalue: 0,
+                status: STATUS_SUCCESS,
+                information: JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO as u64,
+            }
+        );
+
+        // notify_job_completion supports JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS (8).
+        let _ = notify_job_completion(
+            &h.procs,
+            job_idx,
+            JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS,
+            child_pid,
+            &h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.completions,
+            &mut h.threads,
+        );
+        assert_eq!(
+            pop_msg(&mut h),
+            CompletionPacket {
+                ckey: 0x5555,
+                cvalue: child_pid as u64,
+                status: STATUS_SUCCESS,
+                information: JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS as u64,
+            }
+        );
+
+        // Attaching a new port to a job that already has a running process emits NEW_PROCESS.
+        let cj2 = handle_create_job(
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &h.ns,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            &mut h.completions,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::CreateJob,
+                &CreateJobRequest {
+                    access: 0x001F_003F,
+                    ..Default::default()
+                },
+                encode_obj_attr(0, 0, &[]),
+            ),
+        );
+        let jh2 = cj2.read_u32(8);
+        let _ = handle_assign_job(
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            &mut h.completions,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::AssignJob,
+                &AssignJobRequest {
+                    job: jh2,
+                    process: crate::standalone::handle::PSEUDO_CURRENT_PROCESS,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        assert_eq!(
+            handle_set_job_completion_port(
+                &mut h.procs,
+                &mut h.threads,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.tokens,
+                &mut h.completions,
+                h.parent_tid,
+                &encode_req(
+                    RequestCode::SetJobCompletionPort,
+                    &SetJobCompletionPortRequest {
+                        job: jh2,
+                        port: port_h,
+                        key: 0x7777,
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                ),
+            )
+            .0
+            .error(),
+            STATUS_SUCCESS
+        );
+        assert_eq!(
+            pop_msg(&mut h),
+            CompletionPacket {
+                ckey: 0x7777,
+                cvalue: h.parent_pid as u64,
+                status: STATUS_SUCCESS,
+                information: JOB_OBJECT_MSG_NEW_PROCESS as u64,
+            }
+        );
+
+        // Clearing completion port releases the job's reference cleanly.
+        let refs_before = h.store.get(port_obj).unwrap().ref_count;
+        assert_eq!(
+            handle_set_job_completion_port(
+                &mut h.procs,
+                &mut h.threads,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.tokens,
+                &mut h.completions,
+                h.parent_tid,
+                &encode_req(
+                    RequestCode::SetJobCompletionPort,
+                    &SetJobCompletionPortRequest {
+                        job: jh2,
+                        port: 0,
+                        key: 0,
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                ),
+            )
+            .0
+            .error(),
+            STATUS_SUCCESS
+        );
+        assert_eq!(h.store.get(port_obj).unwrap().ref_count, refs_before - 1);
+    }
+
+    #[test]
+    fn destroy_process_object_detaches_job_and_posts_zero() {
+        use crate::protocol::RemoveCompletionRequest;
+        use crate::standalone::completion::{IO_COMPLETION_ALL_ACCESS, RemoveCompletionOutcome};
+
+        let mut h = Harness::new();
+        let (port_h, _) = h
+            .completions
+            .create_completion(
+                &mut h.store,
+                &h.ns,
+                &mut h.procs,
+                &h.threads,
+                &mut h.sync,
+                h.parent_tid,
+                IO_COMPLETION_ALL_ACCESS,
+                0,
+                &encode_obj_attr(0, 0, &[]),
+            )
+            .unwrap();
+        let cj = handle_create_job(
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &h.ns,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            &mut h.completions,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::CreateJob,
+                &CreateJobRequest {
+                    access: 0x001F_003F,
+                    ..Default::default()
+                },
+                encode_obj_attr(0, 0, &[]),
+            ),
+        );
+        let jh = cj.read_u32(8);
+        let job_obj = h.procs.get(h.parent_pid).unwrap().handles.get(jh).unwrap().obj;
+        let job_idx = job_idx_from_obj(&h.store, job_obj).unwrap();
+        let _ = handle_set_job_completion_port(
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            &mut h.completions,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::SetJobCompletionPort,
+                &SetJobCompletionPortRequest {
+                    job: jh,
+                    port: port_h,
+                    key: 0x1234,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+
+        let (_cs, ss) = create_unix_socketpair().unwrap();
+        h.procs.get_mut(h.parent_pid).unwrap().push_pending_fd(91, ss);
+        let (np, _) = handle_new_process(
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            &mut h.completions,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::NewProcess,
+                &NewProcessRequest {
+                    socket_fd: 91,
+                    access: PROCESS_ALL_ACCESS,
+                    machine: IMAGE_FILE_MACHINE_AMD64,
+                    jobs_size: 4,
+                    ..Default::default()
+                },
+                encode_obj_attr(0, 0, &jh.to_ne_bytes()),
+            ),
+        );
+        let info_h = np.read_u32(8);
+        let child_pid = np.read_u32(12);
+        let child_h = np.read_u32(16);
+        assert_eq!(h.procs.get_job(job_idx).unwrap().num_processes, 1);
+        assert_eq!(h.procs.get_job(job_idx).unwrap().total_processes, 1);
+
+        // Drain the NEW_PROCESS packet.
+        let _ = h
+            .completions
+            .handle_remove_completion(
+                h.parent_tid,
+                &RemoveCompletionRequest {
+                    handle: port_h,
+                    alertable: 0,
+                    ..Default::default()
+                },
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.procs,
+                &mut h.threads,
+            )
+            .unwrap();
+
+        // Close info_h and child_h directly without starting/exiting any thread so
+        // destroy_process_object runs with proc.job == Some(job_obj).
+        for ch in [info_h, child_h] {
+            let obj = h.procs.get_mut(h.parent_pid).unwrap().handles.close(ch).unwrap();
+            let _ = release_object_from_handle(
+                obj,
+                &mut h.store,
+                &mut h.procs,
+                &mut h.threads,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.tokens,
+                &mut h.completions,
+            );
+        }
+        assert!(h.procs.get(child_pid).is_none());
+        let job = h.procs.get_job(job_idx).unwrap();
+        assert_eq!(job.num_processes, 0);
+        assert_eq!(job.total_processes, 0);
+        assert!(job.process_list.is_empty());
+
+        let pkt = h
+            .completions
+            .handle_remove_completion(
+                h.parent_tid,
+                &RemoveCompletionRequest {
+                    handle: port_h,
+                    alertable: 0,
+                    ..Default::default()
+                },
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.procs,
+                &mut h.threads,
+            )
+            .unwrap();
+        assert_eq!(
+            pkt,
+            RemoveCompletionOutcome::Immediate(CompletionPacket {
+                ckey: 0x1234,
+                cvalue: 0,
+                status: STATUS_SUCCESS,
+                information: JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO as u64,
+            })
+        );
+    }
+
+    #[test]
+    fn destroy_removed_object_propagates_handle_dep_wakeups() {
+        use crate::protocol::{MAXIMUM_WAIT_OBJECTS, SelectOp, SelectOpWait, SelectOpcode};
+
+        let mut h = Harness::new();
+        // Create owner_proc with a job handle that has KILL_ON_JOB_CLOSE.
+        let (owner_pid, owner_obj) = h.procs.create_bootstrap_process(
+            &mut h.store,
+            &mut h.sync,
+            &mut h.tokens,
+            None,
+            IMAGE_FILE_MACHINE_AMD64,
+        );
+        let cj = handle_create_job(
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &h.ns,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            &mut h.completions,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::CreateJob,
+                &CreateJobRequest {
+                    access: 0x001F_003F,
+                    ..Default::default()
+                },
+                encode_obj_attr(0, 0, &[]),
+            ),
+        );
+        let jh = cj.read_u32(8);
+        let _ = handle_set_job_limits(
+            &mut h.procs,
+            &h.threads,
+            &h.store,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::SetJobLimits,
+                &SetJobLimitsRequest {
+                    handle: jh,
+                    limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+
+        // Move the sole job handle into owner_proc.
+        let job_obj = h.procs.get_mut(h.parent_pid).unwrap().handles.close(jh).unwrap();
+        let owner_jh = h
+            .procs
+            .get_mut(owner_pid)
+            .unwrap()
+            .handles
+            .alloc(job_obj, 0x001F_003F, 0)
+            .unwrap();
+        assert_ne!(owner_jh, 0);
+
+        // Spawn a running child assigned to the job and wait on child_h from parent_tid.
+        let (_cs, ss) = create_unix_socketpair().unwrap();
+        h.procs.get_mut(h.parent_pid).unwrap().push_pending_fd(92, ss);
+        let (np, _) = handle_new_process(
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            &mut h.completions,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::NewProcess,
+                &NewProcessRequest {
+                    socket_fd: 92,
+                    access: PROCESS_ALL_ACCESS,
+                    machine: IMAGE_FILE_MACHINE_AMD64,
+                    ..Default::default()
+                },
+                encode_obj_attr(0, 0, &[]),
+            ),
+        );
+        let child_pid = np.read_u32(12);
+        let child_h = np.read_u32(16);
+        let (nt, _) = crate::standalone::thread::handle_new_thread(
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            &mut h.completions,
+            h.parent_tid,
+            &encode_req(
+                RequestCode::NewThread,
+                &crate::protocol::NewThreadRequest {
+                    process: child_h,
+                    access: crate::standalone::thread::THREAD_ALL_ACCESS,
+                    request_fd: -1,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        assert_eq!(nt.error(), STATUS_SUCCESS);
+        let job_idx = job_idx_from_obj(&h.store, job_obj).unwrap();
+        let _ = add_job_process(
+            &mut h.procs,
+            &mut h.store,
+            &mut h.threads,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            &mut h.completions,
+            job_idx,
+            job_obj,
+            child_pid,
+        )
+        .unwrap();
+
+        let mut wait = SelectOpWait {
+            op: SelectOpcode::Wait as i32,
+            handles: [0; MAXIMUM_WAIT_OBJECTS],
+            __pad: 0,
+        };
+        wait.handles[0] = child_h;
+        assert_eq!(
+            h.select
+                .select_op(
+                    h.parent_pid,
+                    h.parent_tid,
+                    4242,
+                    0,
+                    crate::protocol::TIMEOUT_INFINITE,
+                    &SelectOp { wait },
+                    8,
+                    0,
+                    Default::default(),
+                    &mut h.store,
+                    &mut h.procs.get_mut(h.parent_pid).unwrap().handles,
+                    &mut h.sync,
+                    0,
+                    0,
+                )
+                .status,
+            STATUS_PENDING
+        );
+
+        // Destroying owner_obj directly invokes destroy_removed_object -> handle_deps ->
+        // release_object_from_handle(job_obj) -> KILL_ON_JOB_CLOSE -> terminates child_pid ->
+        // wakes parent_tid waiting on child_h!
+        let wakeups = release_object_ref(
+            owner_obj,
+            &mut h.store,
+            &mut h.procs,
+            &mut h.threads,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.tokens,
+            &mut h.completions,
+        );
+        assert!(
+            wakeups.iter().any(|w| w.tid == h.parent_tid && w.reply.cookie == 4242),
+            "expected wakeup for child waiter from destroy_removed_object handle_deps, got {wakeups:?}"
+        );
     }
 }

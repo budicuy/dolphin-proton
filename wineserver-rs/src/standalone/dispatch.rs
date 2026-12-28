@@ -1606,6 +1606,35 @@ fn maybe_register_dir_obj(server: &mut StandaloneServer, pid: u32, handle: u32) 
     }
 }
 
+fn alloc_and_consume_obj_handle(
+    server: &mut StandaloneServer,
+    pid: u32,
+    obj: ObjectId,
+    access: u32,
+    attributes: u32,
+) -> Result<u32, u32> {
+    let res = alloc_obj_handle_for_pid(server, pid, obj, access, attributes);
+    server.release_obj_ref_wave3b(obj);
+    res
+}
+
+fn cleanup_request_async(
+    server: &mut StandaloneServer,
+    pid: u32,
+    wait_h: u32,
+    async_obj: ObjectId,
+) {
+    if wait_h != 0
+        && let Some(closed_obj) = server
+            .procs
+            .get_mut(pid)
+            .and_then(|p| p.handles.close(wait_h).ok())
+    {
+        server.release_handle_obj(closed_obj);
+    }
+    server.release_obj_ref_wave3b(async_obj);
+}
+
 fn handle_get_handle_fd_dispatch(
     server: &mut StandaloneServer,
     tid: u32,
@@ -1617,7 +1646,8 @@ fn handle_get_handle_fd_dispatch(
         write_err(reply, STATUS_INVALID_HANDLE);
         return;
     };
-    let (obj, _access) = match resolve_handle(&server.procs, &server.threads, tid, body.handle) {
+    let (obj, handle_access) = match resolve_handle(&server.procs, &server.threads, tid, body.handle)
+    {
         Ok(v) => v,
         Err(err) => {
             write_err(reply, err);
@@ -1629,17 +1659,18 @@ fn handle_get_handle_fd_dispatch(
         return;
     };
     match server.fds.get_fd_info_for_wire(fd_id) {
-        Ok((raw_fd, fd_type, cacheable, fd_access, fd_options)) => {
+        Ok((raw_fd, fd_type, cacheable, _fd_access, fd_options)) => {
             // ONLY get_handle_fd sends an SCM_RIGHTS fd_msg (id = req.handle) before its reply!
             if let Some(msg_fd) = server.procs.get(pid).and_then(|p| p.msg_fd.as_ref()) {
                 let _ = send_server_fd_to_client(msg_fd.as_raw_fd(), body.handle, Some(raw_fd));
             }
+            // Wine C server/fd.c:3152: reply->access is the handle's granted access mask.
             encode_reply_into(
                 reply,
                 &GetHandleFdReply {
                     r#type: fd_type,
                     cacheable,
-                    access: fd_access,
+                    access: handle_access,
                     options: fd_options,
                     ..Default::default()
                 },
@@ -1696,6 +1727,7 @@ fn create_request_async(
     data: AsyncData,
     in_data: Vec<u8>,
     direct_result: bool,
+    alloc_wait: bool,
 ) -> Result<(usize, ObjectId, u32), u32> {
     let event_obj = resolve_async_event_obj(server, tid, data.event)?;
     let comp = make_async_completion_info(server, fd_id, &data)?;
@@ -1717,7 +1749,11 @@ fn create_request_async(
             .async_io
             .set_async_event(async_id, ev, &mut server.store, &mut server.sync);
     }
-    let wait_h = alloc_obj_handle_for_pid(server, pid, async_obj, SYNCHRONIZE, 0).unwrap_or(0);
+    let wait_h = if alloc_wait {
+        alloc_obj_handle_for_pid(server, pid, async_obj, SYNCHRONIZE, 0).unwrap_or(0)
+    } else {
+        0
+    };
     server.async_io.set_async_wait_handle(async_id, wait_h);
     Ok((async_id, async_obj, wait_h))
 }
@@ -1757,7 +1793,7 @@ fn handle_create_file_dispatch(
                             &mut server.fds,
                             &mut server.sync,
                         );
-                        match alloc_obj_handle_for_pid(
+                        match alloc_and_consume_obj_handle(
                             server,
                             pid,
                             dir_obj,
@@ -1774,10 +1810,7 @@ fn handle_create_file_dispatch(
                                 );
                                 reply.set_error(STATUS_SUCCESS);
                             }
-                            Err(err) => {
-                                server.release_obj_ref_wave3b(dir_obj);
-                                write_err(reply, err);
-                            }
+                            Err(err) => write_err(reply, err),
                         }
                         return;
                     }
@@ -1799,7 +1832,7 @@ fn handle_create_file_dispatch(
                         Ok((pipe_obj, wakeups)) => {
                             server.flush_wakeups(wakeups);
                             server.sync_server_fd_epoll();
-                            match alloc_obj_handle_for_pid(
+                            match alloc_and_consume_obj_handle(
                                 server,
                                 pid,
                                 pipe_obj,
@@ -1816,10 +1849,7 @@ fn handle_create_file_dispatch(
                                     );
                                     reply.set_error(STATUS_SUCCESS);
                                 }
-                                Err(err) => {
-                                    server.release_obj_ref_wave3b(pipe_obj);
-                                    write_err(reply, err);
-                                }
+                                Err(err) => write_err(reply, err),
                             }
                         }
                         Err(err) => write_err(reply, err),
@@ -1834,7 +1864,7 @@ fn handle_create_file_dispatch(
                         &mut server.sync,
                     ) {
                         Ok(sock_obj) => {
-                            match alloc_obj_handle_for_pid(
+                            match alloc_and_consume_obj_handle(
                                 server,
                                 pid,
                                 sock_obj,
@@ -1851,10 +1881,7 @@ fn handle_create_file_dispatch(
                                     );
                                     reply.set_error(STATUS_SUCCESS);
                                 }
-                                Err(err) => {
-                                    server.release_obj_ref_wave3b(sock_obj);
-                                    write_err(reply, err);
-                                }
+                                Err(err) => write_err(reply, err),
                             }
                         }
                         Err(err) => write_err(reply, err),
@@ -1880,7 +1907,7 @@ fn handle_create_file_dispatch(
                     ) {
                         Ok((con_obj, wakeups)) => {
                             server.flush_wakeups(wakeups);
-                            match alloc_obj_handle_for_pid(
+                            match alloc_and_consume_obj_handle(
                                 server,
                                 pid,
                                 con_obj,
@@ -1897,10 +1924,7 @@ fn handle_create_file_dispatch(
                                     );
                                     reply.set_error(STATUS_SUCCESS);
                                 }
-                                Err(err) => {
-                                    server.release_obj_ref_wave3b(con_obj);
-                                    write_err(reply, err);
-                                }
+                                Err(err) => write_err(reply, err),
                             }
                         }
                         Err(err) => write_err(reply, err),
@@ -1923,7 +1947,7 @@ fn handle_create_file_dispatch(
                         &mut server.sync,
                     ) {
                         Ok(dev_obj) => {
-                            match alloc_obj_handle_for_pid(
+                            match alloc_and_consume_obj_handle(
                                 server,
                                 pid,
                                 dev_obj,
@@ -1940,10 +1964,7 @@ fn handle_create_file_dispatch(
                                     );
                                     reply.set_error(STATUS_SUCCESS);
                                 }
-                                Err(err) => {
-                                    server.release_obj_ref_wave3b(dev_obj);
-                                    write_err(reply, err);
-                                }
+                                Err(err) => write_err(reply, err),
                             }
                         }
                         Err(err) => write_err(reply, err),
@@ -1967,7 +1988,7 @@ fn handle_create_file_dispatch(
                     ) {
                         Ok((df_obj, wakeups)) => {
                             server.flush_wakeups(wakeups);
-                            match alloc_obj_handle_for_pid(
+                            match alloc_and_consume_obj_handle(
                                 server,
                                 pid,
                                 df_obj,
@@ -1984,10 +2005,7 @@ fn handle_create_file_dispatch(
                                     );
                                     reply.set_error(STATUS_SUCCESS);
                                 }
-                                Err(err) => {
-                                    server.release_obj_ref_wave3b(df_obj);
-                                    write_err(reply, err);
-                                }
+                                Err(err) => write_err(reply, err),
                             }
                         }
                         Err(err) => write_err(reply, err),
@@ -2073,8 +2091,13 @@ fn handle_open_file_object_dispatch(
             ) {
                 Ok((con_obj, wakeups)) => {
                     server.flush_wakeups(wakeups);
-                    match alloc_obj_handle_for_pid(server, pid, con_obj, body.access, body.attributes)
-                    {
+                    match alloc_and_consume_obj_handle(
+                        server,
+                        pid,
+                        con_obj,
+                        body.access,
+                        body.attributes,
+                    ) {
                         Ok(handle) => {
                             encode_reply_into(
                                 reply,
@@ -2085,10 +2108,7 @@ fn handle_open_file_object_dispatch(
                             );
                             reply.set_error(STATUS_SUCCESS);
                         }
-                        Err(err) => {
-                            server.release_obj_ref_wave3b(con_obj);
-                            write_err(reply, err);
-                        }
+                        Err(err) => write_err(reply, err),
                     }
                 }
                 Err(err) => write_err(reply, err),
@@ -2128,7 +2148,7 @@ fn handle_open_file_object_dispatch(
                     Ok((pipe_obj, wakeups)) => {
                         server.flush_wakeups(wakeups);
                         server.sync_server_fd_epoll();
-                        match alloc_obj_handle_for_pid(
+                        match alloc_and_consume_obj_handle(
                             server,
                             pid,
                             pipe_obj,
@@ -2145,10 +2165,7 @@ fn handle_open_file_object_dispatch(
                                 );
                                 reply.set_error(STATUS_SUCCESS);
                             }
-                            Err(err) => {
-                                server.release_obj_ref_wave3b(pipe_obj);
-                                write_err(reply, err);
-                            }
+                            Err(err) => write_err(reply, err),
                         }
                     }
                     Err(err) => write_err(reply, err),
@@ -2163,7 +2180,7 @@ fn handle_open_file_object_dispatch(
                     &mut server.sync,
                 ) {
                     Ok(sock_obj) => {
-                        match alloc_obj_handle_for_pid(
+                        match alloc_and_consume_obj_handle(
                             server,
                             pid,
                             sock_obj,
@@ -2180,10 +2197,7 @@ fn handle_open_file_object_dispatch(
                                 );
                                 reply.set_error(STATUS_SUCCESS);
                             }
-                            Err(err) => {
-                                server.release_obj_ref_wave3b(sock_obj);
-                                write_err(reply, err);
-                            }
+                            Err(err) => write_err(reply, err),
                         }
                     }
                     Err(err) => write_err(reply, err),
@@ -2206,7 +2220,7 @@ fn handle_open_file_object_dispatch(
                     &mut server.sync,
                 ) {
                     Ok(dev_obj) => {
-                        match alloc_obj_handle_for_pid(
+                        match alloc_and_consume_obj_handle(
                             server,
                             pid,
                             dev_obj,
@@ -2223,10 +2237,7 @@ fn handle_open_file_object_dispatch(
                                 );
                                 reply.set_error(STATUS_SUCCESS);
                             }
-                            Err(err) => {
-                                server.release_obj_ref_wave3b(dev_obj);
-                                write_err(reply, err);
-                            }
+                            Err(err) => write_err(reply, err),
                         }
                     }
                     Err(err) => write_err(reply, err),
@@ -2250,7 +2261,7 @@ fn handle_open_file_object_dispatch(
                 ) {
                     Ok((df_obj, wakeups)) => {
                         server.flush_wakeups(wakeups);
-                        match alloc_obj_handle_for_pid(
+                        match alloc_and_consume_obj_handle(
                             server,
                             pid,
                             df_obj,
@@ -2267,10 +2278,7 @@ fn handle_open_file_object_dispatch(
                                 );
                                 reply.set_error(STATUS_SUCCESS);
                             }
-                            Err(err) => {
-                                server.release_obj_ref_wave3b(df_obj);
-                                write_err(reply, err);
-                            }
+                            Err(err) => write_err(reply, err),
                         }
                     }
                     Err(err) => write_err(reply, err),
@@ -2345,6 +2353,7 @@ fn handle_read_dispatch(
         body.r#async,
         Vec::new(),
         false,
+        true,
     ) {
         Ok(v) => v,
         Err(err) => {
@@ -2371,11 +2380,17 @@ fn handle_read_dispatch(
                 Ok((status, data, wakeups)) => {
                     server.flush_wakeups(wakeups);
                     server.sync_server_fd_epoll();
+                    let wait = if status == STATUS_PENDING {
+                        wait_h
+                    } else {
+                        cleanup_request_async(server, pid, wait_h, async_obj);
+                        0
+                    };
                     write_u32_reply_with_data(
                         reply,
                         status,
                         &ReadReply {
-                            wait: if status == STATUS_PENDING { wait_h } else { 0 },
+                            wait,
                             options,
                             ..Default::default()
                         },
@@ -2383,7 +2398,7 @@ fn handle_read_dispatch(
                     );
                 }
                 Err(err) => {
-                    server.release_obj_ref_wave3b(async_obj);
+                    cleanup_request_async(server, pid, wait_h, async_obj);
                     write_err(reply, err);
                 }
             }
@@ -2413,6 +2428,7 @@ fn handle_read_dispatch(
                     ..
                 }) => {
                     server.flush_wakeups(wakeups);
+                    cleanup_request_async(server, pid, wait_h, async_obj);
                     write_u32_reply_with_data(
                         reply,
                         status,
@@ -2426,6 +2442,8 @@ fn handle_read_dispatch(
                 }
                 Ok(ConsoleIoOutcome::Pending { wakeups }) => {
                     server.flush_wakeups(wakeups);
+                    // Console grabbed its own ref to async_obj.
+                    server.release_obj_ref_wave3b(async_obj);
                     encode_reply_into(
                         reply,
                         &ReadReply {
@@ -2437,7 +2455,7 @@ fn handle_read_dispatch(
                     reply.set_error(STATUS_PENDING);
                 }
                 Err(err) => {
-                    server.release_obj_ref_wave3b(async_obj);
+                    cleanup_request_async(server, pid, wait_h, async_obj);
                     write_err(reply, err);
                 }
             }
@@ -2465,6 +2483,8 @@ fn handle_read_dispatch(
             ) {
                 Ok(wakeups) => {
                     server.flush_wakeups(wakeups);
+                    // DeviceEngine grabbed its own ref to async_obj.
+                    server.release_obj_ref_wave3b(async_obj);
                     encode_reply_into(
                         reply,
                         &ReadReply {
@@ -2476,21 +2496,14 @@ fn handle_read_dispatch(
                     reply.set_error(STATUS_PENDING);
                 }
                 Err(err) => {
-                    server.release_obj_ref_wave3b(async_obj);
+                    cleanup_request_async(server, pid, wait_h, async_obj);
                     write_err(reply, err);
                 }
             }
         }
         _ => {
-            encode_reply_into(
-                reply,
-                &ReadReply {
-                    wait: wait_h,
-                    options,
-                    ..Default::default()
-                },
-            );
-            reply.set_error(STATUS_PENDING);
+            cleanup_request_async(server, pid, wait_h, async_obj);
+            write_err(reply, STATUS_NOT_SUPPORTED);
         }
     }
 }
@@ -2530,6 +2543,7 @@ fn handle_write_dispatch(
         body.r#async,
         req.data.clone(),
         false,
+        true,
     ) {
         Ok(v) => v,
         Err(err) => {
@@ -2556,10 +2570,16 @@ fn handle_write_dispatch(
                 Ok((status, written, wakeups)) => {
                     server.flush_wakeups(wakeups);
                     server.sync_server_fd_epoll();
+                    let wait = if status == STATUS_PENDING {
+                        wait_h
+                    } else {
+                        cleanup_request_async(server, pid, wait_h, async_obj);
+                        0
+                    };
                     encode_reply_into(
                         reply,
                         &WriteReply {
-                            wait: if status == STATUS_PENDING { wait_h } else { 0 },
+                            wait,
                             options,
                             size: written,
                             ..Default::default()
@@ -2568,7 +2588,7 @@ fn handle_write_dispatch(
                     reply.set_error(status);
                 }
                 Err(err) => {
-                    server.release_obj_ref_wave3b(async_obj);
+                    cleanup_request_async(server, pid, wait_h, async_obj);
                     write_err(reply, err);
                 }
             }
@@ -2598,6 +2618,7 @@ fn handle_write_dispatch(
                     ..
                 }) => {
                     server.flush_wakeups(wakeups);
+                    cleanup_request_async(server, pid, wait_h, async_obj);
                     let written = if data.len() >= 4 {
                         u32::from_ne_bytes([data[0], data[1], data[2], data[3]])
                     } else {
@@ -2616,6 +2637,7 @@ fn handle_write_dispatch(
                 }
                 Ok(ConsoleIoOutcome::Pending { wakeups }) => {
                     server.flush_wakeups(wakeups);
+                    server.release_obj_ref_wave3b(async_obj);
                     encode_reply_into(
                         reply,
                         &WriteReply {
@@ -2628,7 +2650,7 @@ fn handle_write_dispatch(
                     reply.set_error(STATUS_PENDING);
                 }
                 Err(err) => {
-                    server.release_obj_ref_wave3b(async_obj);
+                    cleanup_request_async(server, pid, wait_h, async_obj);
                     write_err(reply, err);
                 }
             }
@@ -2655,6 +2677,7 @@ fn handle_write_dispatch(
             ) {
                 Ok(wakeups) => {
                     server.flush_wakeups(wakeups);
+                    server.release_obj_ref_wave3b(async_obj);
                     encode_reply_into(
                         reply,
                         &WriteReply {
@@ -2667,22 +2690,14 @@ fn handle_write_dispatch(
                     reply.set_error(STATUS_PENDING);
                 }
                 Err(err) => {
-                    server.release_obj_ref_wave3b(async_obj);
+                    cleanup_request_async(server, pid, wait_h, async_obj);
                     write_err(reply, err);
                 }
             }
         }
         _ => {
-            encode_reply_into(
-                reply,
-                &WriteReply {
-                    wait: wait_h,
-                    options,
-                    size: 0,
-                    ..Default::default()
-                },
-            );
-            reply.set_error(STATUS_PENDING);
+            cleanup_request_async(server, pid, wait_h, async_obj);
+            write_err(reply, STATUS_NOT_SUPPORTED);
         }
     }
 }
@@ -2713,6 +2728,16 @@ fn handle_ioctl_dispatch(
             return;
         }
     };
+    // Wine C server/named_pipe.c:1286-1287: ignore output buffer copy transferred
+    // because of METHOD_NEITHER on FSCTL_PIPE_TRANSCEIVE (`iosb->in_size -= iosb->out_size`).
+    let out_size = req.reply_max_size() as usize;
+    let in_data: &[u8] = if body.code == crate::protocol::FSCTL_PIPE_TRANSCEIVE
+        && req.data.len() >= out_size
+    {
+        &req.data[..req.data.len() - out_size]
+    } else {
+        &req.data
+    };
     let (async_id, async_obj, wait_h) = match create_request_async(
         server,
         tid,
@@ -2720,8 +2745,9 @@ fn handle_ioctl_dispatch(
         fd_id,
         AsyncQueueType::Wait,
         body.r#async,
-        req.data.clone(),
+        in_data.to_vec(),
         false,
+        true,
     ) {
         Ok(v) => v,
         Err(err) => {
@@ -2736,8 +2762,8 @@ fn handle_ioctl_dispatch(
                 obj,
                 body.code,
                 Some(async_id),
-                &req.data,
-                req.reply_max_size() as usize,
+                in_data,
+                out_size,
                 tid,
                 &mut server.store,
                 &mut server.fds,
@@ -2752,11 +2778,17 @@ fn handle_ioctl_dispatch(
                 Ok((status, data, wakeups)) => {
                     server.flush_wakeups(wakeups);
                     server.sync_server_fd_epoll();
+                    let wait = if status == STATUS_PENDING {
+                        wait_h
+                    } else {
+                        cleanup_request_async(server, pid, wait_h, async_obj);
+                        0
+                    };
                     write_u32_reply_with_data(
                         reply,
                         status,
                         &IoctlReply {
-                            wait: if status == STATUS_PENDING { wait_h } else { 0 },
+                            wait,
                             options,
                             ..Default::default()
                         },
@@ -2764,7 +2796,7 @@ fn handle_ioctl_dispatch(
                     );
                 }
                 Err(err) => {
-                    server.release_obj_ref_wave3b(async_obj);
+                    cleanup_request_async(server, pid, wait_h, async_obj);
                     write_err(reply, err);
                 }
             }
@@ -2775,7 +2807,7 @@ fn handle_ioctl_dispatch(
                 sock_id,
                 body.code,
                 &req.data,
-                req.reply_max_size() as usize,
+                out_size,
                 Some(async_id),
                 &mut server.fds,
                 &mut server.async_io,
@@ -2789,11 +2821,17 @@ fn handle_ioctl_dispatch(
                 Ok((status, data, wakeups)) => {
                     server.flush_wakeups(wakeups);
                     server.sync_server_fd_epoll();
+                    let wait = if status == STATUS_PENDING {
+                        wait_h
+                    } else {
+                        cleanup_request_async(server, pid, wait_h, async_obj);
+                        0
+                    };
                     write_u32_reply_with_data(
                         reply,
                         status,
                         &IoctlReply {
-                            wait: if status == STATUS_PENDING { wait_h } else { 0 },
+                            wait,
                             options,
                             ..Default::default()
                         },
@@ -2801,7 +2839,7 @@ fn handle_ioctl_dispatch(
                     );
                 }
                 Err(err) => {
-                    server.release_obj_ref_wave3b(async_obj);
+                    cleanup_request_async(server, pid, wait_h, async_obj);
                     write_err(reply, err);
                 }
             }
@@ -2821,7 +2859,7 @@ fn handle_ioctl_dispatch(
                 obj,
                 body.code,
                 &req.data,
-                req.reply_max_size() as usize,
+                out_size,
                 con_async,
                 &mut server.store,
                 &server.fds,
@@ -2838,6 +2876,7 @@ fn handle_ioctl_dispatch(
                     ..
                 }) => {
                     server.flush_wakeups(wakeups);
+                    cleanup_request_async(server, pid, wait_h, async_obj);
                     write_u32_reply_with_data(
                         reply,
                         status,
@@ -2851,6 +2890,7 @@ fn handle_ioctl_dispatch(
                 }
                 Ok(ConsoleIoOutcome::Pending { wakeups }) => {
                     server.flush_wakeups(wakeups);
+                    server.release_obj_ref_wave3b(async_obj);
                     encode_reply_into(
                         reply,
                         &IoctlReply {
@@ -2862,7 +2902,7 @@ fn handle_ioctl_dispatch(
                     reply.set_error(STATUS_PENDING);
                 }
                 Err(err) => {
-                    server.release_obj_ref_wave3b(async_obj);
+                    cleanup_request_async(server, pid, wait_h, async_obj);
                     write_err(reply, err);
                 }
             }
@@ -2890,6 +2930,7 @@ fn handle_ioctl_dispatch(
             ) {
                 Ok(wakeups) => {
                     server.flush_wakeups(wakeups);
+                    server.release_obj_ref_wave3b(async_obj);
                     encode_reply_into(
                         reply,
                         &IoctlReply {
@@ -2901,13 +2942,13 @@ fn handle_ioctl_dispatch(
                     reply.set_error(STATUS_PENDING);
                 }
                 Err(err) => {
-                    server.release_obj_ref_wave3b(async_obj);
+                    cleanup_request_async(server, pid, wait_h, async_obj);
                     write_err(reply, err);
                 }
             }
         }
         _ => {
-            server.release_obj_ref_wave3b(async_obj);
+            cleanup_request_async(server, pid, wait_h, async_obj);
             write_err(reply, STATUS_NOT_SUPPORTED);
         }
     }
@@ -4992,9 +5033,14 @@ pub fn dispatch_request(
                 &server.threads,
             ) {
                 Ok((name_len, name_bytes)) => {
+                    let status = if name_len as usize > req.reply_max_size() as usize {
+                        STATUS_BUFFER_OVERFLOW
+                    } else {
+                        STATUS_SUCCESS
+                    };
                     write_u32_reply_with_data(
                         reply,
-                        STATUS_SUCCESS,
+                        status,
                         &GetHandleUnixNameReply {
                             name_len,
                             ..Default::default()
@@ -5016,9 +5062,12 @@ pub fn dispatch_request(
                 write_err(reply, STATUS_INVALID_HANDLE);
                 return;
             };
-            let Ok((obj, fd_id, _)) = resolve_handle_fd_id(server, tid, body.r#async.handle, 0) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
+            let (obj, fd_id, _) = match resolve_handle_fd_id(server, tid, body.r#async.handle, 0) {
+                Ok(v) => v,
+                Err(err) => {
+                    write_err(reply, err);
+                    return;
+                }
             };
             let kind = server.store.get(obj).map(|h| h.kind.clone());
             match kind {
@@ -5063,9 +5112,12 @@ pub fn dispatch_request(
         RequestCode::GetFileInfo => {
             server.stats.record_rust(code);
             let body: GetFileInfoRequest = decode_req(req);
-            let Ok((obj, fd_id, access)) = resolve_handle_fd_id(server, tid, body.handle, 0) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
+            let (obj, fd_id, access) = match resolve_handle_fd_id(server, tid, body.handle, 0) {
+                Ok(v) => v,
+                Err(err) => {
+                    write_err(reply, err);
+                    return;
+                }
             };
             let is_pipe = matches!(
                 server.store.get(obj).map(|h| &h.kind),
@@ -5100,9 +5152,12 @@ pub fn dispatch_request(
         RequestCode::GetVolumeInfo => {
             server.stats.record_rust(code);
             let body: GetVolumeInfoRequest = decode_req(req);
-            let Ok((obj, fd_id, _)) = resolve_handle_fd_id(server, tid, body.handle, 0) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
+            let (obj, fd_id, _) = match resolve_handle_fd_id(server, tid, body.handle, 0) {
+                Ok(v) => v,
+                Err(err) => {
+                    write_err(reply, err);
+                    return;
+                }
             };
             let is_console = matches!(
                 server.store.get(obj).map(|h| &h.kind),
@@ -5152,7 +5207,17 @@ pub fn dispatch_request(
                     return;
                 }
             };
-            match create_request_async(server, tid, pid, fd_id, qtype, body.r#async, Vec::new(), true) {
+            match create_request_async(
+                server,
+                tid,
+                pid,
+                fd_id,
+                qtype,
+                body.r#async,
+                Vec::new(),
+                true,
+                false,
+            ) {
                 Ok((_aid, aobj, _wh)) => {
                     server.release_obj_ref_wave3b(aobj);
                     reply.fixed.fill(0);
@@ -5288,9 +5353,12 @@ pub fn dispatch_request(
         RequestCode::CancelAsync => {
             server.stats.record_rust(code);
             let body: CancelAsyncRequest = decode_req(req);
-            let Ok((obj, fd_id, _)) = resolve_handle_fd_id(server, tid, body.handle, 0) else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
+            let (obj, fd_id, _) = match resolve_handle_fd_id(server, tid, body.handle, 0) {
+                Ok(v) => v,
+                Err(err) => {
+                    write_err(reply, err);
+                    return;
+                }
             };
             let only_tid = (body.only_thread != 0).then_some(tid);
             let (canceled, wakeups) = server.async_io.cancel_async_for_fd(
@@ -5309,7 +5377,14 @@ pub fn dispatch_request(
                 server.socks.reselect(*sock_id, &mut server.fds, &server.async_io);
             }
             server.sync_server_fd_epoll();
-            write_err(reply, if canceled { STATUS_SUCCESS } else { STATUS_INVALID_PARAMETER });
+            // Wine C server/async.c:954: if (!count && !thread) set_error(STATUS_NOT_FOUND).
+            let status = if !canceled && only_tid.is_none() {
+                crate::protocol::STATUS_NOT_FOUND
+            } else {
+                STATUS_SUCCESS
+            };
+            encode_reply_into(reply, &crate::protocol::CancelAsyncReply::default());
+            reply.set_error(status);
         }
         RequestCode::GetAsyncResult => {
             server.stats.record_rust(code);
@@ -5640,10 +5715,13 @@ pub fn dispatch_request(
             } else {
                 None
             };
-            let Ok((_obj, fd_id, _)) = resolve_handle_fd_id(server, tid, body.file, FILE_READ_DATA)
-            else {
-                write_err(reply, STATUS_INVALID_HANDLE);
-                return;
+            let (_obj, fd_id, _) = match resolve_handle_fd_id(server, tid, body.file, FILE_READ_DATA)
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    write_err(reply, err);
+                    return;
+                }
             };
             let Some(raw_fd) = server.fds.get_unix_fd(fd_id) else {
                 write_err(reply, STATUS_INVALID_HANDLE);
@@ -7217,5 +7295,476 @@ mod tests {
             reg_hc_before,
             "Registry key handle count must return to baseline after aborted child is destroyed"
         );
+    }
+
+    #[test]
+    fn special_device_open_has_exact_refcount_1_and_frees_on_close() {
+        let mut server = StandaloneServer::new_for_test();
+        let tid = server.spawn_test_thread();
+        let pid = server.threads.get(tid).unwrap().pid;
+        let mut reply = RawReply::zeroed();
+
+        // Create a custom DeviceManager + Device for DeviceFile testing.
+        let dm_req = make_req(
+            RequestCode::CreateDeviceManager,
+            &CreateDeviceManagerRequest::default(),
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &dm_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let dm_h = decode_req::<CreateDeviceManagerReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .handle;
+        let cd_req = make_req(
+            RequestCode::CreateDevice,
+            &CreateDeviceRequest {
+                manager: dm_h,
+                rootdir: 0,
+                user_ptr: 0x1234,
+                ..Default::default()
+            },
+            utf16_to_bytes(&crate::registry::ascii_to_utf16(r"\Device\Task10TestDev")),
+            0,
+        );
+        dispatch_request(&mut server, tid, &cd_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+
+        for path in [
+            r"\Device\Null",
+            r"\Device\Afd",
+            r"\Device\NamedPipe",
+            r"\Device\Task10TestDev",
+        ] {
+            // Test CreateFile path.
+            let cf = make_req(
+                RequestCode::CreateFile,
+                &CreateFileRequest {
+                    access: FILE_READ_DATA | FILE_WRITE_DATA,
+                    sharing: 7,
+                    options: 0,
+                    ..Default::default()
+                },
+                make_obj_attr(0, OBJ_CASE_INSENSITIVE, path),
+                0,
+            );
+            dispatch_request(&mut server, tid, &cf, &mut reply);
+            assert_eq!(reply.error(), STATUS_SUCCESS, "CreateFile {path}");
+            let h = decode_req::<CreateFileReply>(&RawRequest {
+                fixed: reply.fixed,
+                data: Vec::new(),
+            })
+            .handle;
+            let obj = server.procs.get(pid).unwrap().handles.get(h).unwrap().obj;
+            let hdr = server.store.get(obj).unwrap();
+            assert_eq!(hdr.handle_count, 1, "CreateFile {path} handle_count");
+            if path == r"\Device\Task10TestDev" {
+                // DeviceFile holds 1 handle ref + 1 queued IRP_MJ_CREATE ref (no creator leak -> not 3!).
+                assert_eq!(hdr.ref_count, 2, "CreateFile {path} ref_count (handle + IRP_MJ_CREATE)");
+            } else {
+                assert_eq!(hdr.ref_count, 1, "CreateFile {path} ref_count (no creator leak)");
+            }
+            let ch = make_req(
+                RequestCode::CloseHandle,
+                &CloseHandleRequest { handle: h, ..Default::default() },
+                Vec::new(),
+                0,
+            );
+            dispatch_request(&mut server, tid, &ch, &mut reply);
+            assert_eq!(reply.error(), STATUS_SUCCESS);
+            if path != r"\Device\Task10TestDev" {
+                assert!(server.store.get(obj).is_none(), "CreateFile {path} object must be freed on close");
+            }
+
+            // Test OpenFileObject path.
+            let of = make_req(
+                RequestCode::OpenFileObject,
+                &OpenFileObjectRequest {
+                    access: FILE_READ_DATA | FILE_WRITE_DATA,
+                    attributes: OBJ_CASE_INSENSITIVE,
+                    sharing: 7,
+                    options: 0,
+                    ..Default::default()
+                },
+                utf16_to_bytes(&crate::registry::ascii_to_utf16(path)),
+                0,
+            );
+            dispatch_request(&mut server, tid, &of, &mut reply);
+            assert_eq!(reply.error(), STATUS_SUCCESS, "OpenFileObject {path}");
+            let h2 = decode_req::<OpenFileObjectReply>(&RawRequest {
+                fixed: reply.fixed,
+                data: Vec::new(),
+            })
+            .handle;
+            let obj2 = server.procs.get(pid).unwrap().handles.get(h2).unwrap().obj;
+            let hdr2 = server.store.get(obj2).unwrap();
+            assert_eq!(hdr2.handle_count, 1, "OpenFileObject {path} handle_count");
+            if path == r"\Device\Task10TestDev" {
+                assert_eq!(hdr2.ref_count, 2, "OpenFileObject {path} ref_count (handle + IRP_MJ_CREATE)");
+            } else {
+                assert_eq!(hdr2.ref_count, 1, "OpenFileObject {path} ref_count (no creator leak)");
+            }
+            let ch2 = make_req(
+                RequestCode::CloseHandle,
+                &CloseHandleRequest { handle: h2, ..Default::default() },
+                Vec::new(),
+                0,
+            );
+            dispatch_request(&mut server, tid, &ch2, &mut reply);
+            assert_eq!(reply.error(), STATUS_SUCCESS);
+            if path != r"\Device\Task10TestDev" {
+                assert!(server.store.get(obj2).is_none(), "OpenFileObject {path} object must be freed on close");
+            }
+        }
+
+        let close_dm = make_req(
+            RequestCode::CloseHandle,
+            &CloseHandleRequest { handle: dm_h, ..Default::default() },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &close_dm, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+    }
+
+    #[test]
+    fn fix_round_1_wire_contracts_and_no_async_wait_handle_leaks() {
+        let mut server = StandaloneServer::new_for_test();
+        let tid = server.spawn_test_thread();
+        let pid = server.threads.get(tid).unwrap().pid;
+        let mut reply = RawReply::zeroed();
+
+        // 1. Open \Device\Null (rw) and dup with restricted FILE_READ_DATA access.
+        let cf = make_req(
+            RequestCode::CreateFile,
+            &CreateFileRequest {
+                access: FILE_READ_DATA | FILE_WRITE_DATA,
+                sharing: 7,
+                options: 0,
+                ..Default::default()
+            },
+            make_obj_attr(0, OBJ_CASE_INSENSITIVE, r"\Device\Null"),
+            0,
+        );
+        dispatch_request(&mut server, tid, &cf, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let null_rw = decode_req::<CreateFileReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .handle;
+
+        let dup = make_req(
+            RequestCode::DupHandle,
+            &DupHandleRequest {
+                src_process: crate::standalone::handle::PSEUDO_CURRENT_PROCESS,
+                src_handle: null_rw,
+                dst_process: crate::standalone::handle::PSEUDO_CURRENT_PROCESS,
+                access: FILE_READ_DATA,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &dup, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let null_ro = decode_req::<DupHandleReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .handle;
+
+        // GetHandleFd must report the duplicated handle's access (FILE_READ_DATA), not fd's rw access.
+        let gfd = make_req(
+            RequestCode::GetHandleFd,
+            &GetHandleFdRequest { handle: null_ro, ..Default::default() },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &gfd, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let gfd_reply = decode_req::<GetHandleFdReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        });
+        assert_eq!(gfd_reply.access, FILE_READ_DATA);
+
+        // 2. GetHandleUnixName with tiny buffer returns STATUS_BUFFER_OVERFLOW and preserves name_len.
+        let gun = make_req(
+            RequestCode::GetHandleUnixName,
+            &GetHandleUnixNameRequest { handle: null_rw, ..Default::default() },
+            Vec::new(),
+            1,
+        );
+        dispatch_request(&mut server, tid, &gun, &mut reply);
+        assert_eq!(reply.error(), STATUS_BUFFER_OVERFLOW);
+        let gun_reply = decode_req::<GetHandleUnixNameReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        });
+        assert_eq!(gun_reply.name_len, b"/dev/null".len() as u32);
+
+        // 3. RegisterAsync / Read / Write / Ioctl on unsupported UnixDevice (\Device\Null)
+        // must not leak wait_h handles or hang returning STATUS_PENDING.
+        let hc_before = server.procs.get(pid).unwrap().handle_count();
+        let reg = make_req(
+            RequestCode::RegisterAsync,
+            &RegisterAsyncRequest {
+                r#type: 0,
+                r#async: AsyncData { handle: null_rw, ..Default::default() },
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &reg, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        assert_eq!(
+            server.procs.get(pid).unwrap().handle_count(),
+            hc_before,
+            "RegisterAsync must not allocate/leak a wait handle"
+        );
+
+        let rd = make_req(
+            RequestCode::Read,
+            &ReadRequest {
+                r#async: AsyncData { handle: null_rw, ..Default::default() },
+                ..Default::default()
+            },
+            Vec::new(),
+            16,
+        );
+        dispatch_request(&mut server, tid, &rd, &mut reply);
+        assert_eq!(reply.error(), STATUS_NOT_SUPPORTED);
+        assert_eq!(server.procs.get(pid).unwrap().handle_count(), hc_before);
+
+        let wr = make_req(
+            RequestCode::Write,
+            &WriteRequest {
+                r#async: AsyncData { handle: null_rw, ..Default::default() },
+                ..Default::default()
+            },
+            b"abc".to_vec(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &wr, &mut reply);
+        assert_eq!(reply.error(), STATUS_NOT_SUPPORTED);
+        assert_eq!(server.procs.get(pid).unwrap().handle_count(), hc_before);
+
+        let ioctl = make_req(
+            RequestCode::Ioctl,
+            &IoctlRequest {
+                code: 0x0009_0000,
+                r#async: AsyncData { handle: null_rw, ..Default::default() },
+                ..Default::default()
+            },
+            Vec::new(),
+            16,
+        );
+        dispatch_request(&mut server, tid, &ioctl, &mut reply);
+        assert_eq!(reply.error(), STATUS_NOT_SUPPORTED);
+        assert_eq!(server.procs.get(pid).unwrap().handle_count(), hc_before);
+
+        // 4. CancelAsync nothing semantics + exact error propagation on non-FD (Event) handle.
+        let ca_none = make_req(
+            RequestCode::CancelAsync,
+            &CancelAsyncRequest {
+                handle: null_rw,
+                only_thread: 0,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &ca_none, &mut reply);
+        assert_eq!(reply.error(), crate::protocol::STATUS_NOT_FOUND);
+
+        let ca_thr = make_req(
+            RequestCode::CancelAsync,
+            &CancelAsyncRequest {
+                handle: null_rw,
+                only_thread: 1,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &ca_thr, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+
+        let ev_req = make_req(
+            RequestCode::CreateEvent,
+            &CreateEventRequest {
+                access: 0x001F_0003,
+                manual_reset: 1,
+                initial_state: 0,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &ev_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let ev_h = decode_req::<CreateEventReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .handle;
+        for req in [
+            make_req(
+                RequestCode::Flush,
+                &FlushRequest {
+                    r#async: AsyncData { handle: ev_h, ..Default::default() },
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+            make_req(
+                RequestCode::GetFileInfo,
+                &GetFileInfoRequest { handle: ev_h, info_class: 1, ..Default::default() },
+                Vec::new(),
+                64,
+            ),
+            make_req(
+                RequestCode::GetVolumeInfo,
+                &GetVolumeInfoRequest { handle: ev_h, info_class: 1, ..Default::default() },
+                Vec::new(),
+                64,
+            ),
+            make_req(
+                RequestCode::CancelAsync,
+                &CancelAsyncRequest { handle: ev_h, ..Default::default() },
+                Vec::new(),
+                0,
+            ),
+        ] {
+            dispatch_request(&mut server, tid, &req, &mut reply);
+            assert_eq!(
+                reply.error(),
+                STATUS_OBJECT_TYPE_MISMATCH,
+                "expected exact STATUS_OBJECT_TYPE_MISMATCH for {:?}",
+                req.req_code()
+            );
+        }
+
+        // 5. FSCTL_PIPE_TRANSCEIVE trims trailing METHOD_NEITHER output-buffer padding.
+        let np_srv_req = make_req(
+            RequestCode::CreateNamedPipe,
+            &CreateNamedPipeRequest {
+                access: FILE_READ_DATA | FILE_WRITE_DATA,
+                sharing: 3, // FILE_SHARE_READ | FILE_SHARE_WRITE
+                disposition: crate::protocol::FILE_OPEN_IF as u32,
+                maxinstances: 1,
+                outsize: 64,
+                insize: 64,
+                flags: 0x3, // NAMED_PIPE_MESSAGE_STREAM_READ | NAMED_PIPE_MESSAGE_STREAM_WRITE
+                ..Default::default()
+            },
+            make_obj_attr(0, OBJ_CASE_INSENSITIVE, r"\Device\NamedPipe\TxTrimTest"),
+            0,
+        );
+        dispatch_request(&mut server, tid, &np_srv_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let np_srv = decode_req::<CreateNamedPipeReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .handle;
+        // Start async listen on server end.
+        let listen_req = make_req(
+            RequestCode::Ioctl,
+            &IoctlRequest {
+                code: crate::protocol::FSCTL_PIPE_LISTEN,
+                r#async: AsyncData { handle: np_srv, ..Default::default() },
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &listen_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_PENDING);
+        let listen_wait = decode_req::<IoctlReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .wait;
+
+        let np_cli_req = make_req(
+            RequestCode::CreateFile,
+            &CreateFileRequest {
+                access: FILE_READ_DATA | FILE_WRITE_DATA,
+                sharing: 7,
+                ..Default::default()
+            },
+            make_obj_attr(0, OBJ_CASE_INSENSITIVE, r"\Device\NamedPipe\TxTrimTest"),
+            0,
+        );
+        dispatch_request(&mut server, tid, &np_cli_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let np_cli = decode_req::<CreateFileReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .handle;
+        let set_mode = make_req(
+            RequestCode::SetNamedPipeInfo,
+            &SetNamedPipeInfoRequest {
+                handle: np_cli,
+                flags: 0x2, // NAMED_PIPE_MESSAGE_STREAM_READ
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &set_mode, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+
+        // Send FSCTL_PIPE_TRANSCEIVE with 4B payload + 8B output padding (reply_max = 8).
+        let mut tx_data = b"PING".to_vec();
+        tx_data.extend_from_slice(&[0xEEu8; 8]);
+        let tx_req = make_req(
+            RequestCode::Ioctl,
+            &IoctlRequest {
+                code: crate::protocol::FSCTL_PIPE_TRANSCEIVE,
+                r#async: AsyncData { handle: np_cli, ..Default::default() },
+                ..Default::default()
+            },
+            tx_data,
+            8,
+        );
+        dispatch_request(&mut server, tid, &tx_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_PENDING);
+        let tx_wait = decode_req::<IoctlReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .wait;
+
+        // Server reads the queued message — must be exactly b"PING" (padding trimmed!).
+        let srv_rd = make_req(
+            RequestCode::Read,
+            &ReadRequest {
+                r#async: AsyncData { handle: np_srv, ..Default::default() },
+                ..Default::default()
+            },
+            Vec::new(),
+            32,
+        );
+        dispatch_request(&mut server, tid, &srv_rd, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        assert_eq!(reply.data, b"PING");
+
+        for h in [tx_wait, listen_wait, np_cli, np_srv, ev_h, null_ro, null_rw] {
+            let close = make_req(
+                RequestCode::CloseHandle,
+                &CloseHandleRequest { handle: h, ..Default::default() },
+                Vec::new(),
+                0,
+            );
+            dispatch_request(&mut server, tid, &close, &mut reply);
+        }
     }
 }

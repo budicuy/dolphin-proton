@@ -18,6 +18,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::protocol::{
     OpcodeStats, RawReply, RawRequest, RequestCode, SERVER_PROTOCOL_VERSION, STATUS_SUCCESS,
@@ -33,12 +34,13 @@ use crate::standalone::process::{
 };
 use crate::standalone::select::{SelectEngine, WaitWakeup, clock_monotonic_ns};
 use crate::standalone::sync::SyncEngine;
-use crate::standalone::thread::{ThreadTable, cleanup_exiting_thread};
+use crate::standalone::thread::{ThreadState, ThreadTable, cleanup_exiting_thread};
 use crate::standalone::token::TokenStore;
-use crate::wire::{create_pipe_cloexec, send_fd_msg, set_nonblocking, write_all_fd};
+use crate::wire::{create_pipe_cloexec, send_fd_msg, set_nonblocking};
 
 pub const EPOLL_GEN_MASK: u32 = 0x00FF_FFFF;
 const MAX_VARARG_SIZE: usize = 64 * 1024 * 1024;
+const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[repr(u8)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -287,11 +289,61 @@ fn read_raw_request_into(fd: RawFd, dst: &mut RawRequest) -> io::Result<ReadRequ
     }
 }
 
+fn write_all_fd_timeout(fd: RawFd, buf: &[u8], timeout: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    let mut written = 0usize;
+    while written < buf.len() {
+        let ret = unsafe {
+            libc::write(
+                fd,
+                buf[written..].as_ptr() as *const libc::c_void,
+                buf.len() - written,
+            )
+        };
+        if ret > 0 {
+            written += ret as usize;
+            continue;
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EAGAIN) => {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for POLLOUT",
+                    ));
+                };
+                let timeout_ms = rem.as_millis().min(i32::MAX as u128) as i32;
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let pr = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                if pr == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for POLLOUT",
+                    ));
+                }
+                if pr < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            _ => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 fn write_raw_reply_best_effort(fd: RawFd, reply: &RawReply) {
-    let _ = write_all_fd(fd, &reply.fixed);
+    if write_all_fd_timeout(fd, &reply.fixed, IPC_WRITE_TIMEOUT).is_err() {
+        return;
+    }
     let data_len = reply.reply_size() as usize;
     if data_len > 0 && data_len <= reply.data.len() {
-        let _ = write_all_fd(fd, &reply.data[..data_len]);
+        let _ = write_all_fd_timeout(fd, &reply.data[..data_len], IPC_WRITE_TIMEOUT);
     }
 }
 
@@ -488,9 +540,6 @@ impl StandaloneServer {
         if let Some(p) = self.procs.get_mut(pid) {
             p.start_time = current_nt_time();
         }
-        self.procs.process_order.push(pid);
-        self.procs.running_process_count += 1;
-        self.procs.non_system_process_count += 1;
         let _ = (proc_obj, thr_obj);
         tid
     }
@@ -714,7 +763,7 @@ impl StandaloneServer {
                     bytes.len(),
                 );
             }
-            let _ = write_all_fd(wait_fd, &bytes);
+            let _ = write_all_fd_timeout(wait_fd, &bytes, IPC_WRITE_TIMEOUT);
         }
     }
 
@@ -817,6 +866,15 @@ impl StandaloneServer {
             );
             if expired.callback != 0
                 && let Some(tid) = expired.thread_tid
+                && let Some(thr_obj) = expired.thread_obj
+                && matches!(
+                    self.store.get(thr_obj).map(|h| &h.kind),
+                    Some(ObjectKind::Thread(t)) if *t == tid
+                )
+                && self
+                    .threads
+                    .get(tid)
+                    .is_some_and(|t| t.state != ThreadState::Terminated)
             {
                 let call = crate::protocol::ApcCall {
                     user: crate::protocol::UserApc {
@@ -926,9 +984,6 @@ impl StandaloneServer {
                 p.parent_id = parent_pid;
                 p.start_time = current_nt_time();
             }
-            self.procs.process_order.push(pid);
-            self.procs.running_process_count += 1;
-            self.procs.non_system_process_count += 1;
             let Ok((tid, _thr_obj)) = self.threads.create_bootstrap_thread(
                 &mut self.procs,
                 &mut self.store,
@@ -1230,5 +1285,137 @@ mod tests {
 
         assert!(!server.is_tag_current(stale_tag));
         assert!(server.is_tag_current(fresh_tag));
+    }
+
+    #[test]
+    fn process_counts_not_double_counted_on_bootstrap_and_eof() {
+        let mut server = StandaloneServer::new_for_test();
+        server.had_client = true;
+        let tid = server.spawn_test_thread();
+        assert_eq!(server.procs.process_order.len(), 1);
+        assert_eq!(server.procs.running_process_count, 1);
+        assert_eq!(server.procs.non_system_process_count, 1);
+
+        server.handle_thread_eof(tid);
+        assert!(server.procs.process_order.is_empty());
+        assert_eq!(server.procs.running_process_count, 0);
+        assert_eq!(server.procs.non_system_process_count, 0);
+        assert!(server.should_exit);
+
+        // Exercise accept_clients() over a real Unix domain socket too.
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("sock");
+        let (listener, _ino) = bind_standalone_socket(&sock_path).unwrap();
+        let mut live = StandaloneServer::new_for_test();
+        live.listener = Some(listener);
+        let client = unsafe {
+            let raw = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(raw >= 0);
+            let cpath = CString::new(sock_path.as_os_str().as_bytes()).unwrap();
+            let mut addr: libc::sockaddr_un = std::mem::zeroed();
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            let bytes = cpath.as_bytes_with_nul();
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                addr.sun_path.as_mut_ptr() as *mut u8,
+                bytes.len(),
+            );
+            let slen = (std::mem::size_of::<libc::sa_family_t>() + bytes.len()) as libc::socklen_t;
+            assert_eq!(
+                libc::connect(raw, &addr as *const libc::sockaddr_un as *const libc::sockaddr, slen),
+                0
+            );
+            OwnedFd::from_raw_fd(raw)
+        };
+        live.accept_clients();
+        assert_eq!(live.procs.process_order.len(), 1);
+        assert_eq!(live.procs.running_process_count, 1);
+        assert_eq!(live.procs.non_system_process_count, 1);
+        let accepted_tid = *live.thread_epoll_slots.keys().next().unwrap();
+        drop(client);
+        live.handle_thread_eof(accepted_tid);
+        assert!(live.procs.process_order.is_empty());
+        assert_eq!(live.procs.running_process_count, 0);
+        assert_eq!(live.procs.non_system_process_count, 0);
+        assert!(live.should_exit);
+    }
+
+    #[test]
+    fn write_all_fd_timeout_returns_timed_out_when_pipe_full() {
+        let (_r, w) = create_pipe_cloexec().unwrap();
+        set_nonblocking(w.as_raw_fd(), true).unwrap();
+        let chunk = [0xABu8; 4096];
+        loop {
+            let ret = unsafe {
+                libc::write(w.as_raw_fd(), chunk.as_ptr().cast::<libc::c_void>(), chunk.len())
+            };
+            if ret < 0 {
+                assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EAGAIN));
+                break;
+            }
+        }
+        let err = write_all_fd_timeout(w.as_raw_fd(), &[1, 2, 3, 4], Duration::from_millis(20))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn timer_apc_skipped_when_arming_thread_terminated() {
+        let mut server = StandaloneServer::new_for_test();
+        let tid1 = server.spawn_test_thread();
+        let pid = server.threads.get(tid1).unwrap().pid;
+        let (tid2, _thr2_obj) = server
+            .threads
+            .create_bootstrap_thread(
+                &mut server.procs,
+                &mut server.store,
+                &mut server.sync,
+                pid,
+                None,
+                false,
+                false,
+                false,
+            )
+            .unwrap();
+        let thr1_obj = server.threads.get(tid1).unwrap().obj;
+
+        let tmr_obj = {
+            let proc = server.procs.processes.get_mut(&pid).unwrap();
+            server
+                .sync
+                .create_timer(&mut server.store, &server.ns, &mut proc.handles, 0x001F_0003, true, &[])
+                .unwrap()
+        };
+        let now_mono = clock_monotonic_ns();
+        let out = {
+            let proc = server.procs.get(pid).unwrap();
+            server
+                .sync
+                .set_timer(
+                    &server.store,
+                    &proc.handles,
+                    tmr_obj.handle,
+                    -100,
+                    0,
+                    0x1234_5678,
+                    0xDEAD_BEEF,
+                    tid1,
+                    Some(thr1_obj),
+                    now_mono.div_euclid(100),
+                    current_nt_time(),
+                )
+                .unwrap()
+        };
+        server.schedule_timer(out.obj, out.deadline_mono);
+
+        // Terminate thread 1 while thread 2 keeps the process and timer handle alive.
+        server.handle_thread_eof(tid1);
+        assert!(server.threads.get(tid1).is_some_and(|t| t.state == ThreadState::Terminated)
+            || server.threads.get(tid1).is_none());
+
+        server.process_timers(now_mono + 10_000_000);
+        // Verify thread 2 still alive and no APC was delivered to terminated tid1.
+        assert!(server.threads.get(tid2).is_some());
+        assert!(server.select.pending_wait(tid1).is_none());
     }
 }

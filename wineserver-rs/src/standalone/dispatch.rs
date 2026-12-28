@@ -6,7 +6,7 @@ use crate::protocol::{
     CreateEventRequest, CreateKeyReply, CreateKeyRequest, CreateKeyedEventReply,
     CreateKeyedEventRequest, CreateMutexReply, CreateMutexRequest, CreateSemaphoreReply,
     CreateSemaphoreRequest, CreateSymlinkReply, CreateSymlinkRequest, CreateTimerReply,
-    CreateTimerRequest, DELETE_KEY_REQ_HKEY_OFF, DELETE_KEY_VALUE_REQ_HKEY_OFF,
+    CreateTimerRequest, DELETE, DELETE_KEY_REQ_HKEY_OFF, DELETE_KEY_VALUE_REQ_HKEY_OFF,
     DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DUPLICATE_SAME_ATTRIBUTES, DeleteKeyRequest,
     DeleteKeyValueRequest, DupHandleReply, DupHandleRequest, ENUM_KEY_REQ_HKEY_OFF,
     ENUM_KEY_VALUE_REQ_HKEY_OFF, EVENT_OP_PULSE, EVENT_OP_RESET, EVENT_OP_SET, EnumKeyRequest,
@@ -17,27 +17,28 @@ use crate::protocol::{
     GetObjectInfoReply, GetObjectInfoRequest, GetObjectNameReply, GetObjectNameRequest,
     GetObjectTypeRequest, GetObjectTypesReply, GetSecurityObjectReply, GetSecurityObjectRequest,
     GetSystemHandlesReply, GetTimerInfoReply, GetTimerInfoRequest, HANDLE_FLAG_INHERIT,
-    IMAGE_FILE_MACHINE_I386, OBJ_CASE_INSENSITIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_OPENLINK,
-    OBJ_PERMANENT, OPEN_TOKEN_THREAD, OpenDirectoryReply, OpenDirectoryRequest, OpenEventReply,
-    OpenEventRequest, OpenKeyReply, OpenKeyRequest, OpenKeyedEventReply, OpenKeyedEventRequest,
-    OpenMutexReply, OpenMutexRequest, OpenSemaphoreReply, OpenSemaphoreRequest, OpenSymlinkReply,
+    IMAGE_FILE_MACHINE_I386, KEY_ENUMERATE_SUB_KEYS, KEY_NOTIFY, KEY_QUERY_VALUE, KEY_SET_VALUE,
+    KEY_WRITE, OBJ_CASE_INSENSITIVE, OBJ_INHERIT, OBJ_OPENIF, OBJ_OPENLINK, OBJ_PERMANENT,
+    OPEN_TOKEN_THREAD, OpenDirectoryReply, OpenDirectoryRequest, OpenEventReply, OpenEventRequest,
+    OpenKeyReply, OpenKeyRequest, OpenKeyedEventReply, OpenKeyedEventRequest, OpenMutexReply,
+    OpenMutexRequest, OpenSemaphoreReply, OpenSemaphoreRequest, OpenSymlinkReply,
     OpenSymlinkRequest, OpenTimerReply, OpenTimerRequest, OpenTokenRequest,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryEventReply,
-    QueryEventRequest, QueryMutexReply, QueryMutexRequest, QuerySemaphoreReply,
-    QuerySemaphoreRequest, QuerySymlinkReply, QuerySymlinkRequest, QueueApcReply, QueueApcRequest,
-    RawReply, RawRequest, ReleaseMutexReply, ReleaseMutexRequest, ReleaseSemaphoreReply,
-    ReleaseSemaphoreRequest, RenameKeyRequest, RequestCode, STATUS_ACCESS_DENIED,
-    STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_HANDLE,
-    STATUS_INVALID_PARAMETER, STATUS_MORE_ENTRIES, STATUS_NOT_IMPLEMENTED,
-    STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_EXISTS, STATUS_OBJECT_NAME_INVALID,
-    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_OBJECT_TYPE_MISMATCH,
-    STATUS_PROCESS_IS_TERMINATING, STATUS_SUCCESS, SaveRegistryRequest, SelectOp, SelectReply,
-    SelectRequest, SetHandleInfoReply, SetHandleInfoRequest, SetKeyValueRequest,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryEventReply, QueryEventRequest, QueryMutexReply,
+    QueryMutexRequest, QuerySemaphoreReply, QuerySemaphoreRequest, QuerySymlinkReply,
+    QuerySymlinkRequest, QueueApcReply, QueueApcRequest, READ_CONTROL, RawReply, RawRequest,
+    ReleaseMutexReply, ReleaseMutexRequest, ReleaseSemaphoreReply, ReleaseSemaphoreRequest,
+    RenameKeyRequest, RequestCode, STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW,
+    STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_MORE_ENTRIES,
+    STATUS_NOT_IMPLEMENTED, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_EXISTS,
+    STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+    STATUS_OBJECT_TYPE_MISMATCH, STATUS_PENDING, STATUS_PREDEFINED_HANDLE,
+    STATUS_PROCESS_IS_TERMINATING, STATUS_SUCCESS, SYNCHRONIZE, SaveRegistryRequest, SelectOp,
+    SelectReply, SelectRequest, SetHandleInfoReply, SetHandleInfoRequest, SetKeyValueRequest,
     SetObjectPermanenceRequest, SetRegistryNotificationRequest, SetSecurityObjectRequest,
     SetTimerReply, SetTimerRequest, UnloadRegistryRequest, decode_req, encode_reply_into,
     parse_object_attributes,
 };
-use crate::registry::{KeyId, bytes_to_utf16, utf16_to_bytes};
+use crate::registry::{KEY_PREDEF, KeyId, bytes_to_utf16, utf16_to_bytes};
 use crate::standalone::StandaloneServer;
 use crate::standalone::encode_obj_token;
 use crate::standalone::handle::{
@@ -59,9 +60,13 @@ const PROCESS_DUP_HANDLE: u32 = 0x0040;
 const STATUS_NOT_SAME_OBJECT: u32 = 0xC000_01AC;
 const DIRECTORY_QUERY: u32 = 0x0001;
 const SYMBOLIC_LINK_QUERY: u32 = 0x0001;
+const SACL_SECURITY_INFORMATION: u32 = 0x0000_0008;
+const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
 const BACKSLASH: u16 = b'\\' as u16;
 const HANDLE_INFO_WIRE_SIZE: usize = 32;
-const OBJECT_TYPE_INFO_HEADER_SIZE: usize = 32;
+// 11 u32 fields: name_len, index, obj_count, handle_count, obj_max, handle_max,
+// valid_access, and GenericMap { read, write, exec, all }.
+const OBJECT_TYPE_INFO_HEADER_SIZE: usize = 44;
 const DIRECTORY_ENTRY_HEADER_SIZE: usize = 8;
 
 #[inline]
@@ -130,13 +135,18 @@ fn resolve_key_handle(
     server: &StandaloneServer,
     tid: u32,
     hkey: u32,
+    required_access: u32,
 ) -> Result<KeyId, u32> {
-    let (obj, _access) = resolve_handle(&server.procs, &server.threads, tid, hkey)?;
+    let (obj, access) = resolve_handle(&server.procs, &server.threads, tid, hkey)?;
     let hdr = server.store.get(obj).ok_or(STATUS_INVALID_HANDLE)?;
-    match hdr.kind {
-        ObjectKind::Key(kid) => Ok(kid),
-        _ => Err(STATUS_OBJECT_TYPE_MISMATCH),
+    let kid = match hdr.kind {
+        ObjectKind::Key(kid) => kid,
+        _ => return Err(STATUS_OBJECT_TYPE_MISMATCH),
+    };
+    if required_access != 0 && (access & required_access) != required_access {
+        return Err(STATUS_ACCESS_DENIED);
     }
+    Ok(kid)
 }
 
 fn alloc_key_handle_for_pid(
@@ -692,18 +702,22 @@ fn handle_compare_objects(server: &StandaloneServer, tid: u32, req: &RawRequest,
 
 fn handle_set_object_permanence(server: &mut StandaloneServer, tid: u32, req: &RawRequest, reply: &mut RawReply) {
     let body: SetObjectPermanenceRequest = decode_req(req);
-    let (obj, _access) = match resolve_handle(&server.procs, &server.threads, tid, body.handle) {
+    let (obj, access) = match resolve_handle(&server.procs, &server.threads, tid, body.handle) {
         Ok(v) => v,
         Err(err) => {
             write_err(reply, err);
             return;
         }
     };
+    let want_permanent = body.permanent != 0;
+    if !want_permanent && (access & DELETE) == 0 {
+        write_err(reply, STATUS_ACCESS_DENIED);
+        return;
+    }
     let Some(was_permanent) = server.store.get(obj).map(|h| h.permanent) else {
         write_err(reply, STATUS_INVALID_HANDLE);
         return;
     };
-    let want_permanent = body.permanent != 0;
     if want_permanent && !was_permanent {
         server.store.grab(obj);
         server.store.make_permanent(obj);
@@ -724,13 +738,21 @@ fn handle_set_object_permanence(server: &mut StandaloneServer, tid: u32, req: &R
 
 fn handle_get_security_object(server: &StandaloneServer, tid: u32, req: &RawRequest, reply: &mut RawReply) {
     let body: GetSecurityObjectRequest = decode_req(req);
-    let (obj, _access) = match resolve_handle(&server.procs, &server.threads, tid, body.handle) {
+    let (obj, access) = match resolve_handle(&server.procs, &server.threads, tid, body.handle) {
         Ok(v) => v,
         Err(err) => {
             write_err(reply, err);
             return;
         }
     };
+    let mut required = READ_CONTROL;
+    if (body.security_info & SACL_SECURITY_INFORMATION) != 0 {
+        required |= ACCESS_SYSTEM_SECURITY;
+    }
+    if (access & required) != required {
+        write_err(reply, STATUS_ACCESS_DENIED);
+        return;
+    }
     let Some(hdr) = server.store.get(obj) else {
         write_err(reply, STATUS_INVALID_HANDLE);
         return;
@@ -1402,7 +1424,7 @@ fn handle_get_apc_result(server: &mut StandaloneServer, tid: u32, req: &RawReque
 
 fn handle_registry_flush_key(server: &mut StandaloneServer, tid: u32, req: &RawRequest, reply: &mut RawReply) {
     let body: FlushKeyRequest = decode_req(req);
-    let kid = match resolve_key_handle(server, tid, body.hkey) {
+    let kid = match resolve_key_handle(server, tid, body.hkey, 0) {
         Ok(k) => k,
         Err(err) => {
             write_err(reply, err);
@@ -2798,7 +2820,7 @@ pub fn dispatch_request(
                 }
             };
             let parent_key = if attr.rootdir != 0 {
-                match resolve_key_handle(server, tid, attr.rootdir) {
+                match resolve_key_handle(server, tid, attr.rootdir, 0) {
                     Ok(k) => Some(k),
                     Err(err) => {
                         write_err(reply, err);
@@ -2848,7 +2870,7 @@ pub fn dispatch_request(
                 return;
             };
             let parent_key = if body.parent != 0 {
-                match resolve_key_handle(server, tid, body.parent) {
+                match resolve_key_handle(server, tid, body.parent, 0) {
                     Ok(k) => Some(k),
                     Err(err) => {
                         write_err(reply, err);
@@ -2866,6 +2888,11 @@ pub fn dispatch_request(
             {
                 Ok(key_id) => match alloc_key_handle_for_pid(server, pid, key_id, body.access, body.attributes) {
                     Ok(hkey) => {
+                        let status = if (server.registry.node(key_id).flags & KEY_PREDEF) != 0 {
+                            STATUS_PREDEFINED_HANDLE
+                        } else {
+                            STATUS_SUCCESS
+                        };
                         encode_reply_into(
                             reply,
                             &OpenKeyReply {
@@ -2873,7 +2900,7 @@ pub fn dispatch_request(
                                 ..Default::default()
                             },
                         );
-                        reply.set_error(STATUS_SUCCESS);
+                        reply.set_error(status);
                     }
                     Err(err) => write_err(reply, err),
                 },
@@ -2884,7 +2911,7 @@ pub fn dispatch_request(
             server.stats.record_rust(code);
             let _body: DeleteKeyRequest = decode_req(req);
             let hkey = req.read_u32(DELETE_KEY_REQ_HKEY_OFF);
-            let kid = match resolve_key_handle(server, tid, hkey) {
+            let kid = match resolve_key_handle(server, tid, hkey, DELETE) {
                 Ok(k) => k,
                 Err(err) => {
                     write_err(reply, err);
@@ -2924,7 +2951,8 @@ pub fn dispatch_request(
             server.stats.record_rust(code);
             let body: EnumKeyRequest = decode_req(req);
             let hkey = req.read_u32(ENUM_KEY_REQ_HKEY_OFF);
-            match resolve_key_handle(server, tid, hkey) {
+            let required = if body.index == -1 { 0 } else { KEY_ENUMERATE_SUB_KEYS };
+            match resolve_key_handle(server, tid, hkey, required) {
                 Ok(kid) => assign_reply(
                     reply,
                     server
@@ -2942,7 +2970,7 @@ pub fn dispatch_request(
                 write_err(reply, STATUS_INVALID_PARAMETER);
                 return;
             }
-            let kid = match resolve_key_handle(server, tid, body.hkey) {
+            let kid = match resolve_key_handle(server, tid, body.hkey, KEY_SET_VALUE) {
                 Ok(k) => k,
                 Err(err) => {
                     write_err(reply, err);
@@ -2965,7 +2993,7 @@ pub fn dispatch_request(
         RequestCode::GetKeyValue => {
             server.stats.record_rust(code);
             let body: GetKeyValueRequest = decode_req(req);
-            match resolve_key_handle(server, tid, body.hkey) {
+            match resolve_key_handle(server, tid, body.hkey, KEY_QUERY_VALUE) {
                 Ok(kid) => {
                     let name = bytes_to_utf16(&req.data);
                     assign_reply(
@@ -2982,7 +3010,7 @@ pub fn dispatch_request(
             server.stats.record_rust(code);
             let body: EnumKeyValueRequest = decode_req(req);
             let hkey = req.read_u32(ENUM_KEY_VALUE_REQ_HKEY_OFF);
-            match resolve_key_handle(server, tid, hkey) {
+            match resolve_key_handle(server, tid, hkey, KEY_QUERY_VALUE) {
                 Ok(kid) => assign_reply(
                     reply,
                     server.registry.enum_value_core(
@@ -2999,7 +3027,7 @@ pub fn dispatch_request(
             server.stats.record_rust(code);
             let _body: DeleteKeyValueRequest = decode_req(req);
             let hkey = req.read_u32(DELETE_KEY_VALUE_REQ_HKEY_OFF);
-            let kid = match resolve_key_handle(server, tid, hkey) {
+            let kid = match resolve_key_handle(server, tid, hkey, KEY_SET_VALUE) {
                 Ok(k) => k,
                 Err(err) => {
                     write_err(reply, err);
@@ -3023,7 +3051,7 @@ pub fn dispatch_request(
                 return;
             };
             let parent_key = if body.parent != 0 {
-                match resolve_key_handle(server, tid, body.parent) {
+                match resolve_key_handle(server, tid, body.parent, 0) {
                     Ok(k) => Some(k),
                     Err(err) => {
                         write_err(reply, err);
@@ -3047,7 +3075,7 @@ pub fn dispatch_request(
         RequestCode::SaveRegistry => {
             server.stats.record_rust(code);
             let body: SaveRegistryRequest = decode_req(req);
-            match resolve_key_handle(server, tid, body.hkey) {
+            match resolve_key_handle(server, tid, body.hkey, 0) {
                 Ok(kid) => assign_reply(
                     reply,
                     server
@@ -3064,14 +3092,14 @@ pub fn dispatch_request(
                 write_err(reply, STATUS_INVALID_HANDLE);
                 return;
             };
-            let kid = match resolve_key_handle(server, tid, body.hkey) {
+            let kid = match resolve_key_handle(server, tid, body.hkey, KEY_NOTIFY) {
                 Ok(k) => k,
                 Err(err) => {
                     write_err(reply, err);
                     return;
                 }
             };
-            let (ev_obj, _access) = match resolve_handle(&server.procs, &server.threads, tid, body.event) {
+            let (ev_obj, ev_access) = match resolve_handle(&server.procs, &server.threads, tid, body.event) {
                 Ok(v) => v,
                 Err(err) => {
                     write_err(reply, err);
@@ -3085,6 +3113,10 @@ pub fn dispatch_request(
                 write_err(reply, STATUS_OBJECT_TYPE_MISMATCH);
                 return;
             }
+            if (ev_access & SYNCHRONIZE) == 0 {
+                write_err(reply, STATUS_ACCESS_DENIED);
+                return;
+            }
             match server.registry.set_notify_core(
                 kid,
                 pid as u64,
@@ -3092,14 +3124,17 @@ pub fn dispatch_request(
                 body.subtree != 0,
                 body.filter,
             ) {
-                Ok(()) => write_err(reply, STATUS_SUCCESS),
+                Ok(()) => {
+                    server.sync.reset_event_object(&server.store, ev_obj);
+                    write_err(reply, STATUS_PENDING);
+                }
                 Err(err) => write_err(reply, err),
             }
         }
         RequestCode::RenameKey => {
             server.stats.record_rust(code);
             let body: RenameKeyRequest = decode_req(req);
-            let kid = match resolve_key_handle(server, tid, body.hkey) {
+            let kid = match resolve_key_handle(server, tid, body.hkey, KEY_WRITE) {
                 Ok(k) => k,
                 Err(err) => {
                     write_err(reply, err);
@@ -3458,5 +3493,438 @@ mod tests {
         assert_eq!(handled, 115, "expected 115 Wave 3A handled opcodes");
         assert_eq!(not_implemented, 197, "expected 197 deferred/DEAD opcodes");
         assert_eq!(server.stats.total_rust_handled(), 115);
+    }
+
+    fn make_req<T: Copy>(code: RequestCode, body: &T, data: Vec<u8>, reply_max: u32) -> RawRequest {
+        let mut req = RawRequest::zeroed();
+        let sz = core::mem::size_of::<T>();
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (body as *const T).cast::<u8>(),
+                req.fixed.as_mut_ptr(),
+                sz,
+            );
+        }
+        req.write_i32(0, code as i32);
+        req.write_u32(4, data.len() as u32);
+        req.write_u32(8, reply_max);
+        req.data = data;
+        req
+    }
+
+    fn make_obj_attr(rootdir: u32, attributes: u32, name: &str) -> Vec<u8> {
+        let name_b = utf16_to_bytes(&crate::registry::ascii_to_utf16(name));
+        let mut out = Vec::with_capacity(16 + name_b.len());
+        out.extend_from_slice(&rootdir.to_ne_bytes());
+        out.extend_from_slice(&attributes.to_ne_bytes());
+        out.extend_from_slice(&0u32.to_ne_bytes());
+        out.extend_from_slice(&(name_b.len() as u32).to_ne_bytes());
+        out.extend_from_slice(&name_b);
+        out
+    }
+
+    #[test]
+    fn object_type_info_header_is_44_bytes_and_checks_buffer_size() {
+        assert_eq!(OBJECT_TYPE_INFO_HEADER_SIZE, 44);
+        let mut server = StandaloneServer::new_for_test();
+        let tid = server.spawn_test_thread();
+        let mut reply = RawReply::zeroed();
+
+        let ev_req = make_req(
+            RequestCode::CreateEvent,
+            &CreateEventRequest {
+                access: 0x001F_0003,
+                manual_reset: 1,
+                initial_state: 0,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &ev_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let ev_handle = decode_req::<CreateEventReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .handle;
+
+        let ev_exact = 44 + "Event".len() * 2;
+        let t_short = make_req(
+            RequestCode::GetObjectType,
+            &GetObjectTypeRequest {
+                handle: ev_handle,
+                ..Default::default()
+            },
+            Vec::new(),
+            (ev_exact - 1) as u32,
+        );
+        dispatch_request(&mut server, tid, &t_short, &mut reply);
+        assert_eq!(reply.error(), STATUS_BUFFER_OVERFLOW);
+
+        let t_exact = make_req(
+            RequestCode::GetObjectType,
+            &GetObjectTypeRequest {
+                handle: ev_handle,
+                ..Default::default()
+            },
+            Vec::new(),
+            ev_exact as u32,
+        );
+        dispatch_request(&mut server, tid, &t_exact, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        assert_eq!(reply.data.len(), ev_exact);
+
+        let all_exact: usize = server
+            .store
+            .all_types()
+            .iter()
+            .map(|ti| 44 + (((ti.type_id.name().len() * 2) + 3) & !3))
+            .sum();
+        let ts_short = make_req(
+            RequestCode::GetObjectTypes,
+            &crate::protocol::GetObjectTypesRequest::default(),
+            Vec::new(),
+            (all_exact - 1) as u32,
+        );
+        dispatch_request(&mut server, tid, &ts_short, &mut reply);
+        assert_eq!(reply.error(), STATUS_BUFFER_OVERFLOW);
+
+        let ts_exact = make_req(
+            RequestCode::GetObjectTypes,
+            &crate::protocol::GetObjectTypesRequest::default(),
+            Vec::new(),
+            all_exact as u32,
+        );
+        dispatch_request(&mut server, tid, &ts_exact, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        assert_eq!(reply.data.len(), all_exact);
+    }
+
+    #[test]
+    fn registry_access_checks_notify_pending_reset_and_predef_open() {
+        let mut server = StandaloneServer::new_for_test();
+        let tid = server.spawn_test_thread();
+        let mut reply = RawReply::zeroed();
+
+        // Create key with KEY_ALL_ACCESS.
+        let ck = make_req(
+            RequestCode::CreateKey,
+            &CreateKeyRequest {
+                access: crate::protocol::KEY_ALL_ACCESS,
+                options: 0,
+                ..Default::default()
+            },
+            make_obj_attr(0, OBJ_CASE_INSENSITIVE, r"\REGISTRY\Machine\TestT8"),
+            0,
+        );
+        dispatch_request(&mut server, tid, &ck, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let hkey_all = decode_req::<CreateKeyReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .hkey;
+
+        // Create initially signaled manual-reset event.
+        let ev_req = make_req(
+            RequestCode::CreateEvent,
+            &CreateEventRequest {
+                access: 0x001F_0003,
+                manual_reset: 1,
+                initial_state: 1,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &ev_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let ev_all = decode_req::<CreateEventReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .handle;
+
+        // Arm registry notification -> resets event and returns STATUS_PENDING.
+        let sn = make_req(
+            RequestCode::SetRegistryNotification,
+            &SetRegistryNotificationRequest {
+                hkey: hkey_all,
+                event: ev_all,
+                subtree: 0,
+                filter: crate::protocol::REG_NOTIFY_CHANGE_LAST_SET,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &sn, &mut reply);
+        assert_eq!(reply.error(), STATUS_PENDING);
+
+        let qe = make_req(
+            RequestCode::QueryEvent,
+            &QueryEventRequest {
+                handle: ev_all,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &qe, &mut reply);
+        assert_eq!(
+            decode_req::<QueryEventReply>(&RawRequest {
+                fixed: reply.fixed,
+                data: Vec::new(),
+            })
+            .state,
+            0
+        );
+
+        // Mutating key signals event again.
+        let val_name = utf16_to_bytes(&crate::registry::ascii_to_utf16("Foo"));
+        let mut sv_data = val_name.clone();
+        sv_data.extend_from_slice(&42u32.to_le_bytes());
+        let sv = make_req(
+            RequestCode::SetKeyValue,
+            &SetKeyValueRequest {
+                hkey: hkey_all,
+                r#type: crate::protocol::REG_DWORD as i32,
+                namelen: val_name.len() as u32,
+                ..Default::default()
+            },
+            sv_data.clone(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &sv, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        dispatch_request(&mut server, tid, &qe, &mut reply);
+        assert_eq!(
+            decode_req::<QueryEventReply>(&RawRequest {
+                fixed: reply.fixed,
+                data: Vec::new(),
+            })
+            .state,
+            1
+        );
+
+        // Open key with KEY_QUERY_VALUE only and verify access enforcement.
+        let ok_ro = make_req(
+            RequestCode::OpenKey,
+            &OpenKeyRequest {
+                parent: 0,
+                access: KEY_QUERY_VALUE,
+                attributes: OBJ_CASE_INSENSITIVE,
+                ..Default::default()
+            },
+            utf16_to_bytes(&crate::registry::ascii_to_utf16(r"\REGISTRY\Machine\TestT8")),
+            0,
+        );
+        dispatch_request(&mut server, tid, &ok_ro, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let hkey_ro = decode_req::<OpenKeyReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .hkey;
+
+        let sv_ro = make_req(
+            RequestCode::SetKeyValue,
+            &SetKeyValueRequest {
+                hkey: hkey_ro,
+                r#type: crate::protocol::REG_DWORD as i32,
+                namelen: val_name.len() as u32,
+                ..Default::default()
+            },
+            sv_data,
+            0,
+        );
+        dispatch_request(&mut server, tid, &sv_ro, &mut reply);
+        assert_eq!(reply.error(), STATUS_ACCESS_DENIED);
+
+        let dv_ro = make_req(
+            RequestCode::DeleteKeyValue,
+            &DeleteKeyValueRequest {
+                hkey: hkey_ro,
+                ..Default::default()
+            },
+            val_name.clone(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &dv_ro, &mut reply);
+        assert_eq!(reply.error(), STATUS_ACCESS_DENIED);
+
+        let dk_ro = make_req(
+            RequestCode::DeleteKey,
+            &DeleteKeyRequest {
+                hkey: hkey_ro,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &dk_ro, &mut reply);
+        assert_eq!(reply.error(), STATUS_ACCESS_DENIED);
+
+        let rk_ro = make_req(
+            RequestCode::RenameKey,
+            &RenameKeyRequest {
+                hkey: hkey_ro,
+                ..Default::default()
+            },
+            utf16_to_bytes(&crate::registry::ascii_to_utf16("Renamed")),
+            0,
+        );
+        dispatch_request(&mut server, tid, &rk_ro, &mut reply);
+        assert_eq!(reply.error(), STATUS_ACCESS_DENIED);
+
+        let ek_sub = make_req(
+            RequestCode::EnumKey,
+            &EnumKeyRequest {
+                hkey: hkey_ro,
+                index: 0,
+                info_class: 0,
+                ..Default::default()
+            },
+            Vec::new(),
+            64,
+        );
+        dispatch_request(&mut server, tid, &ek_sub, &mut reply);
+        assert_eq!(reply.error(), STATUS_ACCESS_DENIED);
+
+        let ek_self = make_req(
+            RequestCode::EnumKey,
+            &EnumKeyRequest {
+                hkey: hkey_ro,
+                index: -1,
+                info_class: crate::protocol::KEY_BASIC_INFO,
+                ..Default::default()
+            },
+            Vec::new(),
+            128,
+        );
+        dispatch_request(&mut server, tid, &ek_self, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+
+        let gv_ro = make_req(
+            RequestCode::GetKeyValue,
+            &GetKeyValueRequest {
+                hkey: hkey_ro,
+                ..Default::default()
+            },
+            val_name,
+            64,
+        );
+        dispatch_request(&mut server, tid, &gv_ro, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+
+        let sn_ro = make_req(
+            RequestCode::SetRegistryNotification,
+            &SetRegistryNotificationRequest {
+                hkey: hkey_ro,
+                event: ev_all,
+                subtree: 0,
+                filter: crate::protocol::REG_NOTIFY_CHANGE_LAST_SET,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &sn_ro, &mut reply);
+        assert_eq!(reply.error(), STATUS_ACCESS_DENIED);
+
+        // Event lacking SYNCHRONIZE must fail SetRegistryNotification.
+        let ev_nosync_req = make_req(
+            RequestCode::DupHandle,
+            &DupHandleRequest {
+                src_process: crate::standalone::handle::PSEUDO_CURRENT_PROCESS,
+                src_handle: ev_all,
+                dst_process: crate::standalone::handle::PSEUDO_CURRENT_PROCESS,
+                access: 0x0002,
+                attributes: 0,
+                options: 0,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &ev_nosync_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let ev_nosync = decode_req::<DupHandleReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .handle;
+        let sn_ev_denied = make_req(
+            RequestCode::SetRegistryNotification,
+            &SetRegistryNotificationRequest {
+                hkey: hkey_all,
+                event: ev_nosync,
+                subtree: 0,
+                filter: crate::protocol::REG_NOTIFY_CHANGE_LAST_SET,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &sn_ev_denied, &mut reply);
+        assert_eq!(reply.error(), STATUS_ACCESS_DENIED);
+
+        // set_object_permanence(0) requires DELETE; get_security_object requires READ_CONTROL / ACCESS_SYSTEM_SECURITY.
+        let perm_denied = make_req(
+            RequestCode::SetObjectPermanence,
+            &SetObjectPermanenceRequest {
+                handle: ev_nosync,
+                permanent: 0,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &perm_denied, &mut reply);
+        assert_eq!(reply.error(), STATUS_ACCESS_DENIED);
+
+        let sec_denied = make_req(
+            RequestCode::GetSecurityObject,
+            &GetSecurityObjectRequest {
+                handle: ev_nosync,
+                security_info: 0x0000_0004,
+                ..Default::default()
+            },
+            Vec::new(),
+            64,
+        );
+        dispatch_request(&mut server, tid, &sec_denied, &mut reply);
+        assert_eq!(reply.error(), STATUS_ACCESS_DENIED);
+
+        let sacl_denied = make_req(
+            RequestCode::GetSecurityObject,
+            &GetSecurityObjectRequest {
+                handle: ev_all,
+                security_info: SACL_SECURITY_INFORMATION,
+                ..Default::default()
+            },
+            Vec::new(),
+            64,
+        );
+        dispatch_request(&mut server, tid, &sacl_denied, &mut reply);
+        assert_eq!(reply.error(), STATUS_ACCESS_DENIED);
+
+        // Predefined key flag causes OpenKey to return STATUS_PREDEFINED_HANDLE.
+        let kid = resolve_key_handle(&server, tid, hkey_all, 0).unwrap();
+        server.registry.set_key_flag_raw(kid, KEY_PREDEF);
+        let ok_predef = make_req(
+            RequestCode::OpenKey,
+            &OpenKeyRequest {
+                parent: 0,
+                access: KEY_QUERY_VALUE,
+                attributes: OBJ_CASE_INSENSITIVE,
+                ..Default::default()
+            },
+            utf16_to_bytes(&crate::registry::ascii_to_utf16(r"\REGISTRY\Machine\TestT8")),
+            0,
+        );
+        dispatch_request(&mut server, tid, &ok_predef, &mut reply);
+        assert_eq!(reply.error(), STATUS_PREDEFINED_HANDLE);
     }
 }

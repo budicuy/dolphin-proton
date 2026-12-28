@@ -1289,6 +1289,25 @@ impl SyncEngine {
         })
     }
 
+    /// Resets a standalone `Event` object across all sync tiers (used when arming
+    /// `set_registry_notification`, matching Wine C `server/registry.c:2584`).
+    pub fn reset_event_object(&mut self, store: &ObjectStore, obj: ObjectId) -> bool {
+        let Some(hdr) = store.get(obj) else {
+            return false;
+        };
+        let ObjectKind::Event(idx) = hdr.kind else {
+            return false;
+        };
+        let Some(ev) = self.events.get_mut(idx) else {
+            return false;
+        };
+        ev.signaled = false;
+        if let Some(ref h) = ev.inproc {
+            Self::reset_inproc_inner(self.fsync.as_ref(), h);
+        }
+        true
+    }
+
     fn open_existing_from_create(
         store: &mut ObjectStore,
         handles: &mut HandleTable,

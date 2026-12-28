@@ -49,11 +49,14 @@ use crate::server_dir::SERVER_SOCKET_NAME;
 use crate::standalone::async_io::AsyncEngine;
 use crate::standalone::atom::AtomTables;
 use crate::standalone::change::{ChangeEngine, ChangeEpollOp};
+use crate::standalone::class::ClassEngine;
+use crate::standalone::clipboard::{ClipboardEngine, ClipboardPostMsg};
 use crate::standalone::completion::CompletionEngine;
 use crate::standalone::console::ConsoleEngine;
 use crate::standalone::d3dkmt::D3dkmtEngine;
 use crate::standalone::device::DeviceEngine;
 use crate::standalone::fd::{FdCore, FdEpollOp, FdId, FdOwner};
+use crate::standalone::hook::{HookCountUpdate, HookEngine, WinEventPost};
 use crate::standalone::mapping::{MappingEngine, SessionShm, UserSharedData, load_intl_mapping};
 use crate::standalone::named_pipe::NamedPipeEngine;
 use crate::standalone::namespace::Namespace;
@@ -62,6 +65,7 @@ use crate::standalone::process::{
     ProcessTable, StartupState, current_nt_time, drain_process_msg_fds, native_machine_for_prefix,
     read_parent_pid_from_proc, set_process_startup_state,
 };
+use crate::standalone::queue::{QueueEngine, QueueEpollOp};
 use crate::standalone::select::{SelectEngine, WaitWakeup, clock_monotonic_ns};
 use crate::standalone::sock::SocketEngine;
 use crate::standalone::sync::SyncEngine;
@@ -70,6 +74,9 @@ use crate::standalone::thread::{
     release_object_from_handle, release_object_ref,
 };
 use crate::standalone::token::TokenStore;
+use crate::standalone::user::UserHandleTable;
+use crate::standalone::window::{DestroyedWindow, PaintCountDelta, WindowEngine};
+use crate::standalone::winstation::{DesktopId, WinStaEngine, WinStaId};
 use crate::wire::{create_pipe_cloexec, send_fd_msg, set_nonblocking};
 
 pub const EPOLL_GEN_MASK: u32 = 0x00FF_FFFF;
@@ -85,6 +92,7 @@ pub enum EpollKind {
     ClientMsgFd = 3,
     ThreadReqFd = 4,
     ServerFd = 5,
+    QueueFd = 6,
 }
 
 #[inline]
@@ -408,6 +416,7 @@ pub struct StandaloneServer {
     proc_epoll_slots: HashMap<u32, u32>,
     thread_epoll_slots: HashMap<u32, u32>,
     server_fd_slots: HashMap<u32, u32>,
+    queue_fd_slots: HashMap<RawFd, u32>,
     pub registry: Registry,
     pub store: ObjectStore,
     pub ns: Namespace,
@@ -429,6 +438,13 @@ pub struct StandaloneServer {
     pub consoles: ConsoleEngine,
     pub d3dkmt: D3dkmtEngine,
     pub changes: ChangeEngine,
+    pub user_handles: UserHandleTable,
+    pub winstas: WinStaEngine,
+    pub classes: ClassEngine,
+    pub windows: WindowEngine,
+    pub hooks: HookEngine,
+    pub clipboards: ClipboardEngine,
+    pub queues: QueueEngine,
     pub null_device_obj: Option<ObjectId>,
     pub mailslot_device_obj: Option<ObjectId>,
     pub afd_device_obj: Option<ObjectId>,
@@ -481,6 +497,7 @@ impl StandaloneServer {
             proc_epoll_slots: HashMap::new(),
             thread_epoll_slots: HashMap::new(),
             server_fd_slots: HashMap::new(),
+            queue_fd_slots: HashMap::new(),
             registry,
             store,
             ns,
@@ -502,6 +519,13 @@ impl StandaloneServer {
             consoles: ConsoleEngine::new(),
             d3dkmt: D3dkmtEngine::new(),
             changes: ChangeEngine::new(),
+            user_handles: UserHandleTable::new(),
+            winstas: WinStaEngine::new(),
+            classes: ClassEngine::new(),
+            windows: WindowEngine::new(),
+            hooks: HookEngine::new(),
+            clipboards: ClipboardEngine::new(),
+            queues: QueueEngine::new(),
             null_device_obj: None,
             mailslot_device_obj: None,
             afd_device_obj: None,
@@ -588,6 +612,7 @@ impl StandaloneServer {
             proc_epoll_slots: HashMap::new(),
             thread_epoll_slots: HashMap::new(),
             server_fd_slots: HashMap::new(),
+            queue_fd_slots: HashMap::new(),
             registry,
             store,
             ns,
@@ -609,6 +634,13 @@ impl StandaloneServer {
             consoles: ConsoleEngine::new(),
             d3dkmt: D3dkmtEngine::new(),
             changes: ChangeEngine::new(),
+            user_handles: UserHandleTable::new(),
+            winstas: WinStaEngine::new(),
+            classes: ClassEngine::new(),
+            windows: WindowEngine::new(),
+            hooks: HookEngine::new(),
+            clipboards: ClipboardEngine::new(),
+            queues: QueueEngine::new(),
             null_device_obj: None,
             mailslot_device_obj: None,
             afd_device_obj: None,
@@ -907,6 +939,187 @@ impl StandaloneServer {
         drop(self.changes.drain_closed_fds());
     }
 
+    /// Applies queued `QueueEngine` epoll ops on `EpollKind::QueueFd` using
+    /// `EPOLLIN | EPOLLONESHOT` strictly **before** dropping closed `OwnedFd`s.
+    pub fn sync_queue_fd_epoll(&mut self) {
+        let epoll_raw = self.epoll_fd.as_raw_fd();
+        let ev_mask = (libc::EPOLLIN | libc::EPOLLONESHOT) as u32;
+        for op in self.queues.drain_epoll_ops() {
+            match op {
+                QueueEpollOp::Add { tid, fd } => {
+                    if let Some(&slot) = self.queue_fd_slots.get(&fd) {
+                        self.epoll_slots[slot as usize].target_id = tid;
+                        let tag = encode_epoll_tag(
+                            EpollKind::QueueFd as u8,
+                            self.epoll_slots[slot as usize].generation,
+                            slot,
+                        );
+                        let _ = epoll_ctl_mod(epoll_raw, fd, ev_mask, tag);
+                    } else {
+                        let slot = self.alloc_epoll_slot(EpollKind::QueueFd, tid);
+                        let tag = encode_epoll_tag(
+                            EpollKind::QueueFd as u8,
+                            self.epoll_slots[slot as usize].generation,
+                            slot,
+                        );
+                        if epoll_ctl_add(epoll_raw, fd, ev_mask, tag).is_ok() {
+                            self.queue_fd_slots.insert(fd, slot);
+                        } else {
+                            self.release_epoll_slot(slot);
+                        }
+                    }
+                }
+                QueueEpollOp::Mod { tid, fd } => {
+                    if let Some(&slot) = self.queue_fd_slots.get(&fd) {
+                        self.epoll_slots[slot as usize].target_id = tid;
+                        let tag = encode_epoll_tag(
+                            EpollKind::QueueFd as u8,
+                            self.epoll_slots[slot as usize].generation,
+                            slot,
+                        );
+                        let _ = epoll_ctl_mod(epoll_raw, fd, ev_mask, tag);
+                    }
+                }
+                QueueEpollOp::Del { fd } => {
+                    if let Some(slot) = self.queue_fd_slots.remove(&fd) {
+                        epoll_ctl_del(epoll_raw, fd);
+                        self.release_epoll_slot(slot);
+                    }
+                }
+            }
+        }
+        // Safe to drop closed OwnedFds only after EPOLL_CTL_DEL completed above.
+        drop(self.queues.drain_pending_close_fds());
+    }
+
+    pub fn apply_paint_deltas(&mut self, deltas: &[PaintCountDelta]) {
+        if deltas.is_empty() {
+            return;
+        }
+        let wakeups =
+            self.queues
+                .apply_paint_count_deltas(deltas, &self.store, &mut self.sync, &mut self.select);
+        self.flush_wakeups(wakeups);
+    }
+
+    pub fn apply_hook_updates(&mut self, updates: &[HookCountUpdate]) {
+        if updates.is_empty() {
+            return;
+        }
+        self.queues.apply_hook_count_updates(updates, &self.winstas);
+    }
+
+    pub fn apply_win_events(&mut self, current_tid: u32, posts: &[WinEventPost]) {
+        if posts.is_empty() {
+            return;
+        }
+        let mut wakeups = Vec::new();
+        for post in posts {
+            wakeups.extend(self.queues.post_win_event(
+                current_tid,
+                post,
+                &self.user_handles,
+                &self.store,
+                &mut self.sync,
+                &mut self.select,
+            ));
+        }
+        self.flush_wakeups(wakeups);
+    }
+
+    pub fn apply_clipboard_posts(&mut self, posts: &[ClipboardPostMsg]) {
+        if posts.is_empty() {
+            return;
+        }
+        let mut wakeups = Vec::new();
+        for m in posts {
+            if m.is_send_notify {
+                wakeups.extend(self.queues.send_notify_message(
+                    m.window,
+                    m.msg,
+                    m.wparam,
+                    m.lparam,
+                    &self.windows,
+                    &self.store,
+                    &mut self.sync,
+                    &mut self.select,
+                ));
+            } else {
+                wakeups.extend(self.queues.post_message(
+                    m.window,
+                    m.msg,
+                    m.wparam,
+                    m.lparam,
+                    &self.windows,
+                    &self.store,
+                    &mut self.sync,
+                    &mut self.select,
+                ));
+            }
+        }
+        self.flush_wakeups(wakeups);
+    }
+
+    pub fn apply_destroyed_windows(&mut self, destroyed: &[DestroyedWindow]) {
+        if destroyed.is_empty() {
+            return;
+        }
+        let mut wakeups = Vec::new();
+        let mut clip_posts = Vec::new();
+        for d in destroyed {
+            if let Some(ws_id) = self.winstas.get_desktop(d.desktop_id).map(|desk| desk.winstation)
+            {
+                clip_posts.extend(self.clipboards.cleanup_clipboard_window(ws_id, d.handle));
+            }
+            wakeups.extend(
+                self.queues
+                    .cleanup_window(d, &self.store, &mut self.sync, &mut self.select),
+            );
+        }
+        self.flush_wakeups(wakeups);
+        self.apply_clipboard_posts(&clip_posts);
+    }
+
+    fn handle_queue_fd_event(&mut self, tid: u32, events: u32) {
+        let wakeups =
+            self.queues
+                .on_queue_fd_event(tid, events, &self.store, &mut self.sync, &mut self.select);
+        self.flush_wakeups(wakeups);
+        self.sync_queue_fd_epoll();
+    }
+
+    fn process_gui_timers(&mut self, now_mono_ns: i64) {
+        let mut wakeups = self
+            .queues
+            .expire_timers(now_mono_ns, &self.store, &mut self.sync, &mut self.select);
+        wakeups.extend(self.queues.expire_result_timeouts(
+            now_mono_ns,
+            &self.store,
+            &mut self.sync,
+            &mut self.select,
+        ));
+        let expired_desktops = self.winstas.expire_desktop_close_timeouts(now_mono_ns);
+        const WM_CLOSE: u32 = 0x0010;
+        for (_desk_id, top_window) in expired_desktops {
+            if top_window != 0 {
+                wakeups.extend(self.queues.post_message(
+                    top_window,
+                    WM_CLOSE,
+                    0,
+                    0,
+                    &self.windows,
+                    &self.store,
+                    &mut self.sync,
+                    &mut self.select,
+                ));
+            }
+        }
+        if !wakeups.is_empty() {
+            self.flush_wakeups(wakeups);
+        }
+        self.sync_queue_fd_epoll();
+    }
+
     fn handle_server_fd_event(&mut self, target_id: u32, events: u32) {
         if target_id == INOTIFY_TARGET_ID {
             let wakeups = self.changes.on_inotify_readable(
@@ -937,22 +1150,41 @@ impl StandaloneServer {
                 &mut self.procs,
                 &mut self.threads,
             ),
-            Some(FdOwner::Socket(sock_id)) => self.socks.on_poll_event(
-                sock_id,
-                events as i32,
-                &mut self.fds,
-                &mut self.async_io,
-                &mut self.store,
-                &mut self.sync,
-                &mut self.select,
-                &mut self.completions,
-                &mut self.procs,
-                &mut self.threads,
-            ),
+            Some(FdOwner::Socket(sock_id)) => {
+                let mut w = self.socks.on_poll_event(
+                    sock_id,
+                    events as i32,
+                    &mut self.fds,
+                    &mut self.async_io,
+                    &mut self.store,
+                    &mut self.sync,
+                    &mut self.select,
+                    &mut self.completions,
+                    &mut self.procs,
+                    &mut self.threads,
+                );
+                let sock_msgs = self
+                    .socks
+                    .drain_pending_messages(sock_id, &mut self.fds, &self.async_io);
+                for m in sock_msgs {
+                    w.extend(self.queues.post_message(
+                        m.window,
+                        m.message,
+                        m.wparam,
+                        m.lparam,
+                        &self.windows,
+                        &self.store,
+                        &mut self.sync,
+                        &mut self.select,
+                    ));
+                }
+                w
+            }
             _ => Vec::new(),
         };
         self.flush_wakeups(wakeups);
         self.sync_server_fd_epoll();
+        self.sync_queue_fd_epoll();
     }
 
     pub fn release_handle_obj(&mut self, obj: ObjectId) {
@@ -1189,6 +1421,20 @@ impl StandaloneServer {
                 ObjectKind::Iosb(idx) => {
                     self.async_io.destroy_iosb_object(*idx);
                 }
+                ObjectKind::WindowStation(ws_id) => {
+                    self.winstas
+                        .destroy_winstation_object(WinStaId(*ws_id), &mut self.store, &self.ns);
+                }
+                ObjectKind::Desktop(d_id) => {
+                    if let Some(ref mut sess) = self.session_shm {
+                        self.winstas.destroy_desktop_object(
+                            DesktopId(*d_id),
+                            sess,
+                            &mut self.store,
+                            &self.ns,
+                        );
+                    }
+                }
                 _ => {}
             }
         }
@@ -1307,6 +1553,77 @@ impl StandaloneServer {
     }
 
     pub fn cleanup_thread_wave3b(&mut self, tid: u32) {
+        // Wave 3C GUI thread teardown order:
+        // clipboard -> hooks -> windows -> msg_queue (wakes blocked senders) -> desktop.
+        let ws_id = self
+            .threads
+            .get(tid)
+            .map(|t| t.pid)
+            .and_then(|pid| self.procs.get(pid).and_then(|p| p.winstation))
+            .and_then(|ws_obj| match self.store.get(ws_obj).map(|h| &h.kind) {
+                Some(ObjectKind::WindowStation(id)) => Some(WinStaId(*id)),
+                _ => None,
+            });
+        if let Some(ws_id) = ws_id {
+            let clip_posts = self.clipboards.cleanup_clipboard_thread(ws_id, tid);
+            self.apply_clipboard_posts(&clip_posts);
+        }
+        let hook_updates = if let Some(ref sess) = self.session_shm {
+            self.hooks.remove_thread_hooks(
+                tid,
+                &self.winstas,
+                &mut self.threads,
+                &self.store,
+                &mut self.user_handles,
+                sess,
+            )
+        } else {
+            Vec::new()
+        };
+        self.apply_hook_updates(&hook_updates);
+        let (destroyed_wins, paint_deltas) = if let Some(ref mut sess) = self.session_shm {
+            self.windows.destroy_thread_windows(
+                tid,
+                &mut self.winstas,
+                &mut self.classes,
+                &mut self.user_handles,
+                sess,
+                &mut self.threads,
+                &mut self.atoms,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        self.apply_destroyed_windows(&destroyed_wins);
+        self.apply_paint_deltas(&paint_deltas);
+        let q_wakeups = if let Some(ref mut sess) = self.session_shm {
+            self.queues.free_msg_queue(
+                tid,
+                &mut self.threads,
+                &mut self.winstas,
+                &mut self.store,
+                &mut self.sync,
+                &mut self.select,
+                sess,
+            )
+        } else {
+            Vec::new()
+        };
+        self.flush_wakeups(q_wakeups);
+        if let Some(ref mut sess) = self.session_shm {
+            self.winstas.detach_thread_desktop(
+                tid,
+                true,
+                clock_monotonic_ns(),
+                &mut self.procs,
+                &mut self.threads,
+                &mut self.store,
+                sess,
+                &self.ns,
+            );
+        }
+        self.sync_queue_fd_epoll();
+
         // Task 2 hint: run cancel_all_for_thread BEFORE select.cleanup_thread.
         let mut wakeups = self.async_io.cancel_all_for_thread(
             tid,
@@ -1336,6 +1653,36 @@ impl StandaloneServer {
     }
 
     pub fn cleanup_process_wave3b(&mut self, pid: u32) {
+        // Wave 3C GUI process teardown order:
+        // user_handles -> classes (releasing user atom refs) -> hooks -> winstation -> rawinput_devices.
+        let hook_updates = if let Some(ref mut sess) = self.session_shm {
+            self.user_handles.free_process_handles(sess, pid);
+            self.classes
+                .destroy_process_classes_with_atoms(pid, sess, &mut self.atoms);
+            let hu = self.hooks.remove_process_hooks(
+                pid,
+                &self.winstas,
+                &mut self.threads,
+                &mut self.user_handles,
+                sess,
+            );
+            self.winstas.detach_process_winstation(
+                pid,
+                &mut self.procs,
+                &mut self.store,
+                sess,
+                &self.ns,
+            );
+            hu
+        } else {
+            Vec::new()
+        };
+        self.apply_hook_updates(&hook_updates);
+        if let Some(p) = self.procs.get_mut(pid) {
+            p.rawinput_devices.clear();
+        }
+        self.sync_queue_fd_epoll();
+
         let mut wakeups = self.async_io.cancel_all_for_process(
             pid,
             &mut self.store,
@@ -1959,6 +2306,7 @@ impl StandaloneServer {
         self.reconcile_exited_processes(&before_keys, &before_pids);
         self.reconcile_epoll_fds();
         self.sync_server_fd_epoll();
+        self.sync_queue_fd_epoll();
         self.update_persistence_state(clock_monotonic_ns());
     }
 
@@ -2023,6 +2371,7 @@ impl StandaloneServer {
                 self.reply_buf = reply;
                 self.reconcile_epoll_fds();
                 self.sync_server_fd_epoll();
+                self.sync_queue_fd_epoll();
                 self.update_persistence_state(clock_monotonic_ns());
             }
         }
@@ -2067,6 +2416,12 @@ impl StandaloneServer {
         if let Some(dl) = self.async_io.next_timeout_ns() {
             consider(dl);
         }
+        if let Some(dl) = self.queues.next_timer_deadline_ns() {
+            consider(dl);
+        }
+        if let Some(dl) = self.winstas.next_desktop_close_deadline_ns() {
+            consider(dl);
+        }
         if let Some(dl) = self.persist_deadline_ns {
             consider(dl);
         }
@@ -2094,11 +2449,13 @@ impl StandaloneServer {
             self.set_current_time();
             self.process_timers(now);
             self.process_async_timeouts(now);
+            self.process_gui_timers(now);
             let expired_waits = self.select.expire_timeouts(now);
             if !expired_waits.is_empty() {
                 self.flush_wakeups(expired_waits);
             }
             self.sync_server_fd_epoll();
+            self.sync_queue_fd_epoll();
             if let Some(dl) = self.persist_deadline_ns
                 && now >= dl
                 && self.procs.non_system_process_count == 0
@@ -2138,6 +2495,9 @@ impl StandaloneServer {
                     x if x == EpollKind::ThreadReqFd as u8 => self.handle_thread_req_fd(target_id),
                     x if x == EpollKind::ServerFd as u8 => {
                         self.handle_server_fd_event(target_id, ev.events)
+                    }
+                    x if x == EpollKind::QueueFd as u8 => {
+                        self.handle_queue_fd_event(target_id, ev.events)
                     }
                     _ => {}
                 }

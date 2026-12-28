@@ -1223,6 +1223,10 @@ fn handle_get_inproc_sync_fd(server: &mut StandaloneServer, tid: u32, req: &RawR
             Some(h) => server.sync.export_inproc_sync(h, true, true, pid),
             None => Err(STATUS_NOT_IMPLEMENTED),
         },
+        Some(ObjectKind::MsgQueue(_)) => match server.queues.queue_inproc_sync(obj) {
+            Some(h) => server.sync.export_inproc_sync(h, true, true, pid),
+            None => Err(STATUS_NOT_IMPLEMENTED),
+        },
         Some(_) => Err(STATUS_NOT_IMPLEMENTED),
         None => Err(STATUS_INVALID_HANDLE),
     };
@@ -4512,8 +4516,8 @@ pub fn dispatch_request(
             if let Ok((job_obj, access)) = resolve_handle(&server.procs, &server.threads, tid, body.handle)
                 && (access & crate::standalone::process::JOB_OBJECT_TERMINATE) != 0
                 && let Some(&ObjectKind::Job(job_idx)) = server.store.get(job_obj).map(|h| &h.kind)
-                && let Some(job_pids) = server.procs.get_job(job_idx).map(|j| j.process_list.clone())
             {
+                let job_pids = collect_job_tree_pids(&server.procs, job_idx);
                 for jpid in job_pids {
                     if server.threads.get(tid).is_some_and(|t| t.pid == jpid) {
                         continue;
@@ -6788,12 +6792,1475 @@ pub fn dispatch_request(
             }
         }
 
-        // --- Deferred to Wave 3C (105) / DEAD (12) = 117 opcodes ---
+        // --- Wave 3C: User Handles (2) ---
+        RequestCode::AllocUserHandle => {
+            server.stats.record_rust(code);
+            let Ok(pid) = current_pid(server, tid) else {
+                write_err(reply, STATUS_INVALID_HANDLE);
+                return;
+            };
+            let Some(ref sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                crate::standalone::user::handle_alloc_user_handle(
+                    &mut server.user_handles,
+                    sess,
+                    tid,
+                    pid,
+                    req,
+                ),
+            );
+        }
+        RequestCode::FreeUserHandle => {
+            server.stats.record_rust(code);
+            let Some(ref sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                crate::standalone::user::handle_free_user_handle(
+                    &mut server.user_handles,
+                    sess,
+                    req,
+                ),
+            );
+        }
+
+        // --- Wave 3C: Window Stations & Desktops (17) ---
+        RequestCode::CreateWinstation => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.winstas.handle_create_winstation(
+                    &mut server.procs,
+                    &server.threads,
+                    &mut server.store,
+                    &server.ns,
+                    &mut server.atoms,
+                    tid,
+                    req,
+                ),
+            );
+        }
+        RequestCode::OpenWinstation => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.winstas.handle_open_winstation(
+                    &mut server.procs,
+                    &server.threads,
+                    &mut server.store,
+                    &server.ns,
+                    tid,
+                    req,
+                ),
+            );
+        }
+        RequestCode::CloseWinstation => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.winstas.handle_close_winstation(
+                    &mut server.procs,
+                    &server.threads,
+                    &mut server.store,
+                    &server.ns,
+                    tid,
+                    req,
+                ),
+            );
+        }
+        RequestCode::GetProcessWinstation => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.winstas.handle_get_process_winstation(
+                    &server.procs,
+                    &server.threads,
+                    tid,
+                ),
+            );
+        }
+        RequestCode::SetProcessWinstation => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.winstas.handle_set_process_winstation(
+                    &mut server.procs,
+                    &server.threads,
+                    &server.store,
+                    tid,
+                    req,
+                ),
+            );
+        }
+        RequestCode::EnumWinstation => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.winstas.handle_enum_winstation(
+                    &server.procs,
+                    &server.threads,
+                    &server.store,
+                    tid,
+                    req,
+                ),
+            );
+        }
+        RequestCode::SetWinstationMonitors => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.winstas.handle_set_winstation_monitors(
+                    &server.procs,
+                    &server.threads,
+                    &server.store,
+                    tid,
+                    req,
+                ),
+            );
+        }
+        RequestCode::CreateDesktop => {
+            server.stats.record_rust(code);
+            let Some(ref mut sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.winstas.handle_create_desktop(
+                    &mut server.procs,
+                    &server.threads,
+                    &mut server.store,
+                    sess,
+                    &mut server.mappings,
+                    &server.ns,
+                    tid,
+                    req,
+                ),
+            );
+        }
+        RequestCode::OpenDesktop => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.winstas.handle_open_desktop(
+                    &mut server.procs,
+                    &server.threads,
+                    &mut server.store,
+                    tid,
+                    req,
+                ),
+            );
+        }
+        RequestCode::OpenInputDesktop => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.winstas.handle_open_input_desktop(
+                    &mut server.procs,
+                    &server.threads,
+                    &mut server.store,
+                    tid,
+                    req,
+                ),
+            );
+        }
+        RequestCode::SetInputDesktop => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.winstas.handle_set_input_desktop(
+                    &server.procs,
+                    &server.threads,
+                    &server.store,
+                    tid,
+                    req,
+                ),
+            );
+        }
+        RequestCode::CloseDesktop => {
+            server.stats.record_rust(code);
+            let Some(ref mut sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.winstas.handle_close_desktop(
+                    &mut server.procs,
+                    &server.threads,
+                    &mut server.store,
+                    sess,
+                    &server.ns,
+                    tid,
+                    req,
+                ),
+            );
+        }
+        RequestCode::GetThreadDesktop => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.winstas.handle_get_thread_desktop(
+                    &server.threads,
+                    &server.store,
+                    req,
+                ),
+            );
+        }
+        RequestCode::SetThreadDesktop => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.winstas.handle_set_thread_desktop(
+                    &mut server.procs,
+                    &mut server.threads,
+                    &server.store,
+                    tid,
+                    req,
+                ),
+            );
+        }
+        RequestCode::GetThreadLayout => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.winstas.handle_get_thread_layout(&server.threads, req),
+            );
+        }
+        RequestCode::SetThreadLayout => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.winstas.handle_set_thread_layout(&mut server.threads, req),
+            );
+        }
+        RequestCode::SetUserObjectInfo => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.winstas.handle_set_user_object_info(
+                    &server.procs,
+                    &server.threads,
+                    &server.store,
+                    tid,
+                    req,
+                ),
+            );
+        }
+
+        // --- Wave 3C: Window Classes (4) ---
+        RequestCode::CreateClass => {
+            server.stats.record_rust(code);
+            let Ok(pid) = current_pid(server, tid) else {
+                write_err(reply, STATUS_INVALID_HANDLE);
+                return;
+            };
+            let Some(ref mut sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.classes.handle_create_class(
+                    pid,
+                    sess,
+                    &mut server.mappings,
+                    &mut server.atoms,
+                    req,
+                ),
+            );
+        }
+        RequestCode::DestroyClass => {
+            server.stats.record_rust(code);
+            let Ok(pid) = current_pid(server, tid) else {
+                write_err(reply, STATUS_INVALID_HANDLE);
+                return;
+            };
+            let Some(ref mut sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server
+                    .classes
+                    .handle_destroy_class(pid, sess, &mut server.atoms, req),
+            );
+        }
+        RequestCode::SetClassInfo => {
+            server.stats.record_rust(code);
+            let Ok(pid) = current_pid(server, tid) else {
+                write_err(reply, STATUS_INVALID_HANDLE);
+                return;
+            };
+            let body: crate::protocol::SetClassInfoRequest = decode_req(req);
+            let target_class = server.windows.window_class(body.window).ok();
+            assign_reply(
+                reply,
+                server.classes.handle_set_class_info(pid, target_class, req),
+            );
+        }
+        RequestCode::GetClassInfo => {
+            server.stats.record_rust(code);
+            let body: crate::protocol::GetClassInfoRequest = decode_req(req);
+            let target_class = server.windows.window_class(body.window).ok();
+            assign_reply(reply, server.classes.handle_get_class_info(target_class, req));
+        }
+
+        // --- Wave 3C: Windows & Regions (31) ---
+        RequestCode::CreateWindow => {
+            server.stats.record_rust(code);
+            let Ok(pid) = current_pid(server, tid) else {
+                write_err(reply, STATUS_INVALID_HANDLE);
+                return;
+            };
+            let Some(ref mut sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.windows.handle_create_window(
+                    tid,
+                    pid,
+                    &mut server.winstas,
+                    &mut server.classes,
+                    &mut server.user_handles,
+                    sess,
+                    &mut server.mappings,
+                    &mut server.threads,
+                    &server.store,
+                    &server.atoms,
+                    req,
+                ),
+            );
+        }
+        RequestCode::DestroyWindow => {
+            server.stats.record_rust(code);
+            let (r, destroyed, deltas) = {
+                let Some(ref mut sess) = server.session_shm else {
+                    write_err(reply, STATUS_UNSUCCESSFUL);
+                    return;
+                };
+                server.windows.handle_destroy_window(
+                    tid,
+                    &mut server.winstas,
+                    &mut server.classes,
+                    &mut server.user_handles,
+                    sess,
+                    &mut server.threads,
+                    &mut server.atoms,
+                    req,
+                )
+            };
+            server.apply_destroyed_windows(&destroyed);
+            server.apply_paint_deltas(&deltas);
+            assign_reply(reply, r);
+        }
+        RequestCode::GetDesktopWindow => {
+            server.stats.record_rust(code);
+            let Ok(pid) = current_pid(server, tid) else {
+                write_err(reply, STATUS_INVALID_HANDLE);
+                return;
+            };
+            let Some(ref mut sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.windows.handle_get_desktop_window(
+                    tid,
+                    pid,
+                    &mut server.winstas,
+                    &mut server.classes,
+                    &mut server.user_handles,
+                    sess,
+                    &mut server.mappings,
+                    &mut server.threads,
+                    &server.store,
+                    &mut server.atoms,
+                    req,
+                ),
+            );
+        }
+        RequestCode::SetDesktopShellWindows => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.windows.handle_set_desktop_shell_windows(
+                    tid,
+                    &mut server.winstas,
+                    &server.threads,
+                    &server.store,
+                    req,
+                ),
+            );
+        }
+        RequestCode::SetParent => {
+            server.stats.record_rust(code);
+            assign_reply(reply, server.windows.handle_set_parent(req));
+        }
+        RequestCode::GetWindowParents => {
+            server.stats.record_rust(code);
+            assign_reply(reply, server.windows.handle_get_window_parents(req));
+        }
+        RequestCode::GetWindowList => {
+            server.stats.record_rust(code);
+            let Ok(pid) = current_pid(server, tid) else {
+                write_err(reply, STATUS_INVALID_HANDLE);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.windows.handle_get_window_list(
+                    tid,
+                    pid,
+                    &server.procs,
+                    &server.winstas,
+                    &server.threads,
+                    &server.store,
+                    req,
+                ),
+            );
+        }
+        RequestCode::GetClassWindows => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.windows.handle_get_class_windows(
+                    tid,
+                    &server.winstas,
+                    &server.classes,
+                    &server.threads,
+                    &server.store,
+                    &server.atoms,
+                    req,
+                ),
+            );
+        }
+        RequestCode::GetWindowChildrenFromPoint => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.windows.handle_get_window_children_from_point(req),
+            );
+        }
+        RequestCode::GetWindowTree => {
+            server.stats.record_rust(code);
+            assign_reply(reply, server.windows.handle_get_window_tree(req));
+        }
+        RequestCode::SetWindowPos => {
+            server.stats.record_rust(code);
+            let (r, deltas) = server.windows.handle_set_window_pos(req);
+            server.apply_paint_deltas(&deltas);
+            assign_reply(reply, r);
+        }
+        RequestCode::GetWindowRectangles => {
+            server.stats.record_rust(code);
+            assign_reply(reply, server.windows.handle_get_window_rectangles(req));
+        }
+        RequestCode::GetWindowInfo => {
+            server.stats.record_rust(code);
+            assign_reply(reply, server.windows.handle_get_window_info(req));
+        }
+        RequestCode::InitWindowInfo => {
+            server.stats.record_rust(code);
+            assign_reply(reply, server.windows.handle_init_window_info(req));
+        }
+        RequestCode::SetWindowInfo => {
+            server.stats.record_rust(code);
+            assign_reply(reply, server.windows.handle_set_window_info(tid, req));
+        }
+        RequestCode::SetWindowOwner => {
+            server.stats.record_rust(code);
+            assign_reply(reply, server.windows.handle_set_window_owner(req));
+        }
+        RequestCode::GetWindowText => {
+            server.stats.record_rust(code);
+            assign_reply(reply, server.windows.handle_get_window_text(req));
+        }
+        RequestCode::SetWindowText => {
+            server.stats.record_rust(code);
+            assign_reply(reply, server.windows.handle_set_window_text(req));
+        }
+        RequestCode::GetWindowsOffset => {
+            server.stats.record_rust(code);
+            assign_reply(reply, server.windows.handle_get_windows_offset(req));
+        }
+        RequestCode::GetVisibleRegion => {
+            server.stats.record_rust(code);
+            assign_reply(reply, server.windows.handle_get_visible_region(req));
+        }
+        RequestCode::GetWindowRegion => {
+            server.stats.record_rust(code);
+            assign_reply(reply, server.windows.handle_get_window_region(req));
+        }
+        RequestCode::SetWindowRegion => {
+            server.stats.record_rust(code);
+            let (r, deltas) = server.windows.handle_set_window_region(req);
+            server.apply_paint_deltas(&deltas);
+            assign_reply(reply, r);
+        }
+        RequestCode::GetUpdateRegion => {
+            server.stats.record_rust(code);
+            let (r, deltas) = server.windows.handle_get_update_region(req);
+            server.apply_paint_deltas(&deltas);
+            assign_reply(reply, r);
+        }
+        RequestCode::RedrawWindow => {
+            server.stats.record_rust(code);
+            let (r, deltas) = server.windows.handle_redraw_window(
+                tid,
+                &server.winstas,
+                &server.threads,
+                &server.store,
+                req,
+            );
+            server.apply_paint_deltas(&deltas);
+            assign_reply(reply, r);
+        }
+        RequestCode::SetWindowProperty => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server
+                    .windows
+                    .handle_set_window_property(&mut server.atoms, req),
+            );
+        }
+        RequestCode::RemoveWindowProperty => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server
+                    .windows
+                    .handle_remove_window_property(&mut server.atoms, req),
+            );
+        }
+        RequestCode::GetWindowProperty => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.windows.handle_get_window_property(&server.atoms, req),
+            );
+        }
+        RequestCode::GetWindowProperties => {
+            server.stats.record_rust(code);
+            assign_reply(reply, server.windows.handle_get_window_properties(req));
+        }
+        RequestCode::SetWindowLayeredInfo => {
+            server.stats.record_rust(code);
+            let (r, deltas) = server.windows.handle_set_window_layered_info(req);
+            server.apply_paint_deltas(&deltas);
+            assign_reply(reply, r);
+        }
+        RequestCode::GetWindowLayeredInfo => {
+            server.stats.record_rust(code);
+            assign_reply(reply, server.windows.handle_get_window_layered_info(req));
+        }
+        RequestCode::UpdateWindowZorder => {
+            server.stats.record_rust(code);
+            assign_reply(reply, server.windows.handle_update_window_zorder(req));
+        }
+
+        // --- Wave 3C: Hooks (5) ---
+        RequestCode::SetHook => {
+            server.stats.record_rust(code);
+            let (r, updates) = {
+                let Some(ref sess) = server.session_shm else {
+                    write_err(reply, STATUS_UNSUCCESSFUL);
+                    return;
+                };
+                server.hooks.handle_set_hook(
+                    tid,
+                    &server.winstas,
+                    &server.procs,
+                    &mut server.threads,
+                    &server.store,
+                    &mut server.user_handles,
+                    sess,
+                    req,
+                )
+            };
+            server.apply_hook_updates(&updates);
+            assign_reply(reply, r);
+        }
+        RequestCode::RemoveHook => {
+            server.stats.record_rust(code);
+            let (r, updates) = {
+                let Some(ref sess) = server.session_shm else {
+                    write_err(reply, STATUS_UNSUCCESSFUL);
+                    return;
+                };
+                server.hooks.handle_remove_hook(
+                    tid,
+                    &server.winstas,
+                    &mut server.threads,
+                    &mut server.user_handles,
+                    sess,
+                    req,
+                )
+            };
+            server.apply_hook_updates(&updates);
+            assign_reply(reply, r);
+        }
+        RequestCode::StartHookChain => {
+            server.stats.record_rust(code);
+            let (r, posts) = server.hooks.handle_start_hook_chain(
+                tid,
+                &server.winstas,
+                &server.procs,
+                &server.threads,
+                &server.store,
+                req,
+            );
+            server.apply_win_events(tid, &posts);
+            assign_reply(reply, r);
+        }
+        RequestCode::FinishHookChain => {
+            server.stats.record_rust(code);
+            let Some(ref sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.hooks.handle_finish_hook_chain(
+                    tid,
+                    &server.winstas,
+                    &mut server.threads,
+                    &server.store,
+                    &mut server.user_handles,
+                    sess,
+                    req,
+                ),
+            );
+        }
+        RequestCode::GetHookInfo => {
+            server.stats.record_rust(code);
+            let (r, posts) = server.hooks.handle_get_hook_info(
+                tid,
+                &server.winstas,
+                &server.procs,
+                &server.threads,
+                &server.store,
+                &server.user_handles,
+                req,
+            );
+            server.apply_win_events(tid, &posts);
+            assign_reply(reply, r);
+        }
+
+        // --- Wave 3C: Clipboard (12) ---
+        RequestCode::OpenClipboard => {
+            server.stats.record_rust(code);
+            let Ok(pid) = current_pid(server, tid) else {
+                write_err(reply, STATUS_INVALID_HANDLE);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.clipboards.handle_open_clipboard(
+                    tid,
+                    pid,
+                    &server.procs,
+                    &server.store,
+                    &server.user_handles,
+                    req,
+                ),
+            );
+        }
+        RequestCode::CloseClipboard => {
+            server.stats.record_rust(code);
+            let Ok(pid) = current_pid(server, tid) else {
+                write_err(reply, STATUS_INVALID_HANDLE);
+                return;
+            };
+            let (r, posts) = server.clipboards.handle_close_clipboard(
+                tid,
+                pid,
+                &server.procs,
+                &server.store,
+                req,
+            );
+            server.apply_clipboard_posts(&posts);
+            assign_reply(reply, r);
+        }
+        RequestCode::EmptyClipboard => {
+            server.stats.record_rust(code);
+            let Ok(pid) = current_pid(server, tid) else {
+                write_err(reply, STATUS_INVALID_HANDLE);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.clipboards.handle_empty_clipboard(
+                    tid,
+                    pid,
+                    &server.procs,
+                    &server.store,
+                    req,
+                ),
+            );
+        }
+        RequestCode::SetClipboardData => {
+            server.stats.record_rust(code);
+            let Ok(pid) = current_pid(server, tid) else {
+                write_err(reply, STATUS_INVALID_HANDLE);
+                return;
+            };
+            assign_reply(
+                reply,
+                server
+                    .clipboards
+                    .handle_set_clipboard_data(pid, &server.procs, &server.store, req),
+            );
+        }
+        RequestCode::GetClipboardData => {
+            server.stats.record_rust(code);
+            let Ok(pid) = current_pid(server, tid) else {
+                write_err(reply, STATUS_INVALID_HANDLE);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.clipboards.handle_get_clipboard_data(
+                    tid,
+                    pid,
+                    &server.procs,
+                    &server.store,
+                    req,
+                ),
+            );
+        }
+        RequestCode::GetClipboardFormats => {
+            server.stats.record_rust(code);
+            let Ok(pid) = current_pid(server, tid) else {
+                write_err(reply, STATUS_INVALID_HANDLE);
+                return;
+            };
+            assign_reply(
+                reply,
+                server
+                    .clipboards
+                    .handle_get_clipboard_formats(pid, &server.procs, &server.store, req),
+            );
+        }
+        RequestCode::EnumClipboardFormats => {
+            server.stats.record_rust(code);
+            let Ok(pid) = current_pid(server, tid) else {
+                write_err(reply, STATUS_INVALID_HANDLE);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.clipboards.handle_enum_clipboard_formats(
+                    tid,
+                    pid,
+                    &server.procs,
+                    &server.store,
+                    req,
+                ),
+            );
+        }
+        RequestCode::ReleaseClipboard => {
+            server.stats.record_rust(code);
+            let Ok(pid) = current_pid(server, tid) else {
+                write_err(reply, STATUS_INVALID_HANDLE);
+                return;
+            };
+            let (r, posts) = server.clipboards.handle_release_clipboard(
+                pid,
+                &server.procs,
+                &server.store,
+                &server.user_handles,
+                req,
+            );
+            server.apply_clipboard_posts(&posts);
+            assign_reply(reply, r);
+        }
+        RequestCode::GetClipboardInfo => {
+            server.stats.record_rust(code);
+            let Ok(pid) = current_pid(server, tid) else {
+                write_err(reply, STATUS_INVALID_HANDLE);
+                return;
+            };
+            assign_reply(
+                reply,
+                server
+                    .clipboards
+                    .handle_get_clipboard_info(pid, &server.procs, &server.store, req),
+            );
+        }
+        RequestCode::SetClipboardViewer => {
+            server.stats.record_rust(code);
+            let Ok(pid) = current_pid(server, tid) else {
+                write_err(reply, STATUS_INVALID_HANDLE);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.clipboards.handle_set_clipboard_viewer(
+                    pid,
+                    &server.procs,
+                    &server.store,
+                    &server.user_handles,
+                    req,
+                ),
+            );
+        }
+        RequestCode::AddClipboardListener => {
+            server.stats.record_rust(code);
+            let Ok(pid) = current_pid(server, tid) else {
+                write_err(reply, STATUS_INVALID_HANDLE);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.clipboards.handle_add_clipboard_listener(
+                    pid,
+                    &server.procs,
+                    &server.store,
+                    &server.user_handles,
+                    req,
+                ),
+            );
+        }
+        RequestCode::RemoveClipboardListener => {
+            server.stats.record_rust(code);
+            let Ok(pid) = current_pid(server, tid) else {
+                write_err(reply, STATUS_INVALID_HANDLE);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.clipboards.handle_remove_clipboard_listener(
+                    pid,
+                    &server.procs,
+                    &server.store,
+                    &server.user_handles,
+                    req,
+                ),
+            );
+        }
+
+        // --- Wave 3C: Queues, Messages, Timers, Input & RawInput (34) ---
+        RequestCode::GetMsgQueue => {
+            server.stats.record_rust(code);
+            let Some(ref mut sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.queues.handle_get_msg_queue(
+                    tid,
+                    &mut server.threads,
+                    &server.winstas,
+                    &mut server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    sess,
+                    &mut server.mappings,
+                ),
+            );
+        }
+        RequestCode::GetMsgQueueHandle => {
+            server.stats.record_rust(code);
+            let Some(ref mut sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.queues.handle_get_msg_queue_handle(
+                    tid,
+                    &mut server.procs,
+                    &mut server.threads,
+                    &server.winstas,
+                    &mut server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    sess,
+                    &mut server.mappings,
+                ),
+            );
+        }
+        RequestCode::SetQueueFd => {
+            server.stats.record_rust(code);
+            let Some(ref mut sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.queues.handle_set_queue_fd(
+                    tid,
+                    &server.procs,
+                    &mut server.threads,
+                    &server.winstas,
+                    &mut server.store,
+                    &server.fds,
+                    &mut server.sync,
+                    &mut server.select,
+                    sess,
+                    &mut server.mappings,
+                    req,
+                ),
+            );
+        }
+        RequestCode::SetQueueMask => {
+            server.stats.record_rust(code);
+            let (r, wakeups) = {
+                let Some(ref mut sess) = server.session_shm else {
+                    write_err(reply, STATUS_UNSUCCESSFUL);
+                    return;
+                };
+                server.queues.handle_set_queue_mask(
+                    tid,
+                    &mut server.threads,
+                    &server.winstas,
+                    &mut server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    sess,
+                    &mut server.mappings,
+                    req,
+                )
+            };
+            server.flush_wakeups(wakeups);
+            assign_reply(reply, r);
+        }
+        RequestCode::GetQueueStatus => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.queues.handle_get_queue_status(
+                    tid,
+                    &server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    req,
+                ),
+            );
+        }
+        RequestCode::SendMessage => {
+            server.stats.record_rust(code);
+            let (r, wakeups) = {
+                let Some(ref mut sess) = server.session_shm else {
+                    write_err(reply, STATUS_UNSUCCESSFUL);
+                    return;
+                };
+                server.queues.handle_send_message(
+                    tid,
+                    &mut server.threads,
+                    &server.winstas,
+                    &mut server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    sess,
+                    &mut server.mappings,
+                    req,
+                )
+            };
+            server.flush_wakeups(wakeups);
+            assign_reply(reply, r);
+        }
+        RequestCode::PostQuitMessage => {
+            server.stats.record_rust(code);
+            let (r, wakeups) = {
+                let Some(ref mut sess) = server.session_shm else {
+                    write_err(reply, STATUS_UNSUCCESSFUL);
+                    return;
+                };
+                server.queues.handle_post_quit_message(
+                    tid,
+                    &mut server.threads,
+                    &server.winstas,
+                    &mut server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    sess,
+                    &mut server.mappings,
+                    req,
+                )
+            };
+            server.flush_wakeups(wakeups);
+            assign_reply(reply, r);
+        }
+        RequestCode::SendHardwareMessage => {
+            server.stats.record_rust(code);
+            let (r, wakeups) = {
+                let Some(ref mut sess) = server.session_shm else {
+                    write_err(reply, STATUS_UNSUCCESSFUL);
+                    return;
+                };
+                server.queues.handle_send_hardware_message(
+                    tid,
+                    &server.procs,
+                    &mut server.threads,
+                    &mut server.winstas,
+                    &server.windows,
+                    &mut server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    sess,
+                    &mut server.mappings,
+                    req,
+                )
+            };
+            server.flush_wakeups(wakeups);
+            assign_reply(reply, r);
+        }
+        RequestCode::GetMessage => {
+            server.stats.record_rust(code);
+            let (r, wakeups) = {
+                let Some(ref mut sess) = server.session_shm else {
+                    write_err(reply, STATUS_UNSUCCESSFUL);
+                    return;
+                };
+                server.queues.handle_get_message(
+                    tid,
+                    &server.procs,
+                    &mut server.threads,
+                    &server.winstas,
+                    &mut server.windows,
+                    &mut server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    sess,
+                    &mut server.mappings,
+                    req,
+                )
+            };
+            server.flush_wakeups(wakeups);
+            assign_reply(reply, r);
+        }
+        RequestCode::ReplyMessage => {
+            server.stats.record_rust(code);
+            let (r, wakeups) = server.queues.handle_reply_message(
+                tid,
+                &server.store,
+                &mut server.sync,
+                &mut server.select,
+                req,
+            );
+            server.flush_wakeups(wakeups);
+            assign_reply(reply, r);
+        }
+        RequestCode::AcceptHardwareMessage => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.queues.handle_accept_hardware_message(
+                    tid,
+                    &server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    req,
+                ),
+            );
+        }
+        RequestCode::GetMessageReply => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.queues.handle_get_message_reply(
+                    tid,
+                    &server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    req,
+                ),
+            );
+        }
+        RequestCode::SetWinTimer => {
+            server.stats.record_rust(code);
+            let Some(ref mut sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.queues.handle_set_win_timer(
+                    tid,
+                    &mut server.threads,
+                    &server.winstas,
+                    &server.windows,
+                    &mut server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    sess,
+                    &mut server.mappings,
+                    req,
+                ),
+            );
+        }
+        RequestCode::KillWinTimer => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server
+                    .queues
+                    .handle_kill_win_timer(tid, &server.threads, &server.windows, req),
+            );
+        }
+        RequestCode::IsWindowHung => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.queues.handle_is_window_hung(&server.windows, req),
+            );
+        }
+        RequestCode::GetThreadInput => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.queues.handle_get_thread_input(
+                    tid,
+                    &server.threads,
+                    &server.winstas,
+                    &server.store,
+                    req,
+                ),
+            );
+        }
+        RequestCode::AttachThreadInput => {
+            server.stats.record_rust(code);
+            let Some(ref mut sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.queues.handle_attach_thread_input(
+                    tid,
+                    &mut server.threads,
+                    &mut server.winstas,
+                    &mut server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    sess,
+                    &mut server.mappings,
+                    req,
+                ),
+            );
+        }
+        RequestCode::SetFocusWindow => {
+            server.stats.record_rust(code);
+            let Some(ref mut sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.queues.handle_set_focus_window(
+                    tid,
+                    &mut server.threads,
+                    &server.winstas,
+                    &server.windows,
+                    &mut server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    sess,
+                    &mut server.mappings,
+                    req,
+                ),
+            );
+        }
+        RequestCode::SetActiveWindow => {
+            server.stats.record_rust(code);
+            let Some(ref mut sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.queues.handle_set_active_window(
+                    tid,
+                    &mut server.threads,
+                    &server.winstas,
+                    &mut server.windows,
+                    &mut server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    sess,
+                    &mut server.mappings,
+                    req,
+                ),
+            );
+        }
+        RequestCode::SetCaptureWindow => {
+            server.stats.record_rust(code);
+            let Some(ref mut sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.queues.handle_set_capture_window(
+                    tid,
+                    &mut server.threads,
+                    &server.winstas,
+                    &server.windows,
+                    &mut server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    sess,
+                    &mut server.mappings,
+                    req,
+                ),
+            );
+        }
+        RequestCode::SetCaretWindow => {
+            server.stats.record_rust(code);
+            let Some(ref mut sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.queues.handle_set_caret_window(
+                    tid,
+                    &mut server.threads,
+                    &server.winstas,
+                    &server.windows,
+                    &mut server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    sess,
+                    &mut server.mappings,
+                    req,
+                ),
+            );
+        }
+        RequestCode::SetCaretInfo => {
+            server.stats.record_rust(code);
+            let Some(ref mut sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.queues.handle_set_caret_info(
+                    tid,
+                    &mut server.threads,
+                    &server.winstas,
+                    &mut server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    sess,
+                    &mut server.mappings,
+                    req,
+                ),
+            );
+        }
+        RequestCode::SetCursor => {
+            server.stats.record_rust(code);
+            let Some(ref mut sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.queues.handle_set_cursor(
+                    tid,
+                    &mut server.threads,
+                    &server.winstas,
+                    &mut server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    sess,
+                    &mut server.mappings,
+                    req,
+                ),
+            );
+        }
+        RequestCode::GetCursorHistory => {
+            server.stats.record_rust(code);
+            assign_reply(reply, server.queues.handle_get_cursor_history(req));
+        }
+        RequestCode::SetForegroundWindow => {
+            server.stats.record_rust(code);
+            let Some(ref mut sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.queues.handle_set_foreground_window(
+                    tid,
+                    &mut server.threads,
+                    &mut server.winstas,
+                    &mut server.windows,
+                    &mut server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    sess,
+                    &mut server.mappings,
+                    req,
+                ),
+            );
+        }
+        RequestCode::GetKeyState => {
+            server.stats.record_rust(code);
+            let Some(ref mut sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.queues.handle_get_key_state(
+                    tid,
+                    &mut server.threads,
+                    &server.winstas,
+                    &mut server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    sess,
+                    &mut server.mappings,
+                    req,
+                ),
+            );
+        }
+        RequestCode::SetKeyState => {
+            server.stats.record_rust(code);
+            let Some(ref mut sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.queues.handle_set_key_state(
+                    tid,
+                    &mut server.threads,
+                    &server.winstas,
+                    &mut server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    sess,
+                    &mut server.mappings,
+                    req,
+                ),
+            );
+        }
+        RequestCode::SetKeyboardRepeat => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.queues.handle_set_keyboard_repeat(
+                    tid,
+                    &server.threads,
+                    &server.winstas,
+                    &server.store,
+                    req,
+                ),
+            );
+        }
+        RequestCode::RegisterHotkey => {
+            server.stats.record_rust(code);
+            let Some(ref mut sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.queues.handle_register_hotkey(
+                    tid,
+                    &mut server.threads,
+                    &server.winstas,
+                    &server.windows,
+                    &mut server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    sess,
+                    &mut server.mappings,
+                    req,
+                ),
+            );
+        }
+        RequestCode::UnregisterHotkey => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.queues.handle_unregister_hotkey(
+                    tid,
+                    &server.threads,
+                    &server.winstas,
+                    &server.windows,
+                    &server.store,
+                    req,
+                ),
+            );
+        }
+        RequestCode::UpdateRawinputDevices => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.queues.handle_update_rawinput_devices(
+                    tid,
+                    &mut server.procs,
+                    &server.threads,
+                    req,
+                ),
+            );
+        }
+        RequestCode::GetRawinputBuffer => {
+            server.stats.record_rust(code);
+            assign_reply(
+                reply,
+                server.queues.handle_get_rawinput_buffer(
+                    tid,
+                    &server.procs,
+                    &server.threads,
+                    &server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    req,
+                ),
+            );
+        }
+        RequestCode::SetUserInputTime => {
+            server.stats.record_rust(code);
+            assign_reply(reply, server.queues.handle_set_user_input_time(tid, req));
+        }
+        RequestCode::TrackMouseFromPointer => {
+            server.stats.record_rust(code);
+            let Some(ref mut sess) = server.session_shm else {
+                write_err(reply, STATUS_UNSUCCESSFUL);
+                return;
+            };
+            assign_reply(
+                reply,
+                server.queues.handle_track_mouse_from_pointer(
+                    tid,
+                    &mut server.threads,
+                    &server.winstas,
+                    &server.windows,
+                    &mut server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    sess,
+                    &mut server.mappings,
+                    req,
+                ),
+            );
+        }
+
+        // --- Exact 12 DEAD opcodes ---
         _ => {
+            debug_assert!(is_dead_opcode(code));
             server.stats.record_proxied(code as i32);
             if server.config.debug_level > 0 {
                 eprintln!(
-                    "wineserver-rs: tid={tid:04x} unimplemented opcode {} ({})",
+                    "wineserver-rs: tid={tid:04x} dead opcode {} ({})",
                     code as i32,
                     code.name()
                 );
@@ -6803,6 +8270,43 @@ pub fn dispatch_request(
     }
 }
 
+const STATUS_UNSUCCESSFUL: u32 = 0xC000_0001;
+
+fn collect_job_tree_pids(procs: &process::ProcessTable, root_job: usize) -> Vec<u32> {
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = vec![root_job];
+    let mut pids = Vec::new();
+    while let Some(job_idx) = stack.pop() {
+        if !visited.insert(job_idx) {
+            continue;
+        }
+        if let Some(job) = procs.get_job(job_idx) {
+            pids.extend_from_slice(&job.process_list);
+            stack.extend_from_slice(&job.child_job_list);
+        }
+    }
+    pids
+}
+
+/// Exact 12 DEAD opcodes that intentionally return `STATUS_NOT_IMPLEMENTED`.
+pub const fn is_dead_opcode(code: RequestCode) -> bool {
+    matches!(
+        code,
+        RequestCode::AllocateReserveObject
+            | RequestCode::ContinueDebugEvent
+            | RequestCode::CreateDebugObj
+            | RequestCode::CreateMailslot
+            | RequestCode::DebugProcess
+            | RequestCode::GetExceptionStatus
+            | RequestCode::GetSerialInfo
+            | RequestCode::QueueExceptionEvent
+            | RequestCode::SetDebugObjInfo
+            | RequestCode::SetMailslotInfo
+            | RequestCode::SetSerialInfo
+            | RequestCode::WaitDebugEvent
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6810,11 +8314,25 @@ mod tests {
     use crate::standalone::StandaloneServer;
 
     #[test]
-    fn all_195_wave3a_and_3b_opcodes_dispatched_117_not_implemented() {
+    fn all_300_active_opcodes_wired_and_exact_12_dead() {
         let mut server = StandaloneServer::new_for_test();
         let tid = server.spawn_test_thread();
         let mut handled = 0usize;
-        let mut not_implemented = 0usize;
+        let mut dead = 0usize;
+        let expected_dead = [
+            RequestCode::AllocateReserveObject,
+            RequestCode::ContinueDebugEvent,
+            RequestCode::CreateDebugObj,
+            RequestCode::CreateMailslot,
+            RequestCode::DebugProcess,
+            RequestCode::GetExceptionStatus,
+            RequestCode::GetSerialInfo,
+            RequestCode::QueueExceptionEvent,
+            RequestCode::SetDebugObjInfo,
+            RequestCode::SetMailslotInfo,
+            RequestCode::SetSerialInfo,
+            RequestCode::WaitDebugEvent,
+        ];
 
         for raw_code in 0..REQ_NB_REQUESTS as i32 {
             let code = RequestCode::from_i32(raw_code).expect("valid opcode");
@@ -6823,23 +8341,39 @@ mod tests {
             let mut reply = RawReply::zeroed();
             let before_rust = server.stats.total_rust_handled();
             dispatch_request(&mut server, tid, &req, &mut reply);
-            if server.stats.total_rust_handled() == before_rust + 1 {
-                handled += 1;
-            } else {
+            if expected_dead.contains(&code) {
+                assert!(is_dead_opcode(code), "{} must be marked dead", code.name());
                 assert_eq!(
-                    reply.error(),
-                    STATUS_NOT_IMPLEMENTED,
-                    "unhandled opcode {} ({}) must return STATUS_NOT_IMPLEMENTED",
+                    server.stats.total_rust_handled(),
+                    before_rust,
+                    "dead opcode {} ({}) must not be recorded as handled",
                     raw_code,
                     code.name()
                 );
-                not_implemented += 1;
+                assert_eq!(
+                    reply.error(),
+                    STATUS_NOT_IMPLEMENTED,
+                    "dead opcode {} ({}) must return STATUS_NOT_IMPLEMENTED",
+                    raw_code,
+                    code.name()
+                );
+                dead += 1;
+            } else {
+                assert!(!is_dead_opcode(code), "{} must not be marked dead", code.name());
+                assert_eq!(
+                    server.stats.total_rust_handled(),
+                    before_rust + 1,
+                    "active opcode {} ({}) hit unimplemented fallback arm",
+                    raw_code,
+                    code.name()
+                );
+                handled += 1;
             }
         }
 
-        assert_eq!(handled, 195, "expected 195 Wave 3A+3B handled opcodes (115 + 80)");
-        assert_eq!(not_implemented, 117, "expected 117 deferred/DEAD opcodes (105 + 12)");
-        assert_eq!(server.stats.total_rust_handled(), 195);
+        assert_eq!(handled, 300, "expected 300 active handled opcodes");
+        assert_eq!(dead, 12, "expected exact 12 DEAD opcodes");
+        assert_eq!(server.stats.total_rust_handled(), 300);
     }
 
     fn make_req<T: Copy>(code: RequestCode, body: &T, data: Vec<u8>, reply_max: u32) -> RawRequest {
@@ -8377,5 +9911,384 @@ mod tests {
         );
         dispatch_request(&mut server, tid, &open_bad_rel, &mut reply);
         assert_eq!(reply.error(), STATUS_OBJECT_NAME_NOT_FOUND);
+    }
+
+    #[test]
+    fn terminate_job_recursively_cleans_child_jobs() {
+        let mut server = StandaloneServer::new_for_test();
+        let caller_tid = server.spawn_test_thread();
+        let caller_pid = server.threads.get(caller_tid).unwrap().pid;
+
+        // Spawn a separate process + thread to place inside the child job.
+        let child_tid = server.spawn_test_thread();
+        let child_pid = server.threads.get(child_tid).unwrap().pid;
+
+        // Give child_pid a live open file handle so we can verify cleanup_process_wave3b ran.
+        let mut cf_data = make_obj_attr(0, OBJ_CASE_INSENSITIVE, r"\??\Z:\tmp");
+        cf_data.extend_from_slice(b"/tmp");
+        let open_child = make_req(
+            RequestCode::CreateFile,
+            &CreateFileRequest {
+                access: FILE_READ_DATA,
+                sharing: 7,
+                create: 1,
+                options: 0,
+                ..Default::default()
+            },
+            cf_data,
+            0,
+        );
+        let mut reply = RawReply::zeroed();
+        dispatch_request(&mut server, child_tid, &open_child, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let child_file_h = decode_req::<CreateFileReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .handle;
+        assert!(child_file_h != 0);
+
+        let job_access = crate::standalone::process::JOB_OBJECT_ASSIGN_PROCESS
+            | crate::standalone::process::JOB_OBJECT_TERMINATE
+            | crate::standalone::process::JOB_OBJECT_SET_ATTRIBUTES
+            | crate::standalone::process::JOB_OBJECT_QUERY;
+        // Create parent job.
+        let create_parent = make_req(
+            RequestCode::CreateJob,
+            &crate::protocol::CreateJobRequest {
+                access: job_access,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, caller_tid, &create_parent, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let parent_job_h = decode_req::<crate::protocol::CreateJobReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .handle;
+
+        // Create child job.
+        let create_child = make_req(
+            RequestCode::CreateJob,
+            &crate::protocol::CreateJobRequest {
+                access: job_access,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, caller_tid, &create_child, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let child_job_h = decode_req::<crate::protocol::CreateJobReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .handle;
+
+        // Nest child_job under parent_job by assigning a process to parent_job, then assigning child_job to the process.
+        let child_proc_obj = server.procs.get(child_pid).unwrap().obj;
+        server.store.grab_for_handle(child_proc_obj);
+        let child_proc_h = server
+            .procs
+            .get_mut(caller_pid)
+            .unwrap()
+            .handles
+            .alloc(child_proc_obj, crate::standalone::process::PROCESS_ALL_ACCESS, 0)
+            .unwrap();
+
+        let assign_parent = make_req(
+            RequestCode::AssignJob,
+            &crate::protocol::AssignJobRequest {
+                job: parent_job_h,
+                process: child_proc_h,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, caller_tid, &assign_parent, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+
+        let assign_child = make_req(
+            RequestCode::AssignJob,
+            &crate::protocol::AssignJobRequest {
+                job: child_job_h,
+                process: child_proc_h,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, caller_tid, &assign_child, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+
+        // Terminate parent job; must recursively clean child_pid in child_job.
+        let term = make_req(
+            RequestCode::TerminateJob,
+            &crate::protocol::TerminateJobRequest {
+                handle: parent_job_h,
+                status: 42,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, caller_tid, &term, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+
+        let cp = server.procs.get(child_pid).unwrap();
+        assert_ne!(cp.end_time, 0, "child job process must be terminated");
+        assert!(
+            cp.handles.get(child_file_h).is_none(),
+            "child job process file handle must be cleaned up by recursive pre-cleanup"
+        );
+    }
+
+    #[test]
+    fn sock_message_select_posts_message_on_poll_event() {
+        let mut server = StandaloneServer::new_for_test();
+        let tid = server.spawn_test_thread();
+        let mut reply = RawReply::zeroed();
+
+        // Create window station + desktop and attach to current process/thread.
+        let ws_req = make_req(
+            RequestCode::CreateWinstation,
+            &crate::protocol::CreateWinstationRequest {
+                access: 0x000F_037F,
+                attributes: 0,
+                flags: 0,
+                ..Default::default()
+            },
+            utf16_to_bytes(&crate::standalone::ascii_to_utf16("WinSta0")),
+            0,
+        );
+        dispatch_request(&mut server, tid, &ws_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let ws_h = decode_req::<crate::protocol::CreateWinstationReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .handle;
+
+        let set_ws = make_req(
+            RequestCode::SetProcessWinstation,
+            &crate::protocol::SetProcessWinstationRequest {
+                handle: ws_h,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &set_ws, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+
+        let desk_req = make_req(
+            RequestCode::CreateDesktop,
+            &crate::protocol::CreateDesktopRequest {
+                access: 0x000F_01FF,
+                attributes: 0,
+                flags: 0,
+                ..Default::default()
+            },
+            utf16_to_bytes(&crate::standalone::ascii_to_utf16("Default")),
+            0,
+        );
+        dispatch_request(&mut server, tid, &desk_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let desk_h = decode_req::<crate::protocol::CreateDesktopReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .handle;
+
+        let set_desk = make_req(
+            RequestCode::SetThreadDesktop,
+            &crate::protocol::SetThreadDesktopRequest {
+                handle: desk_h,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &set_desk, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+
+        // Register desktop class (#32769 / 0x8001) so GetDesktopWindow(force=1) materializes top_window.
+        let desk_cls = make_req(
+            RequestCode::CreateClass,
+            &crate::protocol::CreateClassRequest {
+                local: 0,
+                atom: 0x8001,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &desk_cls, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+
+        // Materialize desktop window.
+        let get_desk_win = make_req(
+            RequestCode::GetDesktopWindow,
+            &crate::protocol::GetDesktopWindowRequest {
+                force: 1,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &get_desk_win, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let top_hwnd = decode_req::<crate::protocol::GetDesktopWindowReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .top_window;
+        assert_ne!(top_hwnd, 0);
+
+        // Register a window class and create a window.
+        let cls_name = crate::standalone::ascii_to_utf16("SockMsgTest");
+        let atom = server.atoms.user.add_atom(&cls_name).unwrap() as u32;
+        let create_cls = make_req(
+            RequestCode::CreateClass,
+            &crate::protocol::CreateClassRequest {
+                local: 1,
+                atom,
+                style: 0,
+                instance: 0x1000,
+                cls_extra: 0,
+                win_extra: 0,
+                client_ptr: 0x2000,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &create_cls, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+
+        let create_win = make_req(
+            RequestCode::CreateWindow,
+            &crate::protocol::CreateWindowRequest {
+                ex_style: 0,
+                style: 0x1000_0000,
+                parent: top_hwnd,
+                owner: 0,
+                atom,
+                class_instance: 0x1000,
+                instance: 0x1000,
+                dpi_context: 0,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &create_win, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let hwnd = decode_req::<crate::protocol::CreateWindowReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .handle;
+        assert_ne!(hwnd, 0);
+
+        // Ensure msg queue exists.
+        let get_q = make_req(
+            RequestCode::GetMsgQueue,
+            &crate::protocol::GetMsgQueueRequest::default(),
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &get_q, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+
+        // Create a connected AF_UNIX stream socketpair and register one end in SocketEngine.
+        let mut sv = [0i32; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0, sv.as_mut_ptr()) },
+            0
+        );
+        use std::os::fd::FromRawFd;
+        let peer_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(sv[1]) };
+        let (sock_h, sock_id, fd_id) = server.socks.create_connected_unix_for_test(
+            sv[0],
+            tid,
+            &mut server.fds,
+            &mut server.store,
+            &mut server.sync,
+            &mut server.procs,
+            &server.threads,
+        );
+
+        // Arm IOCTL_AFD_WINE_MESSAGE_SELECT for hwnd, WM_USER + 7, AFD_POLL_READ (bit 0 = 1).
+        const WM_USER_PLUS_7: u32 = 0x0400 + 7;
+        const AFD_POLL_READ: u32 = 1 << 0;
+        let mut params = Vec::with_capacity(16);
+        params.extend_from_slice(&sock_h.to_ne_bytes());
+        params.extend_from_slice(&hwnd.to_ne_bytes());
+        params.extend_from_slice(&WM_USER_PLUS_7.to_ne_bytes());
+        params.extend_from_slice(&AFD_POLL_READ.to_ne_bytes());
+
+        let (st, _, _) = server
+            .socks
+            .handle_socket_ioctl(
+                tid,
+                sock_id,
+                crate::protocol::IOCTL_AFD_WINE_MESSAGE_SELECT,
+                &params,
+                0,
+                None,
+                &mut server.fds,
+                &mut server.async_io,
+                &mut server.store,
+                &mut server.sync,
+                &mut server.select,
+                &mut server.completions,
+                &mut server.procs,
+                &mut server.threads,
+            )
+            .unwrap();
+        assert_eq!(st, STATUS_SUCCESS);
+
+        // Write 1 byte from peer so sv[0] is genuinely readable for MSG_PEEK.
+        let one = *b"x";
+        assert_eq!(
+            unsafe { libc::write(std::os::fd::AsRawFd::as_raw_fd(&peer_fd), one.as_ptr().cast(), 1) },
+            1
+        );
+
+        // Trigger ServerFd epoll readability callback.
+        server.handle_server_fd_event(fd_id as u32, libc::EPOLLIN as u32);
+
+        // Fetch message from window's MsgQueue.
+        let get_msg = make_req(
+            RequestCode::GetMessage,
+            &crate::protocol::GetMessageRequest {
+                flags: 1, // PM_REMOVE
+                get_win: 0,
+                get_first: 0,
+                get_last: u32::MAX,
+                hw_id: 0,
+                wake_mask: 0xFFFF,
+                changed_mask: 0xFFFF,
+                internal: 0,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &get_msg, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let msg = decode_req::<crate::protocol::GetMessageReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        });
+        assert_eq!(msg.win, hwnd);
+        assert_eq!(msg.msg, WM_USER_PLUS_7);
+        assert_eq!(msg.wparam, sock_h as u64);
+        assert_eq!(msg.lparam, 1); // FD_READ | (0 << 16)
     }
 }

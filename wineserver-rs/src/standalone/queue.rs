@@ -21,11 +21,11 @@ use crate::protocol::{
     SetKeyboardRepeatRequest, SetQueueFdRequest, SetQueueMaskReply, SetQueueMaskRequest,
     SetUserInputTimeReply, SetUserInputTimeRequest, SetWinTimerReply, SetWinTimerRequest,
     TrackMouseFromPointerReply, TrackMouseFromPointerRequest, UnregisterHotkeyReply,
-    UnregisterHotkeyRequest, decode_req, encode_reply,
+    UnregisterHotkeyRequest, WineventMsgData, decode_req, encode_reply,
 };
 use crate::standalone::class::win32_error_status;
 use crate::standalone::fd::{FdCore, fd_id_from_obj};
-use crate::standalone::hook::HookCountUpdate;
+use crate::standalone::hook::{HookCountUpdate, WinEventPost};
 use crate::standalone::mapping::{MappingEngine, SessionShm, SharedObjRef};
 use crate::standalone::object::{ObjectId, ObjectKind, ObjectStore};
 use crate::standalone::process::{ProcessTable, RawinputDevice};
@@ -35,6 +35,7 @@ use crate::standalone::select::{
 use crate::standalone::shm::{DesktopShm, InputShm, QueueShm, read_shm_struct, write_shm_struct};
 use crate::standalone::sync::{InprocSyncHandle, SyncEngine};
 use crate::standalone::thread::ThreadTable;
+use crate::standalone::user::UserHandleTable;
 use crate::standalone::window::{DestroyedWindow, PaintCountDelta, WindowEngine};
 use crate::standalone::winstation::{DesktopId, WinStaEngine};
 
@@ -2216,9 +2217,9 @@ impl QueueEngine {
         let raw_fd = fd.as_raw_fd();
         if (revents & (libc::POLLERR as u32 | libc::POLLHUP as u32)) != 0 {
             self.epoll_ops.push(QueueEpollOp::Del { fd: raw_fd });
-        } else {
-            self.epoll_ops.push(QueueEpollOp::Mod { tid, fd: raw_fd });
         }
+        // Normal readiness leaves the FD disarmed via EPOLLONESHOT (matching Wine C
+        // `set_fd_events(queue->fd, 0)`) until `set_queue_mask(poll_events != 0)` re-arms it.
         self.set_queue_bits(tid, QS_DRIVER, store, sync, select)
     }
 
@@ -2440,6 +2441,58 @@ impl QueueEngine {
             not_mergeable: false,
         });
         self.set_queue_bits(tid, QS_SENDMESSAGE, store, sync, select)
+    }
+
+    /// Posts an out-of-context `MSG_WINEVENT` message to `post.owner_tid`'s queue,
+    /// mirroring Wine C `post_win_event` (`server/queue.c:3086-3124`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_win_event(
+        &mut self,
+        current_tid: u32,
+        post: &WinEventPost,
+        user_handles: &UserHandleTable,
+        store: &ObjectStore,
+        sync: &mut SyncEngine,
+        select: &mut SelectEngine,
+    ) -> Vec<WaitWakeup> {
+        let Some(q) = self.queues.get_mut(&post.owner_tid) else {
+            return Vec::new();
+        };
+        let hdr = WineventMsgData {
+            hook: post.hook_handle,
+            tid: current_tid,
+            hook_proc: post.proc_addr,
+        };
+        let mut data = Vec::with_capacity(size_of::<WineventMsgData>() + post.module.len());
+        // Safety: WineventMsgData is #[repr(C)] POD with no uninitialized padding.
+        let hdr_bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&hdr as *const WineventMsgData).cast::<u8>(),
+                size_of::<WineventMsgData>(),
+            )
+        };
+        data.extend_from_slice(hdr_bytes);
+        data.extend_from_slice(&post.module);
+        let full_win = if post.window != 0 {
+            user_handles.get_full_handle(post.window)
+        } else {
+            0
+        };
+        q.msg_list[SEND_MESSAGE].push_back(Message {
+            msg_type: MSG_WINEVENT,
+            win: full_win,
+            msg: post.event as u32,
+            wparam: post.object_id as u32 as u64,
+            lparam: post.child_id as u32 as u64,
+            x: 0,
+            y: 0,
+            time: tick_count_ms(),
+            data,
+            unique_id: 0,
+            result_id: None,
+            not_mergeable: false,
+        });
+        self.set_queue_bits(post.owner_tid, QS_SENDMESSAGE, store, sync, select)
     }
 
     pub fn next_timer_deadline_ns(&self) -> Option<i64> {

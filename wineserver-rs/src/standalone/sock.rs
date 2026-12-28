@@ -335,6 +335,55 @@ pub struct MessageSelectState {
     pub mask: u32,
 }
 
+/// Pending `WSAAsyncSelect` window message emitted after `on_poll_event`.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct SocketPostMsg {
+    pub window: u32,
+    pub message: u32,
+    pub wparam: u64,
+    pub lparam: u64,
+}
+
+const FD_READ: u32 = 0x0000_0001;
+const FD_WRITE: u32 = 0x0000_0002;
+const FD_OOB: u32 = 0x0000_0004;
+const FD_ACCEPT: u32 = 0x0000_0008;
+const FD_CONNECT: u32 = 0x0000_0010;
+const FD_CLOSE: u32 = 0x0000_0020;
+
+const EVENT_BITORDER: [usize; 9] = [
+    AFD_POLL_BIT_CONNECT,
+    AFD_POLL_BIT_CONNECT_ERR,
+    AFD_POLL_BIT_ACCEPT,
+    AFD_POLL_BIT_OOB,
+    AFD_POLL_BIT_READ,
+    AFD_POLL_BIT_WRITE,
+    AFD_POLL_BIT_RESET,
+    AFD_POLL_BIT_HUP,
+    AFD_POLL_BIT_CLOSE,
+];
+
+fn afd_poll_flag_to_win32(flags: u32) -> u32 {
+    const MAP: [u32; 9] = [
+        FD_READ,    // READ
+        FD_OOB,     // OOB
+        FD_WRITE,   // WRITE
+        FD_CLOSE,   // HUP
+        FD_CLOSE,   // RESET
+        0,          // CLOSE
+        FD_CONNECT, // CONNECT
+        FD_ACCEPT,  // ACCEPT
+        FD_CONNECT, // CONNECT_ERR
+    ];
+    let mut ret = 0u32;
+    for (i, &bit) in MAP.iter().enumerate() {
+        if (flags & (1u32 << i)) != 0 {
+            ret |= bit;
+        }
+    }
+    ret
+}
+
 pub struct SocketEngine {
     device_obj: Option<ObjectId>,
     sockets: Slab<SocketObj>,
@@ -955,6 +1004,81 @@ impl SocketEngine {
             wparam: s.wparam,
             mask: s.mask,
         })
+    }
+
+    /// Collects `WSAAsyncSelect` messages matching `pending_events & mask` and clears
+    /// `pending_events`, matching Wine C `post_sock_messages` (`server/sock.c:875-899`).
+    pub fn drain_pending_messages(
+        &mut self,
+        sock_id: SocketId,
+        fds: &mut FdCore,
+        async_io: &AsyncEngine,
+    ) -> Vec<SocketPostMsg> {
+        let msgs = {
+            let Some(s) = self.sockets.get_mut(sock_id) else {
+                return Vec::new();
+            };
+            if s.window == 0 {
+                return Vec::new();
+            }
+            let events = s.pending_events & s.mask;
+            if events == 0 {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            for &event in &EVENT_BITORDER {
+                let bit = 1u32 << event;
+                if (events & bit) != 0 {
+                    let lparam = if event == AFD_POLL_BIT_RESET {
+                        FD_CLOSE | (WSAECONNABORTED << 16)
+                    } else {
+                        afd_poll_flag_to_win32(bit) | (sock_get_error(s.errors[event]) << 16)
+                    };
+                    out.push(SocketPostMsg {
+                        window: s.window,
+                        message: s.message,
+                        wparam: s.wparam as u64,
+                        lparam: lparam as u64,
+                    });
+                }
+            }
+            s.pending_events = 0;
+            out
+        };
+        self.reselect(sock_id, fds, async_io);
+        msgs
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_connected_unix_for_test(
+        &mut self,
+        raw_fd: RawFd,
+        tid: u32,
+        fds: &mut FdCore,
+        store: &mut ObjectStore,
+        sync: &mut SyncEngine,
+        procs: &mut ProcessTable,
+        threads: &ThreadTable,
+    ) -> (u32, SocketId, FdId) {
+        let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let fd_id = fds.create_anonymous_fd(owned, FdOwner::Socket(0), 0, false, sync);
+        let (sock_id, sock_obj) = self.create_socket_with_fd(fd_id, store);
+        fds.set_owner(fd_id, FdOwner::Socket(sock_id));
+        if let Some(s) = self.sockets.get_mut(sock_id) {
+            s.state = SockState::Connected;
+            s.sock_type = WS_SOCK_STREAM as u16;
+            s.family = WS_AF_INET as u16;
+            s.nonblocking = true;
+        }
+        let pid = threads.get(tid).unwrap().pid;
+        let handle = procs
+            .get_mut(pid)
+            .unwrap()
+            .handles
+            .alloc(sock_obj, crate::protocol::GENERIC_ALL, 0)
+            .unwrap();
+        (handle, sock_id, fd_id)
     }
 
     /// Creates an uninitialized socket object backed by a pseudo FD, matching

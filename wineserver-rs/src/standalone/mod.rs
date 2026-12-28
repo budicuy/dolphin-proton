@@ -1,7 +1,9 @@
 pub mod async_io;
 pub mod atom;
+pub mod change;
 pub mod completion;
 pub mod console;
+pub mod d3dkmt;
 pub mod device;
 pub mod dispatch;
 pub mod fd;

@@ -561,8 +561,30 @@ impl NamedPipeEngine {
                 procs,
                 threads,
             ));
+            Self::release_async_after_terminate(wid, async_io, store, sync, select, completions);
         }
         wakeups
+    }
+
+    fn grab_async_ref(aid: AsyncId, async_io: &AsyncEngine, store: &mut ObjectStore) {
+        if let Some(op) = async_io.get(aid) {
+            store.grab(op.obj);
+        }
+    }
+
+    fn release_async_after_terminate(
+        aid: AsyncId,
+        async_io: &mut AsyncEngine,
+        store: &mut ObjectStore,
+        sync: &mut SyncEngine,
+        select: &mut SelectEngine,
+        completions: &mut CompletionEngine,
+    ) {
+        if let Some(obj) = async_io.get(aid).map(|op| op.obj)
+            && !async_io.handoff_result_ref(aid)
+        {
+            async_io.release_async_obj_ref(obj, store, sync, select, completions);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -583,27 +605,17 @@ impl NamedPipeEngine {
             .get_mut(pipe_id)
             .map(|p| std::mem::take(&mut p.waiters))
             .unwrap_or_default();
-        let mut wakeups = Vec::new();
-        for wid in waiters {
-            if async_io
-                .get(wid)
-                .is_some_and(|op| !op.terminated && !op.canceled)
-            {
-                wakeups.extend(async_io.terminate_async(
-                    wid,
-                    status,
-                    0,
-                    None,
-                    store,
-                    sync,
-                    select,
-                    completions,
-                    procs,
-                    threads,
-                ));
-            }
-        }
-        wakeups
+        Self::terminate_async_queue(
+            waiters,
+            status,
+            async_io,
+            store,
+            sync,
+            select,
+            completions,
+            procs,
+            threads,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -637,6 +649,7 @@ impl NamedPipeEngine {
                     threads,
                 ));
             }
+            Self::release_async_after_terminate(aid, async_io, store, sync, select, completions);
         }
         wakeups
     }
@@ -650,10 +663,29 @@ impl NamedPipeEngine {
         }
     }
 
-    fn prune_pipe_waiters(&mut self, pipe_id: PipeId, async_io: &AsyncEngine) {
+    fn prune_pipe_waiters(
+        &mut self,
+        pipe_id: PipeId,
+        async_io: &mut AsyncEngine,
+        store: &mut ObjectStore,
+        sync: &mut SyncEngine,
+        select: &mut SelectEngine,
+        completions: &mut CompletionEngine,
+    ) {
+        let mut dropped = Vec::new();
         if let Some(pipe) = self.pipes.get_mut(pipe_id) {
-            pipe.waiters
-                .retain(|&wid| async_io.get(wid).is_some_and(|op| !op.terminated && !op.canceled));
+            pipe.waiters.retain(|&wid| {
+                let keep = async_io
+                    .get(wid)
+                    .is_some_and(|op| !op.terminated && !op.canceled);
+                if !keep {
+                    dropped.push(wid);
+                }
+                keep
+            });
+        }
+        for wid in dropped {
+            Self::release_async_after_terminate(wid, async_io, store, sync, select, completions);
         }
     }
 
@@ -984,6 +1016,7 @@ impl NamedPipeEngine {
                 .get(aid)
                 .is_some_and(|op| !op.terminated && !op.canceled)
             {
+                Self::release_async_after_terminate(aid, async_io, store, sync, select, completions);
                 continue;
             }
             match self.try_read_now(end_id, max_len, fds) {
@@ -1001,6 +1034,14 @@ impl NamedPipeEngine {
                         procs,
                         threads,
                     ));
+                    Self::release_async_after_terminate(
+                        aid,
+                        async_io,
+                        store,
+                        sync,
+                        select,
+                        completions,
+                    );
                 }
                 ReadNow::WouldBlock => {
                     if let Some(end) = self.ends.get_mut(end_id) {
@@ -1021,6 +1062,14 @@ impl NamedPipeEngine {
                         procs,
                         threads,
                     ));
+                    Self::release_async_after_terminate(
+                        aid,
+                        async_io,
+                        store,
+                        sync,
+                        select,
+                        completions,
+                    );
                 }
             }
         }
@@ -1059,6 +1108,7 @@ impl NamedPipeEngine {
                     .get(aid)
                     .is_some_and(|op| !op.terminated && !op.canceled)
             {
+                Self::release_async_after_terminate(aid, async_io, store, sync, select, completions);
                 continue;
             }
             let (fd_id, peer_id, message_mode, state) = match self.ends.get(end_id) {
@@ -1084,6 +1134,14 @@ impl NamedPipeEngine {
                         procs,
                         threads,
                     ));
+                    Self::release_async_after_terminate(
+                        aid,
+                        async_io,
+                        store,
+                        sync,
+                        select,
+                        completions,
+                    );
                 }
                 continue;
             }
@@ -1101,6 +1159,14 @@ impl NamedPipeEngine {
                         procs,
                         threads,
                     ));
+                    Self::release_async_after_terminate(
+                        aid,
+                        async_io,
+                        store,
+                        sync,
+                        select,
+                        completions,
+                    );
                 }
                 continue;
             };
@@ -1131,6 +1197,14 @@ impl NamedPipeEngine {
                                 procs,
                                 threads,
                             ));
+                            Self::release_async_after_terminate(
+                                aid,
+                                async_io,
+                                store,
+                                sync,
+                                select,
+                                completions,
+                            );
                         }
                     } else {
                         if let Some(e) = self.ends.get_mut(end_id) {
@@ -1159,6 +1233,14 @@ impl NamedPipeEngine {
                             procs,
                             threads,
                         ));
+                        Self::release_async_after_terminate(
+                            aid,
+                            async_io,
+                            store,
+                            sync,
+                            select,
+                            completions,
+                        );
                     }
                 }
             }
@@ -1961,7 +2043,7 @@ impl NamedPipeEngine {
                     let pipe_id = self
                         .find_pipe_by_name(&name)
                         .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
-                    self.prune_pipe_waiters(pipe_id, async_io);
+                    self.prune_pipe_waiters(pipe_id, async_io, store, sync, select, completions);
                     let pipe = self
                         .pipes
                         .get_mut(pipe_id)
@@ -1972,11 +2054,14 @@ impl NamedPipeEngine {
                     let Some(aid) = async_id else {
                         return Err(STATUS_PIPE_NOT_AVAILABLE);
                     };
-                    pipe.waiters.push(aid);
+                    Self::grab_async_ref(aid, async_io, store);
+                    if let Some(pipe) = self.pipes.get_mut(pipe_id) {
+                        pipe.waiters.push(aid);
+                    }
                     let when = if timeout_specified {
                         timeout
                     } else {
-                        pipe.timeout
+                        self.pipes.get(pipe_id).map_or(0, |p| p.timeout)
                     };
                     async_io.set_async_timeout(aid, nt_timeout_to_deadline_ns(when), STATUS_IO_TIMEOUT);
                     Ok((STATUS_PENDING, Vec::new(), Vec::new()))
@@ -2033,9 +2118,12 @@ impl NamedPipeEngine {
                             Vec::new()
                         };
                         if let Some(aid) = async_id
-                            && let Some(e) = self.ends.get_mut(end_id)
+                            && self.ends.get(end_id).is_some()
                         {
-                            e.listen_q.push_back(aid);
+                            Self::grab_async_ref(aid, async_io, store);
+                            if let Some(e) = self.ends.get_mut(end_id) {
+                                e.listen_q.push_back(aid);
+                            }
                             Ok((STATUS_PENDING, Vec::new(), wakeups))
                         } else {
                             Ok((STATUS_PIPE_LISTENING, Vec::new(), wakeups))
@@ -2128,6 +2216,7 @@ impl NamedPipeEngine {
                             let Some(aid) = async_id else {
                                 return Err(STATUS_PIPE_BUSY);
                             };
+                            Self::grab_async_ref(aid, async_io, store);
                             if let Some(e) = self.ends.get_mut(end_id) {
                                 e.write_q.push_back(PendingWrite {
                                     async_id: None,
@@ -2163,6 +2252,7 @@ impl NamedPipeEngine {
                                 let Some(aid) = async_id else {
                                     return Err(STATUS_PIPE_BUSY);
                                 };
+                                Self::grab_async_ref(aid, async_io, store);
                                 if let Some(e) = self.ends.get_mut(end_id) {
                                     e.write_q.push_back(PendingWrite {
                                         async_id: None,
@@ -2193,9 +2283,12 @@ impl NamedPipeEngine {
                             }
                             ReadNow::WouldBlock => {
                                 if let Some(aid) = async_id
-                                    && let Some(e) = self.ends.get_mut(end_id)
+                                    && self.ends.get(end_id).is_some()
                                 {
-                                    e.read_q.push_back((aid, max_out));
+                                    Self::grab_async_ref(aid, async_io, store);
+                                    if let Some(e) = self.ends.get_mut(end_id) {
+                                        e.read_q.push_back((aid, max_out));
+                                    }
                                     Ok((STATUS_PENDING, Vec::new(), wakeups))
                                 } else {
                                     Ok((STATUS_PIPE_EMPTY, Vec::new(), wakeups))
@@ -2326,9 +2419,12 @@ impl NamedPipeEngine {
                     return Err(STATUS_PIPE_EMPTY);
                 }
                 if let Some(aid) = async_id
-                    && let Some(e) = self.ends.get_mut(end_id)
+                    && self.ends.get(end_id).is_some()
                 {
-                    e.read_q.push_back((aid, max_len));
+                    Self::grab_async_ref(aid, async_io, store);
+                    if let Some(e) = self.ends.get_mut(end_id) {
+                        e.read_q.push_back((aid, max_len));
+                    }
                     Ok((STATUS_PENDING, Vec::new(), Vec::new()))
                 } else {
                     Err(STATUS_PIPE_EMPTY)
@@ -2384,13 +2480,16 @@ impl NamedPipeEngine {
                 return Ok((STATUS_SUCCESS, 0, Vec::new()));
             }
             if let Some(aid) = async_id
-                && let Some(e) = self.ends.get_mut(end_id)
+                && self.ends.get(end_id).is_some()
             {
-                e.write_q.push_back(PendingWrite {
-                    async_id: Some(aid),
-                    data: data.to_vec(),
-                    offset: 0,
-                });
+                Self::grab_async_ref(aid, async_io, store);
+                if let Some(e) = self.ends.get_mut(end_id) {
+                    e.write_q.push_back(PendingWrite {
+                        async_id: Some(aid),
+                        data: data.to_vec(),
+                        offset: 0,
+                    });
+                }
                 fds.set_poll_events(fd_id, (libc::POLLIN | libc::POLLOUT) as i32);
                 return Ok((STATUS_PENDING, 0, Vec::new()));
             }
@@ -2426,13 +2525,16 @@ impl NamedPipeEngine {
                     && n < data.len()
                     && (flags & NAMED_PIPE_NONBLOCKING_MODE) == 0
                     && let Some(aid) = async_id
-                    && let Some(e) = self.ends.get_mut(end_id)
+                    && self.ends.get(end_id).is_some()
                 {
-                    e.write_q.push_back(PendingWrite {
-                        async_id: Some(aid),
-                        data: data.to_vec(),
-                        offset: n,
-                    });
+                    Self::grab_async_ref(aid, async_io, store);
+                    if let Some(e) = self.ends.get_mut(end_id) {
+                        e.write_q.push_back(PendingWrite {
+                            async_id: Some(aid),
+                            data: data.to_vec(),
+                            offset: n,
+                        });
+                    }
                     fds.set_poll_events(fd_id, (libc::POLLIN | libc::POLLOUT) as i32);
                     return Ok((STATUS_PENDING, 0, wakeups));
                 }
@@ -2443,13 +2545,16 @@ impl NamedPipeEngine {
                     return Ok((STATUS_SUCCESS, 0, Vec::new()));
                 }
                 if let Some(aid) = async_id
-                    && let Some(e) = self.ends.get_mut(end_id)
+                    && self.ends.get(end_id).is_some()
                 {
-                    e.write_q.push_back(PendingWrite {
-                        async_id: Some(aid),
-                        data: data.to_vec(),
-                        offset: 0,
-                    });
+                    Self::grab_async_ref(aid, async_io, store);
+                    if let Some(e) = self.ends.get_mut(end_id) {
+                        e.write_q.push_back(PendingWrite {
+                            async_id: Some(aid),
+                            data: data.to_vec(),
+                            offset: 0,
+                        });
+                    }
                     fds.set_poll_events(fd_id, (libc::POLLIN | libc::POLLOUT) as i32);
                     Ok((STATUS_PENDING, 0, Vec::new()))
                 } else {

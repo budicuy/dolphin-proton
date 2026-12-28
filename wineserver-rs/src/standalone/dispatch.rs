@@ -2381,6 +2381,8 @@ fn handle_read_dispatch(
                     server.flush_wakeups(wakeups);
                     server.sync_server_fd_epoll();
                     let wait = if status == STATUS_PENDING {
+                        // Pipe queue grabbed its own ref to async_obj.
+                        server.release_obj_ref_wave3b(async_obj);
                         wait_h
                     } else {
                         cleanup_request_async(server, pid, wait_h, async_obj);
@@ -2571,6 +2573,8 @@ fn handle_write_dispatch(
                     server.flush_wakeups(wakeups);
                     server.sync_server_fd_epoll();
                     let wait = if status == STATUS_PENDING {
+                        // Pipe queue grabbed its own ref to async_obj.
+                        server.release_obj_ref_wave3b(async_obj);
                         wait_h
                     } else {
                         cleanup_request_async(server, pid, wait_h, async_obj);
@@ -2779,6 +2783,8 @@ fn handle_ioctl_dispatch(
                     server.flush_wakeups(wakeups);
                     server.sync_server_fd_epoll();
                     let wait = if status == STATUS_PENDING {
+                        // Pipe queue grabbed its own ref to async_obj.
+                        server.release_obj_ref_wave3b(async_obj);
                         wait_h
                     } else {
                         cleanup_request_async(server, pid, wait_h, async_obj);
@@ -2822,6 +2828,8 @@ fn handle_ioctl_dispatch(
                     server.flush_wakeups(wakeups);
                     server.sync_server_fd_epoll();
                     let wait = if status == STATUS_PENDING {
+                        // Socket queue grabbed its own ref to async_obj.
+                        server.release_obj_ref_wave3b(async_obj);
                         wait_h
                     } else {
                         cleanup_request_async(server, pid, wait_h, async_obj);
@@ -7678,7 +7686,11 @@ mod tests {
             RequestCode::Ioctl,
             &IoctlRequest {
                 code: crate::protocol::FSCTL_PIPE_LISTEN,
-                r#async: AsyncData { handle: np_srv, ..Default::default() },
+                r#async: AsyncData {
+                    handle: np_srv,
+                    user: 0x1111_0001,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             Vec::new(),
@@ -7729,7 +7741,11 @@ mod tests {
             RequestCode::Ioctl,
             &IoctlRequest {
                 code: crate::protocol::FSCTL_PIPE_TRANSCEIVE,
-                r#async: AsyncData { handle: np_cli, ..Default::default() },
+                r#async: AsyncData {
+                    handle: np_cli,
+                    user: 0x1111_0002,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             tx_data,
@@ -7757,7 +7773,124 @@ mod tests {
         assert_eq!(reply.error(), STATUS_SUCCESS);
         assert_eq!(reply.data, b"PING");
 
-        for h in [tx_wait, listen_wait, np_cli, np_srv, ev_h, null_ro, null_rw] {
+        // Verify zero leaked Async/Iosb objects for pending pipe listen + transceive.
+        let listen_async_obj = server.procs.get(pid).unwrap().handles.get(listen_wait).unwrap().obj;
+        let tx_async_obj = server.procs.get(pid).unwrap().handles.get(tx_wait).unwrap().obj;
+        // Reply to transceive so it completes cleanly via drain_read_queue.
+        let srv_wr = make_req(
+            RequestCode::Write,
+            &WriteRequest {
+                r#async: AsyncData { handle: np_srv, ..Default::default() },
+                ..Default::default()
+            },
+            b"PONG".to_vec(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &srv_wr, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+
+        // Consume GetAsyncResult for both and close wait handles -> both Async objects must be freed.
+        for user_arg in [0x1111_0001u64, 0x1111_0002u64] {
+            let gar = make_req(
+                RequestCode::GetAsyncResult,
+                &GetAsyncResultRequest { user_arg, ..Default::default() },
+                Vec::new(),
+                32,
+            );
+            dispatch_request(&mut server, tid, &gar, &mut reply);
+            assert_eq!(reply.error(), STATUS_SUCCESS);
+        }
+        for h in [tx_wait, listen_wait] {
+            let close = make_req(
+                RequestCode::CloseHandle,
+                &CloseHandleRequest { handle: h, ..Default::default() },
+                Vec::new(),
+                0,
+            );
+            dispatch_request(&mut server, tid, &close, &mut reply);
+            assert_eq!(reply.error(), STATUS_SUCCESS);
+        }
+        assert!(
+            server.store.get(listen_async_obj).is_none(),
+            "completed FSCTL_PIPE_LISTEN Async must be freed after closing wait_h"
+        );
+        assert!(
+            server.store.get(tx_async_obj).is_none(),
+            "completed FSCTL_PIPE_TRANSCEIVE Async must be freed after closing wait_h"
+        );
+
+        // 6. Pending Socket IOCTL_AFD_POLL zero leaked Async object after close + completion.
+        let afd_req = make_req(
+            RequestCode::CreateFile,
+            &CreateFileRequest {
+                access: FILE_READ_DATA | FILE_WRITE_DATA,
+                sharing: 7,
+                ..Default::default()
+            },
+            make_obj_attr(0, OBJ_CASE_INSENSITIVE, r"\Device\Afd"),
+            0,
+        );
+        dispatch_request(&mut server, tid, &afd_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let sock_h = decode_req::<CreateFileReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .handle;
+        // IOCTL_AFD_POLL payload: timeout=0 (i64), count=1 (u32), exclusive=0 (u32),
+        // handle=sock_h (u64), events=AFD_POLL_READ (u32), status=0 (u32) -> 32 bytes.
+        let mut poll_in = Vec::with_capacity(32);
+        poll_in.extend_from_slice(&0i64.to_le_bytes()); // timeout = 0 (immediate)
+        poll_in.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+        poll_in.extend_from_slice(&0u32.to_le_bytes()); // exclusive = 0
+        poll_in.extend_from_slice(&(sock_h as u64).to_le_bytes());
+        poll_in.extend_from_slice(&crate::protocol::AFD_POLL_READ.to_le_bytes());
+        poll_in.extend_from_slice(&0u32.to_le_bytes());
+        let poll_req = make_req(
+            RequestCode::Ioctl,
+            &IoctlRequest {
+                code: crate::protocol::IOCTL_AFD_POLL,
+                r#async: AsyncData {
+                    handle: sock_h,
+                    user: 0xABCD_1234,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            poll_in,
+            32,
+        );
+        dispatch_request(&mut server, tid, &poll_req, &mut reply);
+        assert_eq!(reply.error(), STATUS_PENDING);
+        let poll_wait = decode_req::<IoctlReply>(&RawRequest {
+            fixed: reply.fixed,
+            data: Vec::new(),
+        })
+        .wait;
+        let poll_async_obj = server.procs.get(pid).unwrap().handles.get(poll_wait).unwrap().obj;
+        // Consume GetAsyncResult and close wait handle -> Async must be freed completely.
+        let gar = make_req(
+            RequestCode::GetAsyncResult,
+            &GetAsyncResultRequest { user_arg: 0xABCD_1234, ..Default::default() },
+            Vec::new(),
+            32,
+        );
+        dispatch_request(&mut server, tid, &gar, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let close_pw = make_req(
+            RequestCode::CloseHandle,
+            &CloseHandleRequest { handle: poll_wait, ..Default::default() },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &close_pw, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        assert!(
+            server.store.get(poll_async_obj).is_none(),
+            "completed IOCTL_AFD_POLL Async must be freed after GetAsyncResult + CloseHandle"
+        );
+
+        for h in [sock_h, np_cli, np_srv, ev_h, null_ro, null_rw] {
             let close = make_req(
                 RequestCode::CloseHandle,
                 &CloseHandleRequest { handle: h, ..Default::default() },

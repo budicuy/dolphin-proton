@@ -166,6 +166,8 @@ pub struct FsyncShm {
     pages: Vec<Option<NonNull<u8>>>,
     free_map: Vec<u64>,
     search_start_hint: usize,
+    /// Per-process grab counts: `pid -> (shm_idx -> grab_count)`.
+    pid_refs: HashMap<u32, HashMap<u32, u32>>,
 }
 
 impl FsyncShm {
@@ -208,6 +210,7 @@ impl FsyncShm {
             pages: Vec::new(),
             free_map,
             search_start_hint: 0,
+            pid_refs: HashMap::new(),
         })
     }
 
@@ -381,17 +384,35 @@ impl FsyncShm {
         }
     }
 
-    pub fn grab_slot_for_process(&self, idx: u32, pid: u32) -> Result<u32, u32> {
+    pub fn grab_slot_for_process(&mut self, idx: u32, pid: u32) -> Result<u32, u32> {
+        let cur_pid_refs = self
+            .pid_refs
+            .get(&pid)
+            .and_then(|slots| slots.get(&idx))
+            .copied()
+            .unwrap_or(0);
+        if cur_pid_refs == u32::MAX {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
         let grabbed = self.grab_slot(idx)?;
         if let Some(slot) = self.mapped_slot_ptr(grabbed) {
             unsafe {
                 AtomicI32::from_ptr(slot.add(3)).store(pid as i32, AtomicOrdering::SeqCst);
             }
         }
+        *self
+            .pid_refs
+            .entry(pid)
+            .or_default()
+            .entry(grabbed)
+            .or_insert(0) += 1;
         Ok(grabbed)
     }
 
-    pub fn free_slot(&mut self, idx: u32) -> Result<(), u32> {
+    fn free_slot_n(&mut self, idx: u32, count: u32) -> Result<(), u32> {
+        if count == 0 {
+            return Ok(());
+        }
         let Some(slot) = self.mapped_slot_ptr(idx) else {
             return Err(STATUS_INVALID_PARAMETER);
         };
@@ -401,21 +422,51 @@ impl FsyncShm {
             if cur <= 0 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
+            let dec = i32::try_from(count).map_or(cur, |c| c.min(cur));
+            let next = cur - dec;
             match ref_cnt.compare_exchange_weak(
                 cur,
-                cur - 1,
+                next,
                 AtomicOrdering::SeqCst,
                 AtomicOrdering::SeqCst,
             ) {
                 Ok(_) => {
-                    if cur == 1 {
+                    if next == 0 {
                         self.release_idx_bit(idx);
                     }
                     return Ok(());
                 }
-                Err(next) => cur = next,
+                Err(observed) => cur = observed,
             }
         }
+    }
+
+    pub fn free_slot(&mut self, idx: u32) -> Result<(), u32> {
+        self.free_slot_n(idx, 1)
+    }
+
+    pub fn free_slot_for_process(&mut self, idx: u32, pid: u32) -> Result<(), u32> {
+        let held = self
+            .pid_refs
+            .get(&pid)
+            .and_then(|slots| slots.get(&idx))
+            .copied()
+            .unwrap_or(0);
+        if held == 0 {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        self.free_slot_n(idx, 1)?;
+        if let Some(slots) = self.pid_refs.get_mut(&pid) {
+            if held == 1 {
+                slots.remove(&idx);
+                if slots.is_empty() {
+                    self.pid_refs.remove(&pid);
+                }
+            } else if let Some(entry) = slots.get_mut(&idx) {
+                *entry -= 1;
+            }
+        }
+        Ok(())
     }
 
     pub fn set_event(&self, idx: u32) {
@@ -442,51 +493,35 @@ impl FsyncShm {
             return;
         };
         let owner = unsafe { AtomicI32::from_ptr(slot) };
+        let count = unsafe { AtomicI32::from_ptr(slot.add(1)) };
+        let expected = tid as i32;
+        if owner.load(AtomicOrdering::SeqCst) != expected {
+            return;
+        }
+        // `tid` is dead/quiescent, so clear recursion count before publishing `-1`
+        // to avoid clobbering a new owner's count after the CAS.
+        count.store(0, AtomicOrdering::SeqCst);
         if owner
             .compare_exchange(
-                tid as i32,
+                expected,
                 -1,
                 AtomicOrdering::SeqCst,
                 AtomicOrdering::SeqCst,
             )
             .is_ok()
         {
-            unsafe {
-                AtomicI32::from_ptr(slot.add(1)).store(0, AtomicOrdering::SeqCst);
-            }
             futex_wake(slot, i32::MAX);
         }
     }
 
-    /// Reclaims slots whose last referencing process matches `pid` and whose
-    /// refcount has dropped to `1`, matching Wine C `fsync_cleanup_process_shm_indices`.
+    /// Reclaims every SHM slot reference still held by `pid` without touching
+    /// the server's own reference or references owned by other live processes.
     pub fn cleanup_process(&mut self, pid: u32) {
-        let target_pid = pid as i32;
-        let mut to_free = Vec::new();
-        for word_idx in 0..self.free_map.len() {
-            let word = self.free_map[word_idx];
-            if word == u64::MAX {
-                continue;
-            }
-            let start_bit = usize::from(word_idx == 0);
-            for bit in start_bit..FSYNC_BITS_PER_WORD {
-                if (word & (1u64 << bit)) != 0 {
-                    continue;
-                }
-                let idx = (word_idx * FSYNC_BITS_PER_WORD + bit) as u32;
-                if let Some(slot) = self.mapped_slot_ptr(idx) {
-                    let last_pid =
-                        unsafe { AtomicI32::from_ptr(slot.add(3)).load(AtomicOrdering::SeqCst) };
-                    let refs =
-                        unsafe { AtomicI32::from_ptr(slot.add(2)).load(AtomicOrdering::SeqCst) };
-                    if last_pid == target_pid && refs == 1 {
-                        to_free.push(idx);
-                    }
-                }
-            }
-        }
-        for idx in to_free {
-            let _ = self.free_slot(idx);
+        let Some(owned) = self.pid_refs.remove(&pid) else {
+            return;
+        };
+        for (idx, grab_count) in owned {
+            let _ = self.free_slot_n(idx, grab_count);
         }
     }
 
@@ -929,7 +964,7 @@ impl SyncEngine {
     }
 
     pub fn export_inproc_sync(
-        &self,
+        &mut self,
         h: &InprocSyncHandle,
         manual: bool,
         internal: bool,
@@ -953,7 +988,7 @@ impl SyncEngine {
                 fd: s.as_raw_fd(),
             }),
             (SyncTier::Fsync, InprocSyncHandle::Fsync { shm_idx, ty }) => {
-                let shm = self.fsync.as_ref().ok_or(STATUS_NOT_IMPLEMENTED)?;
+                let shm = self.fsync.as_mut().ok_or(STATUS_NOT_IMPLEMENTED)?;
                 let grabbed = shm.grab_slot_for_process(*shm_idx, pid)?;
                 let wire_ty = match ty {
                     InprocSyncType::Internal => {
@@ -984,7 +1019,7 @@ impl SyncEngine {
     }
 
     pub fn get_inproc_sync_for_obj(
-        &self,
+        &mut self,
         obj: ObjectId,
         store: &ObjectStore,
         pid: u32,
@@ -993,40 +1028,80 @@ impl SyncEngine {
             return Err(STATUS_NOT_IMPLEMENTED);
         }
         let hdr = store.get(obj).ok_or(STATUS_INVALID_HANDLE)?;
-        match hdr.kind {
+        let (shm_idx, ty, manual, internal) = match hdr.kind {
             ObjectKind::Event(idx) => {
                 let ev = self.events.get(idx).ok_or(STATUS_NOT_IMPLEMENTED)?;
                 let h = ev.inproc.as_ref().ok_or(STATUS_NOT_IMPLEMENTED)?;
-                self.export_inproc_sync(h, ev.manual, false, pid)
+                match h {
+                    InprocSyncHandle::Fsync { shm_idx, ty } => (*shm_idx, *ty, ev.manual, false),
+                    _ => return self.export_ntsync_handle(h, false),
+                }
             }
             ObjectKind::Mutex(idx) => {
                 let mtx = self.mutexes.get(idx).ok_or(STATUS_NOT_IMPLEMENTED)?;
                 let h = mtx.inproc.as_ref().ok_or(STATUS_NOT_IMPLEMENTED)?;
-                self.export_inproc_sync(h, false, false, pid)
+                match h {
+                    InprocSyncHandle::Fsync { shm_idx, ty } => (*shm_idx, *ty, false, false),
+                    _ => return self.export_ntsync_handle(h, false),
+                }
             }
             ObjectKind::Semaphore(idx) => {
                 let sem = self.semaphores.get(idx).ok_or(STATUS_NOT_IMPLEMENTED)?;
                 let h = sem.inproc.as_ref().ok_or(STATUS_NOT_IMPLEMENTED)?;
-                self.export_inproc_sync(h, false, false, pid)
+                match h {
+                    InprocSyncHandle::Fsync { shm_idx, ty } => (*shm_idx, *ty, false, false),
+                    _ => return self.export_ntsync_handle(h, false),
+                }
             }
             ObjectKind::Timer(idx) => {
                 let tmr = self.timers.get(idx).ok_or(STATUS_NOT_IMPLEMENTED)?;
                 let h = tmr.inproc.as_ref().ok_or(STATUS_NOT_IMPLEMENTED)?;
                 // Timer internal sync is always a manual-reset internal event.
-                self.export_inproc_sync(h, true, true, pid)
+                match h {
+                    InprocSyncHandle::Fsync { shm_idx, ty } => (*shm_idx, *ty, true, true),
+                    _ => return self.export_ntsync_handle(h, true),
+                }
             }
+            _ => return Err(STATUS_NOT_IMPLEMENTED),
+        };
+        let handle = InprocSyncHandle::Fsync { shm_idx, ty };
+        self.export_inproc_sync(&handle, manual, internal, pid)
+    }
+
+    fn export_ntsync_handle(
+        &self,
+        h: &InprocSyncHandle,
+        internal: bool,
+    ) -> Result<InprocSyncTarget, u32> {
+        match (self.tier, h) {
+            (SyncTier::Ntsync, InprocSyncHandle::NtsyncEvent(ev)) => Ok(InprocSyncTarget::Ntsync {
+                ty: if internal {
+                    InprocSyncType::Internal as i32
+                } else {
+                    InprocSyncType::Event as i32
+                },
+                fd: ev.as_raw_fd(),
+            }),
+            (SyncTier::Ntsync, InprocSyncHandle::NtsyncMutex(m)) => Ok(InprocSyncTarget::Ntsync {
+                ty: InprocSyncType::Mutex as i32,
+                fd: m.as_raw_fd(),
+            }),
+            (SyncTier::Ntsync, InprocSyncHandle::NtsyncSem(s)) => Ok(InprocSyncTarget::Ntsync {
+                ty: InprocSyncType::Semaphore as i32,
+                fd: s.as_raw_fd(),
+            }),
             _ => Err(STATUS_NOT_IMPLEMENTED),
         }
     }
 
-    pub fn fsync_free_shm_idx(&mut self, shm_idx: u32) -> u32 {
+    pub fn fsync_free_shm_idx(&mut self, shm_idx: u32, pid: u32) -> u32 {
         if self.tier != SyncTier::Fsync {
             return STATUS_NOT_IMPLEMENTED;
         }
         let Some(shm) = self.fsync.as_mut() else {
             return STATUS_NOT_IMPLEMENTED;
         };
-        match shm.free_slot(shm_idx) {
+        match shm.free_slot_for_process(shm_idx, pid) {
             Ok(()) => STATUS_SUCCESS,
             Err(err) => err,
         }
@@ -2000,7 +2075,7 @@ impl SyncEngine {
                         .fsync
                         .as_ref()
                         .and_then(|s| s.read_slot(*shm_idx))
-                        .is_some_and(|w| w[1] == 0 || w[0] == tid as i32 || w[0] == -1),
+                        .is_some_and(|w| w[0] == 0 || w[0] == tid as i32 || w[0] == -1),
                     Some(_) => false,
                 }
             }
@@ -2624,6 +2699,26 @@ mod tests {
             assert_eq!(tmr_ty, FsyncType::ManualServer as i32);
             assert!(tmr_idx >= 1);
 
+            // Mutex with w[0] = other_tid and w[1] = 0 must NOT report signaled.
+            {
+                let shm = eng2.fsync_shm().unwrap();
+                let slot = shm.mapped_slot_ptr(mtx_idx).unwrap();
+                unsafe {
+                    AtomicI32::from_ptr(slot.add(1)).store(0, AtomicOrdering::SeqCst);
+                }
+                assert_eq!(shm.read_slot(mtx_idx).unwrap()[0], 77);
+                assert_eq!(shm.read_slot(mtx_idx).unwrap()[1], 0);
+            }
+            assert!(!eng2.is_signaled(mtx.obj, &store2, 88));
+            assert!(eng2.is_signaled(mtx.obj, &store2, 77));
+            {
+                let shm = eng2.fsync_shm().unwrap();
+                let slot = shm.mapped_slot_ptr(mtx_idx).unwrap();
+                unsafe {
+                    AtomicI32::from_ptr(slot.add(1)).store(1, AtomicOrdering::SeqCst);
+                }
+            }
+
             // Futex word mutations on set_event / reset_event / abandon_mutex
             {
                 let shm = eng2.fsync_shm().unwrap();
@@ -2652,10 +2747,17 @@ mod tests {
                 .unwrap();
             assert_eq!(eng2.fsync_shm().unwrap().read_slot(tmr_idx).unwrap()[0], 0);
 
-            // fsync_free_shm_idx valid + invalid (0 / out-of-range)
-            assert_eq!(eng2.fsync_free_shm_idx(0), STATUS_INVALID_PARAMETER);
-            assert_eq!(eng2.fsync_free_shm_idx(u32::MAX), STATUS_INVALID_PARAMETER);
-            assert_eq!(eng2.fsync_free_shm_idx(ev_m_idx), STATUS_SUCCESS);
+            // fsync_free_shm_idx valid + invalid (0 / out-of-range / wrong pid / double free)
+            assert_eq!(eng2.fsync_free_shm_idx(0, 0x44), STATUS_INVALID_PARAMETER);
+            assert_eq!(eng2.fsync_free_shm_idx(u32::MAX, 0x44), STATUS_INVALID_PARAMETER);
+            assert_eq!(eng2.fsync_free_shm_idx(ev_m_idx, 0x99), STATUS_INVALID_PARAMETER);
+            assert_eq!(eng2.fsync_free_shm_idx(ev_m_idx, 0x44), STATUS_SUCCESS);
+            // Process A already freed; second free and cleanup_process must preserve server ref.
+            assert_eq!(eng2.fsync_free_shm_idx(ev_m_idx, 0x44), STATUS_INVALID_PARAMETER);
+            assert_eq!(eng2.fsync_shm().unwrap().read_slot(ev_m_idx).unwrap()[2], 1);
+            eng2.fsync_shm_mut().unwrap().cleanup_process(0x44);
+            assert!(eng2.fsync_shm().unwrap().is_allocated(ev_m_idx));
+            assert_eq!(eng2.fsync_shm().unwrap().read_slot(ev_m_idx).unwrap()[2], 1);
             assert_eq!(eng2.event_op(&store2, &handles2, ev_m.handle, EVENT_OP_SET), Err(STATUS_NOT_IMPLEMENTED));
 
             drop(eng2);
@@ -2664,23 +2766,50 @@ mod tests {
             eprintln!("[sync test] futex_waitv unavailable, tier={:?}", eng2.tier());
         }
 
-        // Direct FsyncShm allocator, refcount, and cleanup_process test
+        // Direct FsyncShm per-process ref tracking and cleanup_process tests
         let direct_ino = unique_ino();
         let direct_path = format!("/dev/shm{}", format_fsync_shm_name(direct_ino));
         if let Ok(mut shm) = FsyncShm::open(direct_ino) {
             assert!(Path::new(&direct_path).exists());
+
+            // (a) Process A grabs, frees, and exits while server object stays live.
             let idx = shm.alloc_slot(0, 0xdead_beef_u32 as i32).unwrap();
             assert!(idx >= 1);
             assert_eq!(shm.grab_slot_for_process(idx, 555).unwrap(), idx);
             assert_eq!(shm.read_slot(idx).unwrap()[2], 2);
             assert_eq!(shm.read_slot(idx).unwrap()[3], 555);
-            // Server drops its ref -> refcount == 1, last_pid == 555
-            shm.free_slot(idx).unwrap();
+            shm.free_slot_for_process(idx, 555).unwrap();
             assert_eq!(shm.read_slot(idx).unwrap()[2], 1);
-            // cleanup_process(555) reclaims orphaned slot
+            // Second free by 555 must fail and leave server ref intact.
+            assert_eq!(
+                shm.free_slot_for_process(idx, 555),
+                Err(STATUS_INVALID_PARAMETER)
+            );
+            assert_eq!(shm.read_slot(idx).unwrap()[2], 1);
             shm.cleanup_process(555);
+            assert!(shm.is_allocated(idx));
+            assert_eq!(shm.read_slot(idx).unwrap()[2], 1);
+
+            // (b) Process A (555) and Process B (666) both grab the same slot;
+            // A crashes without freeing -> only A's ref is reclaimed; B & server survive.
+            assert_eq!(shm.grab_slot_for_process(idx, 555).unwrap(), idx);
+            assert_eq!(shm.grab_slot_for_process(idx, 666).unwrap(), idx);
+            assert_eq!(shm.read_slot(idx).unwrap()[2], 3);
+            shm.cleanup_process(555);
+            assert!(shm.is_allocated(idx));
+            assert_eq!(shm.read_slot(idx).unwrap()[2], 2);
+            assert_eq!(
+                shm.free_slot_for_process(idx, 555),
+                Err(STATUS_INVALID_PARAMETER)
+            );
+            // B frees and server destroys -> slot returns to free list and is reused.
+            shm.free_slot_for_process(idx, 666).unwrap();
+            assert_eq!(shm.read_slot(idx).unwrap()[2], 1);
+            shm.free_slot(idx).unwrap();
+            assert!(!shm.is_allocated(idx));
             let idx2 = shm.alloc_slot(1, 0).unwrap();
             assert_eq!(idx2, idx);
+
             drop(shm);
             assert!(!Path::new(&direct_path).exists());
         }

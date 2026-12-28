@@ -11,6 +11,7 @@ pub mod namespace;
 pub mod object;
 pub mod process;
 pub mod select;
+pub mod sock;
 pub mod sync;
 pub mod thread;
 pub mod token;

@@ -142,8 +142,25 @@ impl Sid {
         }
     }
 
+    /// Mirrors Wine C `init_user_sid()` (`server/token.c:224-251`): derives domain
+    /// subauthorities from the first 16 hex chars of `/etc/machine-id` and `getuid()`.
     pub fn local_user() -> Self {
-        Self::new([0, 0, 0, 0, 0, 5], &[21, 0, 0, 0, 1000])
+        static SUBS: std::sync::OnceLock<(u32, u32, u32)> = std::sync::OnceLock::new();
+        let &(sub1, sub2, uid) = SUBS.get_or_init(|| {
+            let mut s1 = 0u32;
+            let mut s2 = 0u32;
+            if let Ok(text) = std::fs::read_to_string("/etc/machine-id") {
+                let hex: String = text.trim().chars().take(16).collect();
+                if hex.len() == 16
+                    && let Ok(id) = u64::from_str_radix(&hex, 16)
+                {
+                    s1 = (id >> 32) as u32;
+                    s2 = (id & 0xFFFF_FFFF) as u32;
+                }
+            }
+            (s1, s2, unsafe { libc::getuid() })
+        });
+        Self::new([0, 0, 0, 0, 0, 5], &[21, sub1, sub2, uid, 1000])
     }
 
     pub fn builtin_admins() -> Self {

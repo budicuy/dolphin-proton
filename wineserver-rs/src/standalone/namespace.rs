@@ -347,7 +347,8 @@ impl Namespace {
 
     pub fn full_object_name(&self, store: &ObjectStore, mut obj: ObjectId) -> Vec<u16> {
         if obj == self.root {
-            return vec![BACKSLASH];
+            // Wine C default_get_full_name (server/object.c:280-286): root has NULL name.
+            return Vec::new();
         }
         let mut parts: Vec<&[u16]> = Vec::new();
         let mut steps = 0usize;
@@ -500,7 +501,7 @@ mod tests {
             ns.full_object_name(&store, s1_bno.object),
             ascii_to_utf16(r"\Sessions\1\BaseNamedObjects")
         );
-        assert_eq!(ns.full_object_name(&store, ns.root), ascii_to_utf16(r"\"));
+        assert!(ns.full_object_name(&store, ns.root).is_empty());
     }
 
     #[test]

@@ -22,8 +22,19 @@ const TICKS_1601_TO_1970: i128 = 86_400 * (369 * 365 + 89) * 10_000_000;
 const NS_PER_TICK: i128 = 100;
 const SELF_SUSPEND_FLAG: u32 = 0x8000_0000;
 
-/// Returns current `CLOCK_MONOTONIC` timestamp in nanoseconds.
+/// Returns current `CLOCK_MONOTONIC_RAW` (matching Wine C `monotonic_counter()`),
+/// falling back to `CLOCK_MONOTONIC`, in nanoseconds.
 pub fn clock_monotonic_ns() -> i64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut ts) } == 0 {
+        return ts
+            .tv_sec
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec);
+    }
     clock_ns(libc::CLOCK_MONOTONIC)
 }
 
@@ -46,19 +57,22 @@ fn clock_ns(clk: libc::clockid_t) -> i64 {
         .saturating_add(ts.tv_nsec)
 }
 
-/// Converts NT `timeout_t` (100ns ticks) to a `CLOCK_MONOTONIC` deadline in nanoseconds.
+/// Converts Wine `abstime_t` (100ns ticks, `server/file.h:152-156`) to a
+/// monotonic deadline in nanoseconds matching `clock_monotonic_ns()`.
 ///
 /// - `TIMEOUT_INFINITE` (`i64::MAX`) returns `None`.
-/// - `< 0` is a relative duration in 100ns ticks added to `now_mono_ns`.
-/// - `>= 0` is an absolute UTC timestamp in 100ns ticks since 1601-01-01,
-///   converted to `CLOCK_MONOTONIC` via delta against `now_real_ns`.
+/// - `< 0` is `-monotonic_deadline_ticks` (`CLOCK_MONOTONIC_RAW` in 100ns ticks);
+///   deadlines already in the past clamp to `now_mono_ns`.
+/// - `== 0` returns `Some(now_mono_ns)` (immediate timeout).
+/// - `> 0` is an absolute UTC timestamp in 100ns ticks since 1601-01-01,
+///   converted to monotonic time via delta against `now_real_ns`.
 pub fn timeout_to_deadline_ns(timeout: i64, now_mono_ns: i64, now_real_ns: i64) -> Option<i64> {
     if timeout == TIMEOUT_INFINITE {
         return None;
     }
     if timeout < 0 {
-        let rel_ns = (-(timeout as i128)).saturating_mul(NS_PER_TICK);
-        let deadline = (now_mono_ns as i128).saturating_add(rel_ns);
+        let target_mono_ns = (-(timeout as i128)).saturating_mul(NS_PER_TICK);
+        let deadline = target_mono_ns.max(now_mono_ns as i128);
         return Some(deadline.clamp(i64::MIN as i128, i64::MAX as i128) as i64);
     }
     if timeout == 0 {
@@ -1684,9 +1698,16 @@ mod tests {
         let now_real = unix_secs * 1_000_000_000;
         let ticks_1601_to_1970 = 116_444_736_000_000_000i64;
 
+        let now_mono_ticks = now_mono / 100;
         assert_eq!(timeout_to_deadline_ns(TIMEOUT_INFINITE, now_mono, now_real), None);
+        // Past monotonic deadline clamps to now_mono (Wine C abstime_to_timeout).
         assert_eq!(
             timeout_to_deadline_ns(-5_000_000, now_mono, now_real),
+            Some(now_mono)
+        );
+        // Future monotonic deadline = -(now_mono_ticks + delta_ticks).
+        assert_eq!(
+            timeout_to_deadline_ns(-(now_mono_ticks + 5_000_000), now_mono, now_real),
             Some(now_mono + 500_000_000)
         );
         assert_eq!(
@@ -1701,7 +1722,7 @@ mod tests {
             .unwrap();
         let (w_op, w_sz) = make_wait_op(SelectOpcode::Wait, &[ev.handle]);
         let res = env.select.select_op(
-            1, 40, 400, SELECT_INTERRUPTIBLE, -1_000_000, &w_op, w_sz, 0, ApcResult::default(),
+            1, 40, 400, SELECT_INTERRUPTIBLE, -(now_mono_ticks + 1_000_000), &w_op, w_sz, 0, ApcResult::default(),
             &mut env.store, &mut handles, &mut env.sync, now_mono, now_real,
         );
         assert_eq!(res.status, STATUS_PENDING);
@@ -1752,7 +1773,7 @@ mod tests {
 
         // Timeout expiration wakes non-suspended waiter.
         let res = env.select.select_op(
-            1, 42, 402, 0, -2_000_000, &none_op, none_sz, 0, ApcResult::default(),
+            1, 42, 402, 0, -(now_mono_ticks + 2_000_000), &none_op, none_sz, 0, ApcResult::default(),
             &mut env.store, &mut target_handles, &mut env.sync, now_mono, now_real,
         );
         assert_eq!(res.status, STATUS_PENDING);

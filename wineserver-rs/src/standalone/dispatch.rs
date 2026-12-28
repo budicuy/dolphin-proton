@@ -863,7 +863,8 @@ fn handle_get_object_info(server: &StandaloneServer, tid: u32, req: &RawRequest,
         reply,
         &GetObjectInfoReply {
             access,
-            ref_count: hdr.ref_count,
+            // Wine C server/handle.c:713-717 holds a temporary ref from get_handle_obj.
+            ref_count: hdr.ref_count.saturating_add(1),
             handle_count: hdr.handle_count,
             ..Default::default()
         },

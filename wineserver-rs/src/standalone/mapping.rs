@@ -158,6 +158,8 @@ const TICKS_PER_SEC: i64 = 10_000_000;
 const MFD_EXEC_FLAG: libc::c_uint = 0x0010;
 const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
 const HANDLE_FLAG_INHERIT: u32 = crate::protocol::HANDLE_FLAG_INHERIT;
+const SHARED_COPY_CHUNK_SIZE: usize = 64 * 1024;
+const MAX_SHARED_MAPPING_SIZE: u64 = 256 * 1024 * 1024;
 const PE_IMAGE_INFO_SIZE: usize = core::mem::size_of::<PeImageInfo>();
 const _: () = assert!(PE_IMAGE_INFO_SIZE == 96);
 
@@ -1117,7 +1119,7 @@ impl MappingEngine {
     }
 
     fn grab_fd(&mut self, fd_id: FdId) {
-        *self.fd_refs.entry(fd_id).or_insert(1) += 1;
+        *self.fd_refs.entry(fd_id).or_insert(0) += 1;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1245,19 +1247,28 @@ impl MappingEngine {
         align_mask: u64,
     ) -> Result<Option<SharedMapId>, u32> {
         let mut total_size = 0u64;
-        let mut max_size = 0u64;
+        let pe_file_size = fstat_fd(unix_fd)?.st_size.max(0) as u64;
         for sec in sections {
             if (sec.characteristics & IMAGE_SCN_MEM_SHARED) != 0
                 && (sec.characteristics & IMAGE_SCN_MEM_WRITE) != 0
             {
-                let (map_size, _file_start, file_size) =
+                let (map_size, file_start, file_size) =
                     section_sizes(sec, align_mask).ok_or(STATUS_INVALID_FILE_FOR_SECTION)?;
-                if file_size > max_size {
-                    max_size = file_size;
-                }
                 total_size = total_size
                     .checked_add(map_size)
                     .ok_or(STATUS_INVALID_FILE_FOR_SECTION)?;
+                if total_size > MAX_SHARED_MAPPING_SIZE {
+                    return Err(STATUS_INVALID_FILE_FOR_SECTION);
+                }
+                if sec.pointer_to_raw_data != 0 && file_size > 0 {
+                    if file_start > pe_file_size {
+                        return Err(STATUS_INVALID_FILE_FOR_SECTION);
+                    }
+                    let avail = pe_file_size - file_start;
+                    if file_size > avail && file_size - avail >= 0x200 {
+                        return Err(STATUS_INVALID_FILE_FOR_SECTION);
+                    }
+                }
             }
         }
         if total_size == 0 {
@@ -1269,7 +1280,7 @@ impl MappingEngine {
 
         let shared_owned = create_temp_file_in_dir(&self.server_dir, total_size)?;
         let shared_raw = shared_owned.as_raw_fd();
-        let mut buffer = vec![0u8; max_size as usize];
+        let mut buffer = vec![0u8; SHARED_COPY_CHUNK_SIZE];
         let mut shared_pos = 0u64;
         for sec in sections {
             if (sec.characteristics & IMAGE_SCN_MEM_SHARED) == 0
@@ -1277,31 +1288,42 @@ impl MappingEngine {
             {
                 continue;
             }
-            let (map_size, mut read_pos, mut file_size) =
+            let (map_size, mut read_pos, file_size) =
                 section_sizes(sec, align_mask).ok_or(STATUS_INVALID_FILE_FOR_SECTION)?;
-            let write_pos = shared_pos;
+            let mut write_pos = shared_pos;
             shared_pos = shared_pos
                 .checked_add(map_size)
                 .ok_or(STATUS_INVALID_FILE_FOR_SECTION)?;
             if sec.pointer_to_raw_data == 0 || file_size == 0 {
                 continue;
             }
-            let mut to_read = file_size as usize;
-            while to_read > 0 {
-                let off = file_size as usize - to_read;
-                let res = pread_some(unix_fd, &mut buffer[off..file_size as usize], read_pos);
-                if res == 0 && to_read < 0x200 {
-                    // Partial sector at EOF is not an error (`mapping.c:752`).
-                    file_size -= to_read as u64;
+            let mut remaining = file_size;
+            while remaining > 0 {
+                let chunk = (remaining as usize).min(SHARED_COPY_CHUNK_SIZE);
+                let mut done = 0usize;
+                let mut hit_eof = false;
+                while done < chunk {
+                    let res = pread_some(unix_fd, &mut buffer[done..chunk], read_pos);
+                    if res == 0 && (remaining - done as u64) < 0x200 {
+                        // Partial sector at EOF is not an error (`mapping.c:752`).
+                        hit_eof = true;
+                        break;
+                    }
+                    if res <= 0 {
+                        return Err(STATUS_INVALID_FILE_FOR_SECTION);
+                    }
+                    done += res as usize;
+                    read_pos += res as u64;
+                }
+                if done > 0 {
+                    pwrite_full(shared_raw, &buffer[..done], write_pos)?;
+                    write_pos += done as u64;
+                }
+                if hit_eof {
                     break;
                 }
-                if res <= 0 {
-                    return Err(STATUS_INVALID_FILE_FOR_SECTION);
-                }
-                to_read -= res as usize;
-                read_pos += res as u64;
+                remaining -= chunk as u64;
             }
-            pwrite_full(shared_raw, &buffer[..file_size as usize], write_pos)?;
         }
 
         let shared_fd_id = fd_core.create_anonymous_fd(
@@ -1805,6 +1827,7 @@ impl MappingEngine {
         } = slot
             && let Err(e) = ns.insert_named(store, parent_dir, leaf, map_obj, case_insensitive)
         {
+            let _ = store.make_temporary(map_obj);
             let _ = store.release(map_obj);
             let mut sel = SelectEngine::new();
             let mut comp = CompletionEngine::new();
@@ -1823,6 +1846,7 @@ impl MappingEngine {
         ) {
             Ok(h) => h,
             Err(e) => {
+                let _ = store.make_temporary(map_obj);
                 let _ = store.release(map_obj);
                 let mut sel = SelectEngine::new();
                 let mut comp = CompletionEngine::new();
@@ -2296,7 +2320,11 @@ impl MappingEngine {
                 Err(e) => return (err_reply(e), Vec::new()),
             };
             let removed = proc.views.remove(idx);
-            if removed.fd.is_some() && proc.exe_file == removed.fd {
+            if idx == 0
+                && (removed.flags & SEC_IMAGE) != 0
+                && removed.fd.is_some()
+                && proc.exe_file == removed.fd
+            {
                 proc.exe_file = None;
             }
             removed
@@ -2759,13 +2787,31 @@ impl SharedObjRef {
 
     pub fn write_with<F: FnOnce(&mut [u8])>(&self, f: F) {
         unsafe {
-            let seq_p = self.ptr.cast::<AtomicI64>();
-            let cur = (*seq_p).load(Ordering::Relaxed);
-            (*seq_p).store(cur.wrapping_add(1), Ordering::Release);
-            let payload = std::slice::from_raw_parts_mut(self.ptr.add(SHARED_OBJECT_HEADER_SIZE), self.size);
-            f(payload);
-            (*seq_p).store(cur.wrapping_add(2), Ordering::Release);
+            shared_write_with(self.ptr, || {
+                let payload = std::slice::from_raw_parts_mut(
+                    self.ptr.add(SHARED_OBJECT_HEADER_SIZE),
+                    self.size,
+                );
+                f(payload);
+            });
         }
+    }
+}
+
+#[inline]
+unsafe fn shared_write_with<F: FnOnce()>(slot_ptr: *mut u8, f: F) {
+    unsafe {
+        let seq_p = slot_ptr.cast::<AtomicI64>();
+        let cur = (*seq_p).load(Ordering::Relaxed);
+        let odd = if (cur & 1) == 0 {
+            cur.wrapping_add(1)
+        } else {
+            cur
+        };
+        (*seq_p).store(odd, Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        f();
+        (*seq_p).store(odd.wrapping_add(1), Ordering::Release);
     }
 }
 
@@ -2892,7 +2938,7 @@ impl SessionShm {
             return None;
         }
         grow_file_raw(self.backing_fd.as_raw_fd(), new_size).ok()?;
-        let delta = (new_size - old_size) as usize;
+        let delta = usize::try_from(new_size - old_size).ok()?;
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -2919,7 +2965,10 @@ impl SessionShm {
 
     pub fn alloc_shared_object(&mut self, shm_size: usize) -> Option<SharedObjRef> {
         let payload_size = shm_size.max(OBJECT_SHM_SIZE);
-        let total_size = (SHARED_OBJECT_HEADER_SIZE.checked_add(payload_size)? + 7) & !7;
+        let total_size = SHARED_OBJECT_HEADER_SIZE
+            .checked_add(payload_size)?
+            .checked_add(7)?
+            & !7;
         let min_total = (SHARED_OBJECT_HEADER_SIZE + OBJECT_SHM_SIZE + 7) & !7;
 
         let (offset, slot_ptr, slot_payload) = if let Some(pos) = self.free_objects.iter().position(|s| {
@@ -2952,14 +3001,10 @@ impl SessionShm {
         let id = self.last_object_id;
 
         unsafe {
-            let seq_p = slot_ptr.cast::<AtomicI64>();
-            let id_p = slot_ptr.add(8).cast::<AtomicU64>();
-            let cur = (*seq_p).load(Ordering::Relaxed);
-            let odd = if (cur & 1) == 0 { cur.wrapping_add(1) } else { cur };
-            (*seq_p).store(odd, Ordering::Release);
-            std::ptr::write_bytes(slot_ptr.add(SHARED_OBJECT_HEADER_SIZE), 0, slot_payload);
-            (*id_p).store(id, Ordering::Release);
-            (*seq_p).store(odd.wrapping_add(1), Ordering::Release);
+            shared_write_with(slot_ptr, || {
+                std::ptr::write_bytes(slot_ptr.add(SHARED_OBJECT_HEADER_SIZE), 0, slot_payload);
+                (*(slot_ptr.add(8).cast::<AtomicU64>())).store(id, Ordering::Release);
+            });
         }
 
         Some(SharedObjRef {
@@ -2971,18 +3016,14 @@ impl SessionShm {
     }
 
     pub fn free_shared_object(&mut self, obj: &SharedObjRef) {
-        if obj.offset < SESSION_SHM_SIZE as u64 || obj.read_id() == 0 {
+        if obj.offset < SESSION_SHM_SIZE as u64 || obj.read_id() == 0 || obj.read_id() != obj.id {
             return;
         }
         unsafe {
-            let seq_p = obj.ptr.cast::<AtomicI64>();
-            let id_p = obj.ptr.add(8).cast::<AtomicU64>();
-            let cur = (*seq_p).load(Ordering::Relaxed);
-            let odd = if (cur & 1) == 0 { cur.wrapping_add(1) } else { cur };
-            (*seq_p).store(odd, Ordering::Release);
-            std::ptr::write_bytes(obj.ptr.add(SHARED_OBJECT_HEADER_SIZE), 0, obj.size);
-            (*id_p).store(0, Ordering::Release);
-            (*seq_p).store(odd.wrapping_add(1), Ordering::Release);
+            shared_write_with(obj.ptr, || {
+                std::ptr::write_bytes(obj.ptr.add(SHARED_OBJECT_HEADER_SIZE), 0, obj.size);
+                (*(obj.ptr.add(8).cast::<AtomicU64>())).store(0, Ordering::Release);
+            });
         }
         self.free_objects.push(FreeSharedSlot {
             offset: obj.offset,
@@ -2995,13 +3036,9 @@ impl SessionShm {
         self.last_object_id = self.last_object_id.wrapping_add(1).max(1);
         let id = self.last_object_id;
         unsafe {
-            let seq_p = obj.ptr.cast::<AtomicI64>();
-            let id_p = obj.ptr.add(8).cast::<AtomicU64>();
-            let cur = (*seq_p).load(Ordering::Relaxed);
-            let odd = if (cur & 1) == 0 { cur.wrapping_add(1) } else { cur };
-            (*seq_p).store(odd, Ordering::Release);
-            (*id_p).store(id, Ordering::Release);
-            (*seq_p).store(odd.wrapping_add(1), Ordering::Release);
+            shared_write_with(obj.ptr, || {
+                (*(obj.ptr.add(8).cast::<AtomicU64>())).store(id, Ordering::Release);
+            });
         }
         obj.id = id;
     }
@@ -4262,5 +4299,326 @@ mod tests {
                 .object,
             sess_obj
         );
+    }
+
+    #[test]
+    fn fix_round_1_overflow_seqlock_stale_free_and_permanent_error_cleanup() {
+        let mut env = TestEnv::new("fix-r1-shm");
+        let (_sess_obj, mut sess) = SessionShm::create_session_mapping(
+            &env.dir,
+            &mut env.mappings,
+            &mut env.fd_core,
+            &mut env.store,
+            &env.ns,
+            &mut env.sync,
+        )
+        .unwrap();
+
+        // Item 1: usize::MAX / usize::MAX - 10 overflow returns None without panic.
+        assert!(sess.alloc_shared_object(usize::MAX).is_none());
+        assert!(sess.alloc_shared_object(usize::MAX - 10).is_none());
+        assert!(sess.alloc_shared_object(usize::MAX - SHARED_OBJECT_HEADER_SIZE).is_none());
+
+        // Item 2: write_with & invalidate_shared_object preserve even seqlock,
+        // including recovery if seq is observed odd.
+        let mut slot = sess.alloc_shared_object(64).unwrap();
+        let seq_before = slot.read_seq();
+        assert_eq!(seq_before & 1, 0);
+        slot.write_with(|buf| {
+            buf[0..4].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+        });
+        assert_eq!(slot.read_seq(), seq_before + 2);
+        let old_id = slot.id();
+        sess.invalidate_shared_object(&mut slot);
+        assert_ne!(slot.id(), old_id);
+        assert_eq!(slot.read_id(), slot.id());
+        assert_eq!(slot.read_seq() & 1, 0);
+
+        unsafe {
+            (*(slot.ptr.cast::<AtomicI64>())).store(9, Ordering::Release);
+        }
+        slot.write_with(|buf| buf[4] = 0x5A);
+        assert_eq!(slot.read_seq(), 10);
+
+        // Item 4: stale SharedObjRef cannot free a reallocated slot.
+        let stale = SharedObjRef {
+            offset: slot.offset(),
+            id: slot.id(),
+            size: slot.shm_size(),
+            ptr: slot.ptr,
+        };
+        sess.free_shared_object(&slot);
+        let realloc = sess.alloc_shared_object(64).unwrap();
+        assert_eq!(realloc.offset(), stale.offset());
+        assert_ne!(realloc.id(), stale.id());
+        sess.free_shared_object(&stale);
+        assert_eq!(realloc.read_id(), realloc.id());
+        assert_eq!(realloc.read_seq() & 1, 0);
+
+        // Item 7: OBJ_PERMANENT create_mapping failing alloc_handle_in_process must not leak.
+        let before_sections = env.store.type_info(ObjectTypeId::Section).obj_count;
+        env.procs.get_mut(env.pid).unwrap().handles =
+            crate::standalone::handle::HandleTable::with_max_entries(0);
+        let oa = build_objattr(
+            0,
+            OBJ_CASE_INSENSITIVE | crate::protocol::OBJ_PERMANENT,
+            r"\BaseNamedObjects\TempPermFail",
+        );
+        let perm_rep = env.mappings.create_mapping(
+            &mut env.fd_core,
+            &mut env.store,
+            &env.ns,
+            &mut env.sync,
+            &mut env.procs,
+            &env.threads,
+            env.tid,
+            &encode_req(
+                RequestCode::CreateMapping,
+                &CreateMappingRequest {
+                    access: SECTION_ALL_ACCESS,
+                    flags: SEC_COMMIT,
+                    file_access: 0,
+                    size: 0x1000,
+                    file_handle: 0,
+                    ..Default::default()
+                },
+                oa,
+            ),
+        );
+        assert_ne!(perm_rep.error(), STATUS_SUCCESS);
+        assert_eq!(
+            env.store.type_info(ObjectTypeId::Section).obj_count,
+            before_sections
+        );
+        assert!(
+            env.ns
+                .resolve_path(
+                    &env.store,
+                    None,
+                    &ascii_to_utf16(r"\BaseNamedObjects\TempPermFail"),
+                    true,
+                    false
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn fix_round_1_shared_section_hostile_oom_streaming_and_unmap_exe_file() {
+        let mut env = TestEnv::new("fix-r1-pe");
+
+        // Item 3a: Hostile shared writable section with huge VirtualSize / SizeOfRawData
+        // returns STATUS_INVALID_FILE_FOR_SECTION cleanly without OOM/panic.
+        let mut hostile = build_minimal_pe(true, true, true, true, true, None);
+        let sec1 = 0x80 + 4 + 20 + 240 + 40;
+        hostile[sec1 + 8..sec1 + 12].copy_from_slice(&0x2000_0000u32.to_le_bytes()); // VirtualSize = 512 MiB
+        hostile[sec1 + 16..sec1 + 20].copy_from_slice(&0x2000_0000u32.to_le_bytes()); // SizeOfRawData = 512 MiB
+        let hostile_path = env.dir.join("hostile_shared.dll");
+        fs::write(&hostile_path, hostile).unwrap();
+        let hostile_fh = env.open_file_handle(&hostile_path, r"\??\C:\hostile.dll", FILE_READ_DATA);
+        let hostile_rep = env.mappings.create_mapping(
+            &mut env.fd_core,
+            &mut env.store,
+            &env.ns,
+            &mut env.sync,
+            &mut env.procs,
+            &env.threads,
+            env.tid,
+            &encode_req(
+                RequestCode::CreateMapping,
+                &CreateMappingRequest {
+                    access: SECTION_ALL_ACCESS,
+                    flags: SEC_IMAGE,
+                    file_access: FILE_READ_DATA,
+                    size: 0,
+                    file_handle: hostile_fh,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        assert_eq!(hostile_rep.error(), STATUS_INVALID_FILE_FOR_SECTION);
+
+        // Item 3b: Valid shared writable section > 64 KiB (96 KiB) streams accurately.
+        let big_sz = 96 * 1024usize;
+        let mut big = build_minimal_pe(true, true, true, true, true, None);
+        big.resize(0x600 + big_sz, 0);
+        let opt = 0x80 + 4 + 20;
+        big[opt + 56..opt + 60].copy_from_slice(&((0x2000 + big_sz) as u32).to_le_bytes()); // SizeOfImage
+        big[sec1 + 8..sec1 + 12].copy_from_slice(&(big_sz as u32).to_le_bytes());
+        big[sec1 + 16..sec1 + 20].copy_from_slice(&(big_sz as u32).to_le_bytes());
+        for (i, b) in big[0x600..0x600 + big_sz].iter_mut().enumerate() {
+            *b = ((i * 31 + 7) & 0xFF) as u8;
+        }
+        let big_path = env.dir.join("big_shared.dll");
+        fs::write(&big_path, &big).unwrap();
+        let big_fh = env.open_file_handle(&big_path, r"\??\C:\big.dll", FILE_READ_DATA);
+        let big_rep = env.mappings.create_mapping(
+            &mut env.fd_core,
+            &mut env.store,
+            &env.ns,
+            &mut env.sync,
+            &mut env.procs,
+            &env.threads,
+            env.tid,
+            &encode_req(
+                RequestCode::CreateMapping,
+                &CreateMappingRequest {
+                    access: SECTION_ALL_ACCESS,
+                    flags: SEC_IMAGE,
+                    file_access: FILE_READ_DATA,
+                    size: 0,
+                    file_handle: big_fh,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        assert_eq!(big_rep.error(), STATUS_SUCCESS);
+        let big_map_h = decode_reply::<CreateMappingReply>(&big_rep).handle;
+        let mut gi_req = encode_req(
+            RequestCode::GetMappingInfo,
+            &GetMappingInfoRequest {
+                handle: big_map_h,
+                access: SECTION_QUERY | SECTION_MAP_READ,
+                ..Default::default()
+            },
+            Vec::new(),
+        );
+        gi_req.fixed[8..12].copy_from_slice(&4096u32.to_ne_bytes());
+        let gi_rep = env.mappings.get_mapping_info(
+            &env.fd_core,
+            &mut env.store,
+            &mut env.procs,
+            &env.threads,
+            env.tid,
+            &gi_req,
+        );
+        assert_eq!(gi_rep.error(), STATUS_SUCCESS);
+        let sf_h = decode_reply::<GetMappingInfoReply>(&gi_rep).shared_file;
+        assert_ne!(sf_h, 0);
+        let sf_obj = env.procs.get(env.pid).unwrap().handles.get(sf_h).unwrap().obj;
+        let ObjectKind::File(sf_fd_id) = env.store.get(sf_obj).unwrap().kind else {
+            panic!("shared_file must be File object");
+        };
+        let sf_raw = env.fd_core.get_unix_fd(sf_fd_id).unwrap();
+        let mut got = vec![0u8; big_sz];
+        pread_full(sf_raw, &mut got, 0).unwrap();
+        assert_eq!(&got[..], &big[0x600..0x600 + big_sz]);
+
+        // Item 5: Unmapping a secondary view sharing exe_file FdId must NOT clear proc.exe_file.
+        let exe_path = env.dir.join("main.exe");
+        fs::write(
+            &exe_path,
+            build_minimal_pe(true, false, true, true, false, None),
+        )
+        .unwrap();
+        let exe_fh = env.open_file_handle(&exe_path, r"\??\C:\main.exe", GENERIC_READ);
+        let exe_map_rep = env.mappings.create_mapping(
+            &mut env.fd_core,
+            &mut env.store,
+            &env.ns,
+            &mut env.sync,
+            &mut env.procs,
+            &env.threads,
+            env.tid,
+            &encode_req(
+                RequestCode::CreateMapping,
+                &CreateMappingRequest {
+                    access: SECTION_ALL_ACCESS,
+                    flags: SEC_IMAGE,
+                    file_access: FILE_READ_DATA,
+                    size: 0,
+                    file_handle: exe_fh,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        assert_eq!(exe_map_rep.error(), STATUS_SUCCESS);
+        let exe_map_h = decode_reply::<CreateMappingReply>(&exe_map_rep).handle;
+
+        let _ = env.mappings.map_image_view(
+            &env.fd_core,
+            &env.store,
+            &mut env.procs,
+            &mut env.threads,
+            env.tid,
+            &encode_req(
+                RequestCode::MapImageView,
+                &MapImageViewRequest {
+                    mapping: exe_map_h,
+                    base: 0x0000_0001_4000_0000,
+                    size: 0x3000,
+                    offset: 0,
+                    entry: 0x1234,
+                    machine: IMAGE_FILE_MACHINE_AMD64,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        let exe_fd = env.procs.get(env.pid).unwrap().exe_file.expect("exe_file set");
+        env.procs.get_mut(env.pid).unwrap().startup_state = StartupState::Done;
+        let _ = env.mappings.map_image_view(
+            &env.fd_core,
+            &env.store,
+            &mut env.procs,
+            &mut env.threads,
+            env.tid,
+            &encode_req(
+                RequestCode::MapImageView,
+                &MapImageViewRequest {
+                    mapping: exe_map_h,
+                    base: 0x0000_0001_5000_0000,
+                    size: 0x3000,
+                    offset: 0,
+                    entry: 0x1234,
+                    machine: IMAGE_FILE_MACHINE_AMD64,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        let (u2, _) = env.mappings.unmap_view(
+            &mut env.fd_core,
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.completions,
+            &mut env.procs,
+            &env.threads,
+            env.tid,
+            &encode_req(
+                RequestCode::UnmapView,
+                &UnmapViewRequest {
+                    base: 0x0000_0001_5000_0000,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        assert_eq!(u2.error(), STATUS_SUCCESS);
+        assert_eq!(env.procs.get(env.pid).unwrap().exe_file, Some(exe_fd));
+        let (u1, _) = env.mappings.unmap_view(
+            &mut env.fd_core,
+            &mut env.store,
+            &mut env.sync,
+            &mut env.select,
+            &mut env.completions,
+            &mut env.procs,
+            &env.threads,
+            env.tid,
+            &encode_req(
+                RequestCode::UnmapView,
+                &UnmapViewRequest {
+                    base: 0x0000_0001_4000_0000,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+        );
+        assert_eq!(u1.error(), STATUS_SUCCESS);
+        assert_eq!(env.procs.get(env.pid).unwrap().exe_file, None);
     }
 }

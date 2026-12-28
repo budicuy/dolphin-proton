@@ -40,6 +40,9 @@ use crate::standalone::winstation::{DesktopId, WinStaEngine};
 // NTSTATUS values not re-exported in protocol.rs.
 const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
 
+// Desktop access rights (`include/winuser.h`).
+const DESKTOP_READOBJECTS: u32 = 0x0001;
+
 // Win32 window style constants (`include/winuser.rh`).
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_CHILD: u32 = 0x4000_0000;
@@ -455,9 +458,14 @@ impl WindowEngine {
         ) else {
             return false;
         };
+        let mut guard = 0usize;
         while let Some(p) = self.get(cur).and_then(|w| w.parent) {
             if p == parent_id {
                 return true;
+            }
+            guard += 1;
+            if guard > MAX_USER_HANDLES {
+                return false;
             }
             cur = p;
         }
@@ -645,16 +653,22 @@ impl WindowEngine {
     }
 
     fn is_desktop_window(&self, id: WindowId) -> bool {
-        self.get(id).is_some_and(|w| w.parent.is_none())
+        self.get(id)
+            .is_some_and(|w| w.parent.is_none() && !w.is_orphan)
     }
 
     fn is_orphan_window(&self, mut id: WindowId) -> bool {
+        let mut guard = 0usize;
         loop {
             let Some(w) = self.get(id) else {
                 return false;
             };
             if w.is_orphan {
                 return true;
+            }
+            guard += 1;
+            if guard > MAX_USER_HANDLES {
+                return false;
             }
             match w.parent {
                 Some(p) => id = p,
@@ -664,11 +678,16 @@ impl WindowEngine {
     }
 
     fn is_visible(&self, mut id: WindowId) -> bool {
+        let mut guard = 0usize;
         loop {
             let Some(w) = self.get(id) else {
                 return false;
             };
             if (w.style & WS_VISIBLE) == 0 {
+                return false;
+            }
+            guard += 1;
+            if guard > MAX_USER_HANDLES {
                 return false;
             }
             match w.parent {
@@ -678,7 +697,7 @@ impl WindowEngine {
                     }
                     id = p;
                 }
-                None => return true,
+                None => return !w.is_orphan,
             }
         }
     }
@@ -707,10 +726,15 @@ impl WindowEngine {
     }
 
     fn get_monitor_dpi(&self, mut id: WindowId) -> u32 {
+        let mut guard = 0usize;
         loop {
             let Some(w) = self.get(id) else {
                 return USER_DEFAULT_SCREEN_DPI;
             };
+            guard += 1;
+            if guard > MAX_USER_HANDLES {
+                return w.monitor_dpi;
+            }
             match w.parent {
                 Some(p) if !self.is_desktop_window(p) => id = p,
                 _ => return w.monitor_dpi,
@@ -794,42 +818,46 @@ impl WindowEngine {
         let Some(ws) = winsta.get_winstation(desk.winstation) else {
             return;
         };
-        let target_pt = Rectangle {
-            left: *x,
-            top: *y,
-            right: x.wrapping_add(1),
-            bottom: y.wrapping_add(1),
-        };
+        let target_left = *x as i64;
+        let target_top = *y as i64;
+        let target_right = target_left + 1;
+        let target_bottom = target_top + 1;
         let mut found = None;
         let mut nearest = None;
-        let mut max_area = 0i64;
-        let mut min_dist = u64::MAX;
+        let mut max_area = 0i128;
+        let mut min_dist = u128::MAX;
 
         for mon in &ws.monitors {
             if (mon.flags & (MONITOR_FLAG_CLONE | MONITOR_FLAG_INACTIVE)) != 0 {
                 continue;
             }
-            let target = mon.raw;
-            let inter = intersect_rect(&target, &target_pt);
-            if !is_rect_empty(&inter) {
-                let area = ((inter.right - inter.left) as i64) * ((inter.bottom - inter.top) as i64);
+            let mon_left = mon.raw.left as i64;
+            let mon_top = mon.raw.top as i64;
+            let mon_right = mon.raw.right as i64;
+            let mon_bottom = mon.raw.bottom as i64;
+            let ileft = mon_left.max(target_left);
+            let itop = mon_top.max(target_top);
+            let iright = mon_right.min(target_right);
+            let ibottom = mon_bottom.min(target_bottom);
+            if iright > ileft && ibottom > itop {
+                let area = ((iright - ileft) as i128) * ((ibottom - itop) as i128);
                 if area > max_area {
                     max_area = area;
                     found = Some(mon);
                 }
             }
             if found.is_none() {
-                let dx = if target_pt.right <= target.left {
-                    (target.left - target_pt.right) as u64
-                } else if target.right <= target_pt.left {
-                    (target_pt.left - target.right) as u64
+                let dx = if target_right <= mon_left {
+                    (mon_left - target_right) as u128
+                } else if mon_right <= target_left {
+                    (target_left - mon_right) as u128
                 } else {
                     0
                 };
-                let dy = if target_pt.bottom <= target.top {
-                    (target.top - target_pt.bottom) as u64
-                } else if target.bottom <= target_pt.top {
-                    (target_pt.top - target.bottom) as u64
+                let dy = if target_bottom <= mon_top {
+                    (mon_top - target_bottom) as u128
+                } else if mon_bottom <= target_top {
+                    (target_top - mon_bottom) as u128
                 } else {
                     0
                 };
@@ -843,30 +871,38 @@ impl WindowEngine {
         let Some(mon) = found.or(nearest) else {
             return;
         };
-        let width_to = mon.virt.right - mon.virt.left;
-        let height_to = mon.virt.bottom - mon.virt.top;
-        let width_from = mon.raw.right - mon.raw.left;
-        let height_from = mon.raw.bottom - mon.raw.top;
+        let width_to = (mon.virt.right as i128) - (mon.virt.left as i128);
+        let height_to = (mon.virt.bottom as i128) - (mon.virt.top as i128);
+        let width_from = (mon.raw.right as i128) - (mon.raw.left as i128);
+        let height_from = (mon.raw.bottom as i128) - (mon.raw.top as i128);
         if width_from == 0 || height_from == 0 {
             return;
         }
-        *x = *x * 2 - (mon.raw.left * 2 + width_from);
-        *x = (*x * width_to * 2 + width_from) / (width_from * 2);
-        *x = (*x + mon.virt.left * 2 + width_to) / 2;
+        let mut vx = (*x as i128) * 2 - ((mon.raw.left as i128) * 2 + width_from);
+        vx = (vx * width_to * 2 + width_from) / (width_from * 2);
+        vx = (vx + (mon.virt.left as i128) * 2 + width_to) / 2;
 
-        *y = *y * 2 - (mon.raw.top * 2 + height_from);
-        *y = (*y * height_to * 2 + height_from) / (height_from * 2);
-        *y = (*y + mon.virt.top * 2 + height_to) / 2;
+        let mut vy = (*y as i128) * 2 - ((mon.raw.top as i128) * 2 + height_from);
+        vy = (vy * height_to * 2 + height_from) / (height_from * 2);
+        vy = (vy + (mon.virt.top as i128) * 2 + height_to) / 2;
+
+        *x = vx.clamp(i32::MIN as i128, i32::MAX as i128) as i32;
+        *y = vy.clamp(i32::MIN as i128, i32::MAX as i128) as i32;
     }
 
     fn client_to_screen(&self, mut id: WindowId, x: &mut i32, y: &mut i32) {
+        let mut guard = 0usize;
         while let Some(w) = self.get(id) {
-            if w.parent.is_none() {
+            let Some(parent) = w.parent else {
+                break;
+            };
+            guard += 1;
+            if guard > MAX_USER_HANDLES {
                 break;
             }
             *x = x.wrapping_add(w.client_rect.left);
             *y = y.wrapping_add(w.client_rect.top);
-            id = w.parent.unwrap();
+            id = parent;
         }
     }
 
@@ -874,12 +910,17 @@ impl WindowEngine {
         let Some(mut cur) = id else {
             return;
         };
+        let mut guard = 0usize;
         while let Some(w) = self.get(cur) {
-            if w.parent.is_none() {
+            let Some(parent) = w.parent else {
+                break;
+            };
+            guard += 1;
+            if guard > MAX_USER_HANDLES {
                 break;
             }
             offset_rect(rect, w.client_rect.left, w.client_rect.top);
-            cur = w.parent.unwrap();
+            cur = parent;
         }
     }
 
@@ -2453,6 +2494,25 @@ impl WindowEngine {
             self.remove_from_parent_lists(pid, win_id);
         }
 
+        // Orphan any surviving unlinked or cross-thread children before clearing this slot
+        // and returning its WindowId to the freelist so reused slots never alias stale parents.
+        let surviving_children = self.get_mut(win_id).map(|w| {
+            let mut rem = std::mem::take(&mut w.children);
+            rem.extend(std::mem::take(&mut w.unlinked));
+            rem
+        });
+        if let Some(rem) = surviving_children {
+            for child_id in rem {
+                if let Some(child) = self.get_mut(child_id)
+                    && child.parent == Some(win_id)
+                {
+                    child.parent = None;
+                    child.is_linked = false;
+                    child.is_orphan = true;
+                }
+            }
+        }
+
         self.by_handle.remove(&handle);
         let _ = user_handles.free(sess, handle);
 
@@ -3078,7 +3138,12 @@ impl WindowEngine {
         };
         let mut parents = Vec::new();
         let mut cur = self.get(win_id).and_then(|w| w.parent);
+        let mut guard = 0usize;
         while let Some(pid) = cur {
+            guard += 1;
+            if guard > MAX_USER_HANDLES {
+                break;
+            }
             let Some(pw) = self.get(pid) else {
                 break;
             };
@@ -3132,6 +3197,9 @@ impl WindowEngine {
             else {
                 return err_reply(STATUS_INVALID_HANDLE);
             };
+            if (entry.access & DESKTOP_READOBJECTS) != DESKTOP_READOBJECTS {
+                return err_reply(STATUS_ACCESS_DENIED);
+            }
             match store.get(entry.obj).map(|h| &h.kind) {
                 Some(ObjectKind::Desktop(d)) => Some(DesktopId(*d)),
                 _ => return err_reply(STATUS_INVALID_HANDLE),
@@ -5814,5 +5882,251 @@ mod tests {
         assert_eq!(desk.shell_window, 0);
         assert_eq!(desk.shell_listview, 0);
         assert_eq!(env.threads.get(env.tid).unwrap().desktop_users, 0);
+    }
+
+    #[test]
+    fn destroy_parent_orphans_unlinked_and_cross_thread_children_without_aliasing() {
+        let mut env = Env::new();
+        let (top_win, _) = env.ensure_desktop_windows();
+        let full = Rectangle {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        env.set_pos(top_win, HWND_TOP, SWP_NOZORDER | SWP_SHOWWINDOW, full);
+
+        // Create a second thread on the same desktop for a cross-thread child.
+        let mut sync = SyncEngine::detect(0, true, true);
+        let (tid2, _) = env
+            .threads
+            .create_bootstrap_thread(
+                &mut env.procs,
+                &mut env.store,
+                &mut sync,
+                env.pid,
+                None,
+                false,
+                false,
+                false,
+            )
+            .expect("create second thread");
+        let desk_obj = env.winsta.get_desktop(env.desktop_id).unwrap().obj;
+        let desk_h = env
+            .procs
+            .get_mut(env.pid)
+            .unwrap()
+            .handles
+            .alloc(desk_obj, 0x000F_01FF, 0)
+            .expect("desk handle");
+        env.store.grab(desk_obj);
+        let set_d2 = env.winsta.handle_set_thread_desktop(
+            &mut env.procs,
+            &mut env.threads,
+            &env.store,
+            tid2,
+            &make_req(
+                RequestCode::SetThreadDesktop,
+                &SetThreadDesktopRequest {
+                    handle: desk_h,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        assert_eq!(set_d2.error(), STATUS_SUCCESS);
+
+        let parent = env.create_win(top_win, 0, WS_VISIBLE | WS_CLIPCHILDREN, 0);
+        let parent_id = env.windows.window_from_handle(parent).unwrap();
+        // Unlinked child (never passed to set_window_pos).
+        let unlinked_child = env.create_win(parent, 0, WS_CHILD | WS_VISIBLE, 0);
+        // Cross-thread linked child owned by tid2.
+        let xthread_rep = env.windows.handle_create_window(
+            tid2,
+            env.pid,
+            &mut env.winsta,
+            &mut env.classes,
+            &mut env.user_handles,
+            &mut env.sess,
+            &mut env.mappings,
+            &mut env.threads,
+            &env.store,
+            &env.atoms,
+            &make_req(
+                RequestCode::CreateWindow,
+                &CreateWindowRequest {
+                    parent,
+                    atom: env.normal_atom,
+                    class_instance: 0x0040_0000,
+                    instance: 0x0040_0000,
+                    dpi_context: NTUSER_DPI_PER_MONITOR_AWARE,
+                    style: WS_CHILD | WS_VISIBLE,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        assert_eq!(xthread_rep.error(), STATUS_SUCCESS);
+        let xthread_child = decode_reply_fixed::<CreateWindowReply>(&xthread_rep).handle;
+        env.set_pos(parent, HWND_TOP, 0, full);
+        env.set_pos(
+            xthread_child,
+            HWND_TOP,
+            0,
+            Rectangle {
+                left: 0,
+                top: 0,
+                right: 100,
+                bottom: 100,
+            },
+        );
+
+        // Destroy parent: unlinked_child (same-thread) and xthread_child (other thread) survive
+        // and must be orphaned with parent = None before parent_id is recycled.
+        let (del_rep, destroyed, _) = env.windows.handle_destroy_window(
+            env.tid,
+            &mut env.winsta,
+            &mut env.classes,
+            &mut env.user_handles,
+            &mut env.sess,
+            &mut env.threads,
+            &mut env.atoms,
+            &make_req(
+                RequestCode::DestroyWindow,
+                &DestroyWindowRequest {
+                    handle: parent,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        assert_eq!(del_rep.error(), STATUS_SUCCESS);
+        assert_eq!(destroyed.len(), 1);
+        assert_eq!(destroyed[0].handle, parent);
+
+        // Create a new window that reuses parent's freed WindowId slot.
+        let replacement = env.create_win(top_win, 0, WS_VISIBLE, 0);
+        let replacement_id = env.windows.window_from_handle(replacement).unwrap();
+        assert_eq!(replacement_id, parent_id);
+
+        for survivor in [unlinked_child, xthread_child] {
+            let sid = env.windows.window_from_handle(survivor).unwrap();
+            assert!(!env.windows.is_desktop_window(sid));
+            assert!(env.windows.is_orphan_window(sid));
+            assert!(!env.windows.is_child_window(replacement, survivor));
+            assert!(!env.windows.window_is_visible(sid));
+            let parents_rep = env.windows.handle_get_window_parents(&make_req(
+                RequestCode::GetWindowParents,
+                &GetWindowParentsRequest {
+                    handle: survivor,
+                    ..Default::default()
+                },
+                Vec::new(),
+                64,
+            ));
+            assert_eq!(parents_rep.error(), STATUS_SUCCESS);
+            assert_eq!(
+                decode_reply_fixed::<GetWindowParentsReply>(&parents_rep).count,
+                0
+            );
+            assert!(parents_rep.data.is_empty());
+        }
+    }
+
+    #[test]
+    fn map_point_raw_to_virt_large_coords_and_desktop_readobjects_check() {
+        let mut env = Env::new();
+        let (top_win, _) = env.ensure_desktop_windows();
+        let desk = env.winsta.get_desktop(env.desktop_id).unwrap();
+        let ws = env.winsta.get_winstation_mut(desk.winstation).unwrap();
+        ws.monitors.push(crate::protocol::MonitorInfo {
+            raw: Rectangle {
+                left: i32::MIN / 2,
+                top: i32::MIN / 2,
+                right: i32::MAX / 2,
+                bottom: i32::MAX / 2,
+            },
+            virt: Rectangle {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            flags: 0,
+            dpi: 96,
+        });
+        let mut x = i32::MAX;
+        let mut y = i32::MIN;
+        env.windows
+            .map_point_raw_to_virt(&env.winsta, env.desktop_id, &mut x, &mut y);
+        // Must not overflow or panic; result stays in valid i32 range.
+        assert!(x >= 1920);
+        assert!(y <= 0);
+
+        // Also exercise shallow_window_from_point with extreme coordinates.
+        let _ = env
+            .windows
+            .shallow_window_from_point(&env.winsta, env.desktop_id, i32::MAX, i32::MIN);
+        assert_eq!(top_win, env.windows.top_window(env.desktop_id));
+
+        // get_window_list must deny a desktop handle lacking DESKTOP_READOBJECTS.
+        let desk_obj = env.winsta.get_desktop(env.desktop_id).unwrap().obj;
+        env.store.grab(desk_obj);
+        let limited_desk_h = env
+            .procs
+            .get_mut(env.pid)
+            .unwrap()
+            .handles
+            .alloc(desk_obj, 0, 0)
+            .expect("limited desk handle");
+        let denied = env.windows.handle_get_window_list(
+            env.tid,
+            env.pid,
+            &env.procs,
+            &env.winsta,
+            &env.threads,
+            &env.store,
+            &make_req(
+                RequestCode::GetWindowList,
+                &GetWindowListRequest {
+                    desktop: limited_desk_h,
+                    ..Default::default()
+                },
+                Vec::new(),
+                64,
+            ),
+        );
+        assert_eq!(denied.error(), STATUS_ACCESS_DENIED);
+
+        // Handle with DESKTOP_READOBJECTS succeeds.
+        env.store.grab(desk_obj);
+        let read_desk_h = env
+            .procs
+            .get_mut(env.pid)
+            .unwrap()
+            .handles
+            .alloc(desk_obj, DESKTOP_READOBJECTS, 0)
+            .expect("read desk handle");
+        let ok = env.windows.handle_get_window_list(
+            env.tid,
+            env.pid,
+            &env.procs,
+            &env.winsta,
+            &env.threads,
+            &env.store,
+            &make_req(
+                RequestCode::GetWindowList,
+                &GetWindowListRequest {
+                    desktop: read_desk_h,
+                    ..Default::default()
+                },
+                Vec::new(),
+                64,
+            ),
+        );
+        assert_eq!(ok.error(), STATUS_SUCCESS);
     }
 }

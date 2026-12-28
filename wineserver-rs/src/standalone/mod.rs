@@ -15,12 +15,14 @@ pub mod namespace;
 pub mod object;
 pub mod process;
 pub mod ptrace;
+pub mod region;
 pub mod select;
 pub mod shm;
 pub mod sock;
 pub mod sync;
 pub mod thread;
 pub mod token;
+pub mod user;
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};

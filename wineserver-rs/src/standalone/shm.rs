@@ -215,7 +215,10 @@ pub unsafe fn write_user_entry(
         index < MAX_USER_HANDLES,
         "user_entry index {index} >= MAX_USER_HANDLES ({MAX_USER_HANDLES})"
     );
-    let uniq = (((generation as u32) << 16) | (obj_type as u32)) as i64;
+    // Wine writes `(LONG64)MAKELONG(type, generation)`: MAKELONG is signed 32-bit `LONG`,
+    // so generation >= 0x8000 sign-extends into the upper 32 bits of `uniq`.
+    // Client `dlls/win32u/window.c:is_valid_entry_uniq` compares `UINT64 uniq == MAKELONG(type, HIWORD(handle))`.
+    let uniq = ((((generation as u32) << 16) | (obj_type as u32)) as i32) as i64;
     unsafe {
         let entry = base.add(index);
         std::ptr::write_volatile(std::ptr::addr_of_mut!((*entry).offset), offset);

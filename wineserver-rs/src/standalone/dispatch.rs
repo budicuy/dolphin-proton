@@ -688,7 +688,11 @@ fn handle_dup_handle(server: &mut StandaloneServer, tid: u32, req: &RawRequest, 
         write_err(reply, STATUS_INVALID_HANDLE);
         return;
     };
-    let effective_src_access = src_access & 0xF3FF_FFFF;
+    let effective_src_access = server
+        .store
+        .map_access(src_obj, src_access)
+        .unwrap_or(src_access)
+        & 0xF3FF_FFFF;
     let mapped_access = if (body.options & DUPLICATE_SAME_ACCESS) != 0 {
         src_access
     } else {

@@ -1231,6 +1231,10 @@ fn handle_get_inproc_sync_fd(server: &mut StandaloneServer, tid: u32, req: &RawR
             Some(h) => server.sync.export_inproc_sync(h, true, true, pid),
             None => Err(STATUS_NOT_IMPLEMENTED),
         },
+        Some(ObjectKind::IoCompletion(idx)) => match server.completions.port_inproc_sync(*idx) {
+            Some(h) => server.sync.export_inproc_sync(h, true, true, pid),
+            None => Err(STATUS_NOT_IMPLEMENTED),
+        },
         Some(_) => Err(STATUS_NOT_IMPLEMENTED),
         None => Err(STATUS_INVALID_HANDLE),
     };

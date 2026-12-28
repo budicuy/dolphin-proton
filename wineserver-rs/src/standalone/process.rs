@@ -96,7 +96,7 @@ pub const DEFAULT_SESSION_ID: u32 = 1;
 
 const LOW_PRIORITY: i32 = 0;
 const HIGH_PRIORITY: i32 = 31;
-const PTID_FIRST: u32 = 0x0008;
+const PTID_FIRST: u32 = 0x0020;
 const PTID_STEP: u32 = 4;
 const BACKSLASH: u16 = b'\\' as u16;
 const TICKS_1601_TO_1970: i128 = 86_400 * (369 * 365 + 89) * 10_000_000;
@@ -408,7 +408,8 @@ pub fn drain_process_msg_fds(process: &mut Process) -> io::Result<bool> {
     }
 }
 
-/// Allocates Wine-compatible PIDs and TIDs: multiples of 4 starting at `0x0008`, never `0`.
+/// Allocates Wine-compatible PIDs and TIDs: multiples of 4 starting at `0x0020`, never `0`
+/// (matching Wine C `server/process.c:alloc_ptid`, which starts at `0x20`).
 pub struct PtidAllocator {
     next: u32,
     freelist: VecDeque<u32>,
@@ -3413,8 +3414,8 @@ mod tests {
     #[test]
     fn process_handle_inheritance_and_job_completion_port_errors() {
         let mut h = Harness::new();
-        assert_eq!(h.parent_pid, 0x0008);
-        assert_eq!(h.parent_tid, 0x000c);
+        assert_eq!(h.parent_pid, 0x0020);
+        assert_eq!(h.parent_tid, 0x0024);
 
         // Create one inheritable event and one non-inheritable event in parent.
         let inheritable_attr = encode_obj_attr(0, OBJ_INHERIT, &[]);
@@ -3483,7 +3484,7 @@ mod tests {
         );
         assert_eq!(reply_np.error(), STATUS_SUCCESS);
         let child_pid = reply_np.read_u32(12);
-        assert_eq!(child_pid, 0x0010);
+        assert_eq!(child_pid, 0x0028);
         let child = h.procs.get(child_pid).unwrap();
         assert_eq!(
             child.handles.get(ev_inh.handle).map(|e| e.obj),
@@ -3518,7 +3519,7 @@ mod tests {
         );
         assert_eq!(r_np2.error(), STATUS_SUCCESS);
         let child2_pid = r_np2.read_u32(12);
-        assert_eq!(child2_pid, 0x0014);
+        assert_eq!(child2_pid, 0x002c);
         assert_eq!(
             h.procs.get(child2_pid).unwrap().handles.get(ev_inh.handle).map(|e| e.obj),
             Some(ev_inh.obj)

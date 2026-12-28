@@ -122,6 +122,10 @@ impl CompletionEngine {
         }
     }
 
+    pub fn port_inproc_sync(&self, idx: usize) -> Option<&InprocSyncHandle> {
+        self.ports.get(idx).and_then(|p| p.sync.as_ref())
+    }
+
     /// Creates or opens (with `OBJ_OPENIF`) an `IoCompletion` port object.
     /// Returns `Ok((handle, status))` where `status` is `STATUS_SUCCESS` or
     /// `STATUS_OBJECT_NAME_EXISTS`. Note: `concurrent` is accepted for wire parity

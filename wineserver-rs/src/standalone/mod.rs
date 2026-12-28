@@ -456,6 +456,7 @@ pub struct StandaloneServer {
     had_client: bool,
     persist_deadline_ns: Option<i64>,
     should_exit: bool,
+    kill_clients_on_exit: bool,
     cleaned_up: bool,
     req_buf: RawRequest,
     reply_buf: RawReply,
@@ -537,6 +538,7 @@ impl StandaloneServer {
             had_client: false,
             persist_deadline_ns: None,
             should_exit: false,
+            kill_clients_on_exit: false,
             cleaned_up: false,
             req_buf: RawRequest::zeroed(),
             reply_buf: RawReply::zeroed(),
@@ -652,6 +654,7 @@ impl StandaloneServer {
             had_client: false,
             persist_deadline_ns: None,
             should_exit: false,
+            kill_clients_on_exit: false,
             cleaned_up: true,
             req_buf: RawRequest::zeroed(),
             reply_buf: RawReply::zeroed(),
@@ -2216,6 +2219,7 @@ impl StandaloneServer {
                 if info.ssi_signo == libc::SIGINT as u32
                     || info.ssi_signo == libc::SIGTERM as u32
                 {
+                    self.kill_clients_on_exit = true;
                     self.should_exit = true;
                 }
             } else {
@@ -2529,6 +2533,22 @@ impl StandaloneServer {
         }
         self.cleaned_up = true;
         self.registry.flush_dirty_hives();
+        if self.kill_clients_on_exit && self.had_client {
+            let my_pid = std::process::id() as i32;
+            let mut killed = std::collections::HashSet::new();
+            for proc_state in self.procs.processes.values() {
+                let upid = proc_state.unix_pid;
+                if proc_state.msg_fd.is_some()
+                    && upid > 1
+                    && upid != my_pid
+                    && killed.insert(upid)
+                {
+                    unsafe {
+                        libc::kill(upid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
         if let Some(ref path) = self.config.stats_file {
             let _ = self.stats.write_json(path);
         }

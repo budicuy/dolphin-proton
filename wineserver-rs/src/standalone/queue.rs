@@ -39,6 +39,28 @@ use crate::standalone::user::UserHandleTable;
 use crate::standalone::window::{DestroyedWindow, PaintCountDelta, WindowEngine};
 use crate::standalone::winstation::{DesktopId, WinStaEngine};
 
+/// Converts Wine `timeout_t` used by `send_message` (`server/queue.c:alloc_message_result` ->
+/// `add_timeout_user`, `server/request.c`):
+/// - `TIMEOUT_INFINITE` (`i64::MAX`) returns `None`.
+/// - `0` returns `Some(now_mono_ns)` (immediate timeout).
+/// - `< 0` is a **relative** timeout in 100ns ticks (`now_mono_ns + (-timeout) * 100`).
+/// - `> 0` is an absolute UTC FILETIME timestamp in 100ns ticks since 1601-01-01.
+fn send_message_timeout_to_deadline_ns(
+    timeout: i64,
+    now_mono_ns: i64,
+    now_real_ns: i64,
+) -> Option<i64> {
+    if timeout == crate::protocol::TIMEOUT_INFINITE {
+        return None;
+    }
+    if timeout < 0 {
+        let delta_ns = (-(timeout as i128)).saturating_mul(100);
+        let deadline = (now_mono_ns as i128).saturating_add(delta_ns);
+        return Some(deadline.clamp(i64::MIN as i128, i64::MAX as i128) as i64);
+    }
+    timeout_to_deadline_ns(timeout, now_mono_ns, now_real_ns)
+}
+
 // Exact Wine v932 constants (`server/queue.c`, `include/wine/server_protocol.h`, `include/winuser.h`, `include/winuser.rh`, `include/ntuser.h`).
 pub const QS_KEY: u32 = 0x0001;
 pub const QS_MOUSEMOVE: u32 = 0x0002;
@@ -2828,9 +2850,9 @@ impl QueueEngine {
             MSG_OTHER_PROCESS | MSG_ASCII | MSG_UNICODE | MSG_CALLBACK => {
                 let rid = self.next_result_id;
                 self.next_result_id = self.next_result_id.wrapping_add(1);
-                // Match Wine C `server/queue.c:alloc_message_result` (line 1185):
-                // only TIMEOUT_INFINITE (i64::MAX) disables the timeout; timeout == 0 expires immediately.
-                let timeout_ns = timeout_to_deadline_ns(
+                // Match Wine C `server/queue.c:alloc_message_result` -> `add_timeout_user`:
+                // negative `timeout_t` is relative (100ns ticks from now), not monotonic-absolute.
+                let timeout_ns = send_message_timeout_to_deadline_ns(
                     body.timeout,
                     clock_monotonic_ns(),
                     clock_realtime_ns(),
@@ -7017,5 +7039,24 @@ mod tests {
         assert_eq!(env.queues.inputs[&in_id].msg_list.len(), 4);
         assert_eq!(env.queues.inputs[&in_id].msg_list[2].win, hwnd1);
         assert_eq!(env.queues.inputs[&in_id].msg_list[3].win, hwnd2);
+    }
+
+    #[test]
+    fn send_message_relative_timeout_does_not_expire_immediately() {
+        let now_mono = 21_742_949_574_700i64;
+        let now_real = 1_798_473_891_371_095_822i64;
+        assert_eq!(
+            send_message_timeout_to_deadline_ns(crate::protocol::TIMEOUT_INFINITE, now_mono, now_real),
+            None
+        );
+        assert_eq!(
+            send_message_timeout_to_deadline_ns(0, now_mono, now_real),
+            Some(now_mono)
+        );
+        // -50_000_000 ticks = -5.0s relative (SendMessageTimeoutW(..., 5000, ...)).
+        assert_eq!(
+            send_message_timeout_to_deadline_ns(-50_000_000, now_mono, now_real),
+            Some(now_mono + 5_000_000_000)
+        );
     }
 }

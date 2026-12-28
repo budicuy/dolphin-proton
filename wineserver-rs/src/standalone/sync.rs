@@ -166,8 +166,6 @@ pub struct FsyncShm {
     pages: Vec<Option<NonNull<u8>>>,
     free_map: Vec<u64>,
     search_start_hint: usize,
-    /// Per-process grab counts: `pid -> (shm_idx -> grab_count)`.
-    pid_refs: HashMap<u32, HashMap<u32, u32>>,
 }
 
 impl FsyncShm {
@@ -210,7 +208,6 @@ impl FsyncShm {
             pages: Vec::new(),
             free_map,
             search_start_hint: 0,
-            pid_refs: HashMap::new(),
         })
     }
 
@@ -385,27 +382,12 @@ impl FsyncShm {
     }
 
     pub fn grab_slot_for_process(&mut self, idx: u32, pid: u32) -> Result<u32, u32> {
-        let cur_pid_refs = self
-            .pid_refs
-            .get(&pid)
-            .and_then(|slots| slots.get(&idx))
-            .copied()
-            .unwrap_or(0);
-        if cur_pid_refs == u32::MAX {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
         let grabbed = self.grab_slot(idx)?;
         if let Some(slot) = self.mapped_slot_ptr(grabbed) {
             unsafe {
                 AtomicI32::from_ptr(slot.add(3)).store(pid as i32, AtomicOrdering::SeqCst);
             }
         }
-        *self
-            .pid_refs
-            .entry(pid)
-            .or_default()
-            .entry(grabbed)
-            .or_insert(0) += 1;
         Ok(grabbed)
     }
 
@@ -445,28 +427,12 @@ impl FsyncShm {
         self.free_slot_n(idx, 1)
     }
 
-    pub fn free_slot_for_process(&mut self, idx: u32, pid: u32) -> Result<(), u32> {
-        let held = self
-            .pid_refs
-            .get(&pid)
-            .and_then(|slots| slots.get(&idx))
-            .copied()
-            .unwrap_or(0);
-        if held == 0 {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-        self.free_slot_n(idx, 1)?;
-        if let Some(slots) = self.pid_refs.get_mut(&pid) {
-            if held == 1 {
-                slots.remove(&idx);
-                if slots.is_empty() {
-                    self.pid_refs.remove(&pid);
-                }
-            } else if let Some(entry) = slots.get_mut(&idx) {
-                *entry -= 1;
-            }
-        }
-        Ok(())
+    /// Handles `fsync_free_shm_idx` from a client whose `put_object` observed `ref == 1`
+    /// (the server already dropped its own ref while the client was inside `get_object`).
+    /// Never decrements based on per-process tracking because Wine's `ntdll.so` decrements
+    /// `shm->ref` directly in `put_object` without calling the server when `ref > 1`.
+    pub fn free_slot_for_process(&mut self, idx: u32, _pid: u32) -> Result<(), u32> {
+        self.free_slot_n(idx, 1)
     }
 
     pub fn set_event(&self, idx: u32) {
@@ -514,16 +480,10 @@ impl FsyncShm {
         }
     }
 
-    /// Reclaims every SHM slot reference still held by `pid` without touching
-    /// the server's own reference or references owned by other live processes.
-    pub fn cleanup_process(&mut self, pid: u32) {
-        let Some(owned) = self.pid_refs.remove(&pid) else {
-            return;
-        };
-        for (idx, grab_count) in owned {
-            let _ = self.free_slot_n(idx, grab_count);
-        }
-    }
+    /// No-op on process exit: `ntdll.so`'s `put_object` decrements `shm->ref` directly
+    /// in shared memory without notifying the server, so decrementing per-process grab
+    /// counts here double-decrements live objects and causes SHM slot reuse bugs.
+    pub fn cleanup_process(&mut self, _pid: u32) {}
 
     pub fn read_slot(&self, idx: u32) -> Option<[i32; 4]> {
         let slot = self.mapped_slot_ptr(idx)?;
@@ -2822,13 +2782,11 @@ mod tests {
                 .unwrap();
             assert_eq!(eng2.fsync_shm().unwrap().read_slot(tmr_idx).unwrap()[0], 0);
 
-            // fsync_free_shm_idx valid + invalid (0 / out-of-range / wrong pid / double free)
+            // fsync_free_shm_idx valid + invalid (0 / out-of-range / double free after release)
             assert_eq!(eng2.fsync_free_shm_idx(0, 0x44), STATUS_INVALID_PARAMETER);
             assert_eq!(eng2.fsync_free_shm_idx(u32::MAX, 0x44), STATUS_INVALID_PARAMETER);
-            assert_eq!(eng2.fsync_free_shm_idx(ev_m_idx, 0x99), STATUS_INVALID_PARAMETER);
             assert_eq!(eng2.fsync_free_shm_idx(ev_m_idx, 0x44), STATUS_SUCCESS);
-            // Process A already freed; second free and cleanup_process must preserve server ref.
-            assert_eq!(eng2.fsync_free_shm_idx(ev_m_idx, 0x44), STATUS_INVALID_PARAMETER);
+            // Server ref remains alive (ref=1); cleanup_process must NOT double-decrement it.
             assert_eq!(eng2.fsync_shm().unwrap().read_slot(ev_m_idx).unwrap()[2], 1);
             eng2.fsync_shm_mut().unwrap().cleanup_process(0x44);
             assert!(eng2.fsync_shm().unwrap().is_allocated(ev_m_idx));
@@ -2841,7 +2799,7 @@ mod tests {
             eprintln!("[sync test] futex_waitv unavailable, tier={:?}", eng2.tier());
         }
 
-        // Direct FsyncShm per-process ref tracking and cleanup_process tests
+        // Direct FsyncShm refcount protocol matching Wine ntdll.so get_object / put_object
         let direct_ino = unique_ino();
         let direct_path = format!("/dev/shm{}", format_fsync_shm_name(direct_ino));
         if let Ok(mut shm) = FsyncShm::open(direct_ino) {
@@ -2852,7 +2810,7 @@ mod tests {
                 0o600
             );
 
-            // (a) Process A grabs, frees, and exits while server object stays live.
+            // (a) Process A grabs, frees (simulating put_object), and exits while server object stays live.
             let idx = shm.alloc_slot(0, 0xdead_beef_u32 as i32).unwrap();
             assert!(idx >= 1);
             assert_eq!(shm.grab_slot_for_process(idx, 555).unwrap(), idx);
@@ -2860,33 +2818,29 @@ mod tests {
             assert_eq!(shm.read_slot(idx).unwrap()[3], 555);
             shm.free_slot_for_process(idx, 555).unwrap();
             assert_eq!(shm.read_slot(idx).unwrap()[2], 1);
-            // Second free by 555 must fail and leave server ref intact.
-            assert_eq!(
-                shm.free_slot_for_process(idx, 555),
-                Err(STATUS_INVALID_PARAMETER)
-            );
-            assert_eq!(shm.read_slot(idx).unwrap()[2], 1);
+            // cleanup_process MUST NOT double-decrement the server's live ref.
             shm.cleanup_process(555);
             assert!(shm.is_allocated(idx));
             assert_eq!(shm.read_slot(idx).unwrap()[2], 1);
 
             // (b) Process A (555) and Process B (666) both grab the same slot;
-            // A crashes without freeing -> only A's ref is reclaimed; B & server survive.
+            // A exits cleanly (put_object already decremented in SHM) -> slot stays live for B & server.
             assert_eq!(shm.grab_slot_for_process(idx, 555).unwrap(), idx);
             assert_eq!(shm.grab_slot_for_process(idx, 666).unwrap(), idx);
             assert_eq!(shm.read_slot(idx).unwrap()[2], 3);
             shm.cleanup_process(555);
             assert!(shm.is_allocated(idx));
-            assert_eq!(shm.read_slot(idx).unwrap()[2], 2);
-            assert_eq!(
-                shm.free_slot_for_process(idx, 555),
-                Err(STATUS_INVALID_PARAMETER)
-            );
-            // B frees and server destroys -> slot returns to free list and is reused.
+            assert_eq!(shm.read_slot(idx).unwrap()[2], 3);
+            // Client A + Client B put_object, then server destroys -> slot returns to free list and is reused.
+            shm.free_slot_for_process(idx, 555).unwrap();
             shm.free_slot_for_process(idx, 666).unwrap();
             assert_eq!(shm.read_slot(idx).unwrap()[2], 1);
             shm.free_slot(idx).unwrap();
             assert!(!shm.is_allocated(idx));
+            assert_eq!(
+                shm.free_slot_for_process(idx, 555),
+                Err(STATUS_INVALID_PARAMETER)
+            );
             let idx2 = shm.alloc_slot(1, 0).unwrap();
             assert_eq!(idx2, idx);
 

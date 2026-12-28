@@ -71,6 +71,7 @@ pub enum ConsoleIoOutcome {
         status: u32,
         result: u32,
         data: Vec<u8>,
+        wakeups: Vec<WaitWakeup>,
     },
     /// Queued onto the attached `ConsoleServer` for asynchronous completion.
     Pending { wakeups: Vec<WaitWakeup> },
@@ -83,11 +84,13 @@ pub struct NextConsoleRequest {
     pub wakeups: Vec<WaitWakeup>,
 }
 
-/// Error from `handle_get_next_console_request`, carrying `out_size` for `STATUS_BUFFER_OVERFLOW`.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+/// Error from `handle_get_next_console_request`, carrying `out_size` for `STATUS_BUFFER_OVERFLOW`
+/// and any `wakeups` emitted while completing the previous request.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NextConsoleRequestError {
     pub status: u32,
     pub out_size: u32,
+    pub wakeups: Vec<WaitWakeup>,
 }
 
 /// Async metadata passed to `handle_console_{read,write,ioctl}` when backed by `ConsoleServer`.
@@ -420,15 +423,15 @@ impl ConsoleEngine {
         sync: &mut SyncEngine,
         select: &mut SelectEngine,
     ) -> Vec<WaitWakeup> {
+        let Some(srv) = self.servers.get_mut(sidx) else {
+            return Vec::new();
+        };
         let (async_id, async_obj, in_size, out_size) = match async_info {
             Some(info) => {
                 store.grab(info.async_obj);
                 (Some(info.async_id), Some(info.async_obj), info.in_size, info.out_size)
             }
             None => (None, None, 0, 0),
-        };
-        let Some(srv) = self.servers.get_mut(sidx) else {
-            return Vec::new();
         };
         srv.queue.push_back(ConsoleHostIoctl {
             code,
@@ -993,7 +996,7 @@ impl ConsoleEngine {
                     return Err(STATUS_INVALID_HANDLE);
                 }
                 let (cidx, con_obj) = self.create_console_inner(None, store, fds, sync);
-                let (_sb_idx, sb_obj, mut wakeups) = match self
+                let (_sb_idx, sb_obj, wakeups) = match self
                     .create_screen_buffer_inner(cidx, None, store, fds, sync, select)
                 {
                     Ok(v) => v,
@@ -1012,15 +1015,8 @@ impl ConsoleEngine {
                         self.reset_server(sidx, sync, select);
                     }
                 }
-                wakeups.extend(self.queue_host_ioctl(
-                    sidx,
-                    IOCTL_CONDRV_INIT_OUTPUT,
-                    1,
-                    None,
-                    store,
-                    sync,
-                    select,
-                ));
+                // Match Wine C v932 `server/console.c:925-935`: no `IOCTL_CONDRV_INIT_OUTPUT`
+                // is queued when creating the console's initial screen buffer on `Reference`.
                 Ok((con_obj, wakeups))
             }
             // `<console>\Connection`
@@ -1096,6 +1092,7 @@ impl ConsoleEngine {
                 status: STATUS_SUCCESS,
                 result: n as u32,
                 data: buf,
+                wakeups: Vec::new(),
             });
         }
         Err(STATUS_INVALID_HANDLE)
@@ -1148,6 +1145,7 @@ impl ConsoleEngine {
                 status: STATUS_SUCCESS,
                 result: n as u32,
                 data: Vec::new(),
+                wakeups: Vec::new(),
             });
         }
         Err(STATUS_INVALID_HANDLE)
@@ -1219,6 +1217,7 @@ impl ConsoleEngine {
                     status: STATUS_SUCCESS,
                     result: 0,
                     data: Vec::new(),
+                    wakeups: Vec::new(),
                 });
             }
             return Err(STATUS_INVALID_DEVICE_REQUEST);
@@ -1292,10 +1291,12 @@ impl ConsoleEngine {
     ) -> Result<ConsoleIoOutcome, u32> {
         match code {
             IOCTL_CONDRV_IS_UNIX => {
-                let con = self.consoles.get(cidx).ok_or(STATUS_INVALID_HANDLE)?;
-                let is_unix = fds.get_unix_fd(con.fd_id).is_some()
-                    || con
-                        .server_idx
+                let (fd_id, server_idx) = {
+                    let con = self.consoles.get(cidx).ok_or(STATUS_INVALID_HANDLE)?;
+                    (con.fd_id, con.server_idx)
+                };
+                let is_unix = fds.get_unix_fd(fd_id).is_some()
+                    || server_idx
                         .and_then(|s| self.servers.get(s))
                         .is_some_and(|s| s.term_fd.is_some());
                 if is_unix {
@@ -1303,7 +1304,14 @@ impl ConsoleEngine {
                         status: STATUS_SUCCESS,
                         result: 0,
                         data: Vec::new(),
+                        wakeups: Vec::new(),
                     })
+                } else if let Some(sidx) = server_idx {
+                    // Forward to ConsoleServer matching `server/console.c:993-1024`.
+                    let wakeups = self.queue_host_ioctl(
+                        sidx, code, 0, async_info, store, sync, select,
+                    );
+                    Ok(ConsoleIoOutcome::Pending { wakeups })
                 } else {
                     Err(STATUS_INVALID_HANDLE)
                 }
@@ -1328,6 +1336,7 @@ impl ConsoleEngine {
                     status: STATUS_SUCCESS,
                     result: 0,
                     data: Vec::new(),
+                    wakeups: Vec::new(),
                 })
             }
             IOCTL_CONDRV_GET_PROCESS_LIST => {
@@ -1347,6 +1356,7 @@ impl ConsoleEngine {
                         status: STATUS_BUFFER_TOO_SMALL,
                         result: 4,
                         data: count.to_ne_bytes().to_vec(),
+                        wakeups: Vec::new(),
                     });
                 }
                 let mut buf = Vec::with_capacity(pids.len() * 4);
@@ -1357,6 +1367,7 @@ impl ConsoleEngine {
                     status: STATUS_SUCCESS,
                     result: buf.len() as u32,
                     data: buf,
+                    wakeups: Vec::new(),
                 })
             }
             _ => {
@@ -1397,21 +1408,34 @@ impl ConsoleEngine {
                 let wakeups = self.set_active_screen_buffer(cidx, sb_idx, store, sync, select);
                 Ok(ConsoleIoOutcome::Immediate {
                     status: STATUS_SUCCESS,
-                    result: wakeups.len() as u32,
+                    result: 0,
                     data: Vec::new(),
+                    wakeups,
                 })
             }
             IOCTL_CONDRV_IS_UNIX => {
-                let sb = self
-                    .screen_buffers
-                    .get(sb_idx)
-                    .ok_or(STATUS_INVALID_HANDLE)?;
-                if fds.get_unix_fd(sb.fd_id).is_some() {
+                let (cidx, sb_id, fd_id) = {
+                    let sb = self
+                        .screen_buffers
+                        .get(sb_idx)
+                        .ok_or(STATUS_INVALID_HANDLE)?;
+                    (sb.console_idx, sb.id, sb.fd_id)
+                };
+                if fds.get_unix_fd(fd_id).is_some() {
                     Ok(ConsoleIoOutcome::Immediate {
                         status: STATUS_SUCCESS,
                         result: 0,
                         data: Vec::new(),
+                        wakeups: Vec::new(),
                     })
+                } else if let Some(sidx) = cidx
+                    .and_then(|c| self.consoles.get(c))
+                    .and_then(|c| c.server_idx)
+                {
+                    let wakeups = self.queue_host_ioctl(
+                        sidx, code, sb_id, async_info, store, sync, select,
+                    );
+                    Ok(ConsoleIoOutcome::Pending { wakeups })
                 } else {
                     Err(STATUS_INVALID_HANDLE)
                 }
@@ -1471,6 +1495,7 @@ impl ConsoleEngine {
                     status: STATUS_SUCCESS,
                     result: 0,
                     data: Vec::new(),
+                    wakeups: Vec::new(),
                 })
             }
             IOCTL_CONDRV_SETUP_INPUT => {
@@ -1487,6 +1512,7 @@ impl ConsoleEngine {
                         status: STATUS_SUCCESS,
                         result: 0,
                         data: Vec::new(),
+                        wakeups: Vec::new(),
                     });
                 }
                 let (file_obj, access) = resolve_handle(procs, threads, cur_tid, handle)?;
@@ -1519,6 +1545,9 @@ impl ConsoleEngine {
                 let dup_fd = unsafe { libc::fcntl(unix_fd, libc::F_DUPFD_CLOEXEC, 0) };
                 if dup_fd < 0 {
                     let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
+                    unsafe {
+                        libc::tcsetattr(unix_fd, libc::TCSANOW, &orig);
+                    }
                     return Err(errno_to_ntstatus(err));
                 }
                 use std::os::fd::FromRawFd;
@@ -1531,6 +1560,7 @@ impl ConsoleEngine {
                     status: STATUS_SUCCESS,
                     result: 0,
                     data: Vec::new(),
+                    wakeups: Vec::new(),
                 })
             }
             _ => Err(STATUS_INVALID_HANDLE),
@@ -1624,7 +1654,11 @@ impl ConsoleEngine {
         threads: &mut ThreadTable,
         cur_tid: u32,
     ) -> Result<NextConsoleRequest, NextConsoleRequestError> {
-        let err = |status| NextConsoleRequestError { status, out_size: 0 };
+        let err = |status| NextConsoleRequestError {
+            status,
+            out_size: 0,
+            wakeups: Vec::new(),
+        };
         let (srv_obj, _) =
             resolve_handle(procs, threads, cur_tid, req.handle).map_err(err)?;
         let sidx = match store.get(srv_obj).map(|h| &h.kind) {
@@ -1748,7 +1782,11 @@ impl ConsoleEngine {
             .map(|i| (i.code, i.output, i.async_id, i.out_size));
         let Some((code, output, async_id, out_size)) = head_info else {
             self.reset_server(sidx, sync, select);
-            return Err(err(STATUS_PENDING));
+            return Err(NextConsoleRequestError {
+                status: STATUS_PENDING,
+                out_size: 0,
+                wakeups,
+            });
         };
 
         let in_size = async_id
@@ -1760,6 +1798,7 @@ impl ConsoleEngine {
             return Err(NextConsoleRequestError {
                 status: STATUS_BUFFER_OVERFLOW,
                 out_size: in_size as u32,
+                wakeups,
             });
         }
 
@@ -2149,8 +2188,9 @@ mod tests {
             )
             .expect("open Server\\Reference");
 
-        // Drain the queued IOCTL_CONDRV_INIT_OUTPUT(s)
-        let init1 = h
+        // Match Wine C v932 `server/console.c:925-935`: no `IOCTL_CONDRV_INIT_OUTPUT`
+        // is queued on `<server>\Reference`; queue starts empty with STATUS_PENDING.
+        let init_err = h
             .consoles
             .handle_get_next_console_request(
                 &GetNextConsoleRequestRequest {
@@ -2171,37 +2211,9 @@ mod tests {
                 &mut h.threads,
                 h.tid,
             )
-            .expect("get INIT_OUTPUT");
-        assert_eq!(init1.reply.code, IOCTL_CONDRV_INIT_OUTPUT);
-        assert_eq!(init1.reply.output, 1);
-        // Complete INIT_OUTPUT and drain until STATUS_PENDING
-        loop {
-            match h.consoles.handle_get_next_console_request(
-                &GetNextConsoleRequestRequest {
-                    handle: srv_h,
-                    signal: 1,
-                    read: 0,
-                    status: STATUS_SUCCESS,
-                    ..Default::default()
-                },
-                &[],
-                4096,
-                &mut h.store,
-                &mut h.sync,
-                &mut h.select,
-                &mut h.asyncs,
-                &mut h.completions,
-                &mut h.procs,
-                &mut h.threads,
-                h.tid,
-            ) {
-                Ok(_) => continue,
-                Err(e) => {
-                    assert_eq!(e.status, STATUS_PENDING);
-                    break;
-                }
-            }
-        }
+            .err()
+            .expect("queue must start empty after Server\\Reference");
+        assert_eq!(init_err.status, STATUS_PENDING);
 
         // Bind console to current process via Connection
         let (conn_obj, _) = h
@@ -2422,10 +2434,54 @@ mod tests {
                 status: STATUS_SUCCESS,
                 result: 4,
                 data: h.pid.to_ne_bytes().to_vec(),
+                wakeups: Vec::new(),
             }
         );
 
-        // Verify IOCTL_CONDRV_ACTIVATE on a second ScreenBuffer
+        // Verify IOCTL_CONDRV_IS_UNIX forwards to ConsoleServer on non-Unix server consoles.
+        let is_unix_srv = h
+            .consoles
+            .handle_console_ioctl(
+                con_obj,
+                IOCTL_CONDRV_IS_UNIX,
+                &[],
+                0,
+                None,
+                &mut h.store,
+                &h.fds,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.procs,
+                &h.threads,
+                h.tid,
+            )
+            .expect("IS_UNIX forwarded to ConsoleServer");
+        assert!(matches!(is_unix_srv, ConsoleIoOutcome::Pending { .. }));
+        let is_unix_req = h
+            .consoles
+            .handle_get_next_console_request(
+                &GetNextConsoleRequestRequest {
+                    handle: srv_h,
+                    signal: 1,
+                    read: 0,
+                    status: STATUS_SUCCESS,
+                    ..Default::default()
+                },
+                &[],
+                4096,
+                &mut h.store,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.asyncs,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+                h.tid,
+            )
+            .expect("server receives forwarded IS_UNIX");
+        assert_eq!(is_unix_req.reply.code, IOCTL_CONDRV_IS_UNIX);
+
+        // Verify IOCTL_CONDRV_ACTIVATE on a second ScreenBuffer returns result == 0 with wakeups.
         let (sb2_obj, _) = h
             .consoles
             .open_console_object(
@@ -2457,7 +2513,52 @@ mod tests {
                 h.tid,
             )
             .expect("ACTIVATE sb2");
-        assert!(matches!(act, ConsoleIoOutcome::Immediate { status: STATUS_SUCCESS, .. }));
+        assert_eq!(
+            act,
+            ConsoleIoOutcome::Immediate {
+                status: STATUS_SUCCESS,
+                result: 0,
+                data: Vec::new(),
+                wakeups: Vec::new(),
+            }
+        );
+
+        // Verify queue_host_ioctl checks server existence before grabbing async_obj.
+        let (bogus_aid, bogus_aobj) = h.asyncs.create_async(
+            &mut h.store,
+            &mut h.sync,
+            h.tid,
+            out_fd,
+            AsyncQueueType::Write,
+            AsyncData::default(),
+            Vec::new(),
+            true,
+            None,
+            None,
+        );
+        let rc_before = h.store.get(bogus_aobj).unwrap().ref_count;
+        let _ = h.consoles.queue_host_ioctl(
+            9999,
+            IOCTL_CONDRV_INIT_OUTPUT,
+            1,
+            Some(ConsoleAsyncInfo {
+                async_id: bogus_aid,
+                async_obj: bogus_aobj,
+                in_size: 0,
+                out_size: 0,
+            }),
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+        );
+        assert_eq!(h.store.get(bogus_aobj).unwrap().ref_count, rc_before);
+        h.asyncs.release_async_obj_ref(
+            bogus_aobj,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.completions,
+        );
 
         // Verify STATUS_BUFFER_OVERFLOW reports required out_size
         let (ov_aid, ov_aobj) = h.asyncs.create_async(
@@ -2576,6 +2677,7 @@ mod tests {
                 status: STATUS_SUCCESS,
                 result: 8,
                 data: Vec::new(),
+                wakeups: Vec::new(),
             }
         );
         let mut out_buf = [0u8; 16];
@@ -2605,6 +2707,7 @@ mod tests {
                 status: STATUS_SUCCESS,
                 result: 7,
                 data: b"bare-in".to_vec(),
+                wakeups: Vec::new(),
             }
         );
 
@@ -2632,6 +2735,7 @@ mod tests {
                 status: STATUS_SUCCESS,
                 result: 0,
                 data: Vec::new(),
+                wakeups: Vec::new(),
             }
         );
     }

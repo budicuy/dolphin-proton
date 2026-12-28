@@ -6,8 +6,9 @@ use crate::protocol::{
     GetNextDeviceRequestRequest, GrabKernelObjectRequest, HANDLE_FLAG_INHERIT, IrpParams,
     IrpParamsCancel, IrpParamsClose, IrpParamsCreate, IrpParamsFlush, IrpParamsFree,
     IrpParamsIoctl, IrpParamsRead, IrpParamsVolume, IrpParamsWrite, IrpType, OBJ_INHERIT,
-    ReleaseKernelObjectRequest, STATUS_BUFFER_OVERFLOW, STATUS_INVALID_HANDLE,
-    STATUS_NO_MEMORY, STATUS_PENDING, SetIrpResultRequest, SetKernelObjectPtrRequest,
+    ReleaseKernelObjectRequest, STATUS_BUFFER_OVERFLOW, STATUS_CANCELLED,
+    STATUS_INVALID_HANDLE, STATUS_NO_MEMORY, STATUS_PENDING, SetIrpResultRequest,
+    SetKernelObjectPtrRequest,
 };
 use crate::standalone::async_io::{AsyncEngine, AsyncId, IosbId};
 use crate::standalone::completion::CompletionEngine;
@@ -105,6 +106,29 @@ pub struct NextDeviceRequest {
     pub reply: GetNextDeviceRequestReply,
     pub payload: Vec<u8>,
     pub wakeups: Vec<WaitWakeup>,
+}
+
+/// Error from `get_next_device_request`, preserving wakeups emitted while finishing
+/// the previous call and overflow metadata (`server/device.c:1007-1022`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NextDeviceRequestError {
+    pub status: u32,
+    pub in_size: u32,
+    pub client_tid: u32,
+    pub client_thread: u64,
+    pub wakeups: Vec<WaitWakeup>,
+}
+
+impl NextDeviceRequestError {
+    fn simple(status: u32, wakeups: Vec<WaitWakeup>) -> Self {
+        Self {
+            status,
+            in_size: 0,
+            client_tid: 0,
+            client_thread: 0,
+            wakeups,
+        }
+    }
 }
 
 /// Standalone kernel device manager & IRP broker matching Wine C v932 `server/device.c`.
@@ -333,6 +357,8 @@ impl DeviceEngine {
         select: &mut SelectEngine,
         asyncs: &mut AsyncEngine,
         completions: &mut CompletionEngine,
+        procs: &mut ProcessTable,
+        threads: &mut ThreadTable,
     ) -> Result<Vec<WaitWakeup>, u32> {
         let obj = {
             let mgr = self.managers.get_mut(mgr_idx).ok_or(STATUS_INVALID_HANDLE)?;
@@ -346,13 +372,25 @@ impl DeviceEngine {
             entry.owned = false;
             entry.obj
         };
-        Ok(self.release_obj_ref(obj, store, ns, fds, sync, select, asyncs, completions))
+        Ok(self.release_obj_ref(
+            obj,
+            store,
+            ns,
+            fds,
+            sync,
+            select,
+            asyncs,
+            completions,
+            procs,
+            threads,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn release_obj_ref(
+    fn destroy_released_obj(
         &mut self,
         obj: ObjectId,
+        removed: crate::standalone::object::ObjectHeader,
         store: &mut ObjectStore,
         ns: &Namespace,
         fds: &mut FdCore,
@@ -360,11 +398,10 @@ impl DeviceEngine {
         select: &mut SelectEngine,
         asyncs: &mut AsyncEngine,
         completions: &mut CompletionEngine,
+        procs: &mut ProcessTable,
+        threads: &mut ThreadTable,
     ) -> Vec<WaitWakeup> {
         let mut wakeups = Vec::new();
-        let Some(removed) = store.release(obj) else {
-            return wakeups;
-        };
         match removed.kind {
             ObjectKind::IrpCall(irp_idx) => {
                 wakeups.extend(self.destroy_irp_object(
@@ -376,6 +413,8 @@ impl DeviceEngine {
                     select,
                     asyncs,
                     completions,
+                    procs,
+                    threads,
                 ));
             }
             ObjectKind::DeviceFile(file_idx) => {
@@ -388,6 +427,8 @@ impl DeviceEngine {
                     select,
                     asyncs,
                     completions,
+                    procs,
+                    threads,
                 ));
             }
             ObjectKind::Device(dev_idx) => {
@@ -403,10 +444,12 @@ impl DeviceEngine {
                     select,
                     asyncs,
                     completions,
+                    procs,
+                    threads,
                 ));
             }
             ObjectKind::Async(_) => {
-                // Should normally go through `release_async_obj_ref`; re-insert not needed.
+                // Should normally go through `release_async_obj_ref`; handle cleanly.
                 let ObjectKind::Async(idx) = removed.kind else {
                     unreachable!()
                 };
@@ -437,6 +480,70 @@ impl DeviceEngine {
             _ => {}
         }
         wakeups
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn release_obj_ref(
+        &mut self,
+        obj: ObjectId,
+        store: &mut ObjectStore,
+        ns: &Namespace,
+        fds: &mut FdCore,
+        sync: &mut SyncEngine,
+        select: &mut SelectEngine,
+        asyncs: &mut AsyncEngine,
+        completions: &mut CompletionEngine,
+        procs: &mut ProcessTable,
+        threads: &mut ThreadTable,
+    ) -> Vec<WaitWakeup> {
+        let Some(removed) = store.release(obj) else {
+            return Vec::new();
+        };
+        self.destroy_released_obj(
+            obj,
+            removed,
+            store,
+            ns,
+            fds,
+            sync,
+            select,
+            asyncs,
+            completions,
+            procs,
+            threads,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn release_handle_obj_ref(
+        &mut self,
+        obj: ObjectId,
+        store: &mut ObjectStore,
+        ns: &Namespace,
+        fds: &mut FdCore,
+        sync: &mut SyncEngine,
+        select: &mut SelectEngine,
+        asyncs: &mut AsyncEngine,
+        completions: &mut CompletionEngine,
+        procs: &mut ProcessTable,
+        threads: &mut ThreadTable,
+    ) -> Vec<WaitWakeup> {
+        let Some(removed) = store.release_from_handle(obj) else {
+            return Vec::new();
+        };
+        self.destroy_released_obj(
+            obj,
+            removed,
+            store,
+            ns,
+            fds,
+            sync,
+            select,
+            asyncs,
+            completions,
+            procs,
+            threads,
+        )
     }
 
     fn create_irp_inner(
@@ -602,6 +709,8 @@ impl DeviceEngine {
             select,
             asyncs,
             completions,
+            procs,
+            threads,
         ));
         wakeups.extend(self.release_obj_ref(
             file_obj,
@@ -612,6 +721,8 @@ impl DeviceEngine {
             select,
             asyncs,
             completions,
+            procs,
+            threads,
         ));
         wakeups
     }
@@ -621,12 +732,8 @@ impl DeviceEngine {
         &mut self,
         irp_idx: IrpId,
         store: &mut ObjectStore,
-        ns: &Namespace,
-        fds: &mut FdCore,
         sync: &mut SyncEngine,
         select: &mut SelectEngine,
-        asyncs: &mut AsyncEngine,
-        completions: &mut CompletionEngine,
     ) -> Vec<WaitWakeup> {
         let (user_ptr, file_idx) = {
             let Some(irp) = self.irps.get_mut(irp_idx) else {
@@ -658,17 +765,9 @@ impl DeviceEngine {
         let Ok((cancel_idx, cancel_obj)) = self.create_irp_inner(None, params, None, store) else {
             return Vec::new();
         };
-        let mut wakeups = self.add_irp_to_queue(mgr_idx, cancel_idx, None, store, sync, select);
-        wakeups.extend(self.release_obj_ref(
-            cancel_obj,
-            store,
-            ns,
-            fds,
-            sync,
-            select,
-            asyncs,
-            completions,
-        ));
+        let wakeups = self.add_irp_to_queue(mgr_idx, cancel_idx, None, store, sync, select);
+        // Drop local creator ref; manager queue owns the remaining ref.
+        let _ = store.release(cancel_obj);
         wakeups
     }
 
@@ -747,6 +846,8 @@ impl DeviceEngine {
             select,
             asyncs,
             completions,
+            procs,
+            threads,
         ));
         wakeups
     }
@@ -807,6 +908,8 @@ impl DeviceEngine {
             select,
             asyncs,
             completions,
+            procs,
+            threads,
         ));
         wakeups
     }
@@ -822,13 +925,33 @@ impl DeviceEngine {
         select: &mut SelectEngine,
         asyncs: &mut AsyncEngine,
         completions: &mut CompletionEngine,
+        procs: &mut ProcessTable,
+        threads: &mut ThreadTable,
     ) -> Vec<WaitWakeup> {
         let mut wakeups = Vec::new();
         let Some(irp) = self.irps.remove(irp_idx) else {
             return wakeups;
         };
         if let Some(aobj) = irp.async_obj {
-            asyncs.release_async_obj_ref(aobj, store, sync, select, completions);
+            if let Some(aid) = irp.async_id {
+                wakeups.extend(asyncs.terminate_async(
+                    aid,
+                    STATUS_CANCELLED,
+                    0,
+                    None,
+                    store,
+                    sync,
+                    select,
+                    completions,
+                    procs,
+                    threads,
+                ));
+                if !asyncs.handoff_result_ref(aid) {
+                    asyncs.release_async_obj_ref(aobj, store, sync, select, completions);
+                }
+            } else {
+                asyncs.release_async_obj_ref(aobj, store, sync, select, completions);
+            }
         }
         if let Some(fobj) = irp.file_obj {
             wakeups.extend(self.release_obj_ref(
@@ -840,6 +963,8 @@ impl DeviceEngine {
                 select,
                 asyncs,
                 completions,
+                procs,
+                threads,
             ));
         }
         wakeups
@@ -856,6 +981,8 @@ impl DeviceEngine {
         select: &mut SelectEngine,
         asyncs: &mut AsyncEngine,
         completions: &mut CompletionEngine,
+        procs: &mut ProcessTable,
+        threads: &mut ThreadTable,
     ) -> Vec<WaitWakeup> {
         let mut wakeups = Vec::new();
         let Some(file) = self.files.remove(file_idx) else {
@@ -878,6 +1005,8 @@ impl DeviceEngine {
                     select,
                     asyncs,
                     completions,
+                    procs,
+                    threads,
                 ));
             }
         }
@@ -894,6 +1023,8 @@ impl DeviceEngine {
             select,
             asyncs,
             completions,
+            procs,
+            threads,
         ));
         wakeups
     }
@@ -1170,6 +1301,8 @@ impl DeviceEngine {
             select,
             asyncs,
             completions,
+            procs,
+            threads,
         ));
         Ok(wakeups)
     }
@@ -1183,12 +1316,12 @@ impl DeviceEngine {
         sharing: u32,
         options: u32,
         store: &mut ObjectStore,
-        ns: &Namespace,
+        _ns: &Namespace,
         fds: &mut FdCore,
         sync: &mut SyncEngine,
         select: &mut SelectEngine,
-        asyncs: &mut AsyncEngine,
-        completions: &mut CompletionEngine,
+        _asyncs: &mut AsyncEngine,
+        _completions: &mut CompletionEngine,
         cur_tid: u32,
     ) -> Result<(ObjectId, Vec<WaitWakeup>), u32> {
         let dev_idx = device_idx_from_obj(store, dev_obj)?;
@@ -1248,16 +1381,7 @@ impl DeviceEngine {
                     sync,
                     select,
                 ));
-                wakeups.extend(self.release_obj_ref(
-                    irp_obj,
-                    store,
-                    ns,
-                    fds,
-                    sync,
-                    select,
-                    asyncs,
-                    completions,
-                ));
+                let _ = store.release(irp_obj); // drop creator ref; manager queue owns remaining ref
             }
         }
         Ok((file_obj, wakeups))
@@ -1273,12 +1397,12 @@ impl DeviceEngine {
         async_obj: ObjectId,
         iosb_id: IosbId,
         store: &mut ObjectStore,
-        ns: &Namespace,
-        fds: &mut FdCore,
+        _ns: &Namespace,
+        _fds: &mut FdCore,
         sync: &mut SyncEngine,
         select: &mut SelectEngine,
         asyncs: &mut AsyncEngine,
-        completions: &mut CompletionEngine,
+        _completions: &mut CompletionEngine,
         cur_tid: u32,
     ) -> Result<Vec<WaitWakeup>, u32> {
         let file_idx = file_idx_from_obj(store, file_obj)?;
@@ -1357,18 +1481,8 @@ impl DeviceEngine {
         if let Some(op) = asyncs.get_mut(async_id) {
             op.unknown_status = true;
         }
-        let mut wakeups =
-            self.add_irp_to_queue(mgr_idx, irp_idx, Some(cur_tid), store, sync, select);
-        wakeups.extend(self.release_obj_ref(
-            irp_obj,
-            store,
-            ns,
-            fds,
-            sync,
-            select,
-            asyncs,
-            completions,
-        ));
+        let wakeups = self.add_irp_to_queue(mgr_idx, irp_idx, Some(cur_tid), store, sync, select);
+        let _ = store.release(irp_obj); // drop creator ref; manager queue owns remaining ref
         Ok(wakeups)
     }
 
@@ -1379,12 +1493,12 @@ impl DeviceEngine {
         file_obj: ObjectId,
         async_id: AsyncId,
         store: &mut ObjectStore,
-        ns: &Namespace,
-        fds: &mut FdCore,
+        _ns: &Namespace,
+        _fds: &mut FdCore,
         sync: &mut SyncEngine,
         select: &mut SelectEngine,
-        asyncs: &mut AsyncEngine,
-        completions: &mut CompletionEngine,
+        _asyncs: &mut AsyncEngine,
+        _completions: &mut CompletionEngine,
     ) -> Vec<WaitWakeup> {
         let Ok(file_idx) = file_idx_from_obj(store, file_obj) else {
             return Vec::new();
@@ -1398,7 +1512,7 @@ impl DeviceEngine {
         let Some(irp_idx) = target else {
             return Vec::new();
         };
-        self.cancel_irp_call(irp_idx, store, ns, fds, sync, select, asyncs, completions)
+        self.cancel_irp_call(irp_idx, store, sync, select)
     }
 
     /// Called when a handle to a `DeviceFile` is closed; queues `IrpType::Close` on last handle.
@@ -1408,12 +1522,12 @@ impl DeviceEngine {
         file_obj: ObjectId,
         handle_count_before_close: u32,
         store: &mut ObjectStore,
-        ns: &Namespace,
-        fds: &mut FdCore,
+        _ns: &Namespace,
+        _fds: &mut FdCore,
         sync: &mut SyncEngine,
         select: &mut SelectEngine,
-        asyncs: &mut AsyncEngine,
-        completions: &mut CompletionEngine,
+        _asyncs: &mut AsyncEngine,
+        _completions: &mut CompletionEngine,
         cur_tid: u32,
     ) -> Vec<WaitWakeup> {
         let Ok(file_idx) = file_idx_from_obj(store, file_obj) else {
@@ -1446,18 +1560,8 @@ impl DeviceEngine {
         else {
             return Vec::new();
         };
-        let mut wakeups =
-            self.add_irp_to_queue(mgr_idx, irp_idx, Some(cur_tid), store, sync, select);
-        wakeups.extend(self.release_obj_ref(
-            irp_obj,
-            store,
-            ns,
-            fds,
-            sync,
-            select,
-            asyncs,
-            completions,
-        ));
+        let wakeups = self.add_irp_to_queue(mgr_idx, irp_idx, Some(cur_tid), store, sync, select);
+        let _ = store.release(irp_obj); // drop creator ref; manager queue owns remaining ref
         wakeups
     }
 
@@ -1478,9 +1582,14 @@ impl DeviceEngine {
         procs: &mut ProcessTable,
         threads: &mut ThreadTable,
         cur_tid: u32,
-    ) -> Result<NextDeviceRequest, u32> {
-        let cur_pid = threads.get(cur_tid).map(|t| t.pid).ok_or(STATUS_INVALID_HANDLE)?;
-        let mgr_idx = self.resolve_manager(store, procs, threads, cur_tid, req.manager)?;
+    ) -> Result<NextDeviceRequest, NextDeviceRequestError> {
+        let cur_pid = threads
+            .get(cur_tid)
+            .map(|t| t.pid)
+            .ok_or_else(|| NextDeviceRequestError::simple(STATUS_INVALID_HANDLE, Vec::new()))?;
+        let mgr_idx = self
+            .resolve_manager(store, procs, threads, cur_tid, req.manager)
+            .map_err(|s| NextDeviceRequestError::simple(s, Vec::new()))?;
         let mut wakeups = Vec::new();
 
         // Step 1: Process result of previous call (`manager->current_call`).
@@ -1526,16 +1635,7 @@ impl DeviceEngine {
                         wakeups.extend(select.mark_object_signaled(aobj, store, sync));
                     }
                     if self.irps.get(prev_idx).is_some_and(|irp| irp.canceled) {
-                        wakeups.extend(self.cancel_irp_call(
-                            prev_idx,
-                            store,
-                            ns,
-                            fds,
-                            sync,
-                            select,
-                            asyncs,
-                            completions,
-                        ));
+                        wakeups.extend(self.cancel_irp_call(prev_idx, store, sync, select));
                     }
                 }
             } else {
@@ -1559,7 +1659,7 @@ impl DeviceEngine {
             if req.prev != 0
                 && let Some(closed_obj) = close_handle_in_proc(procs, cur_pid, req.prev)
             {
-                wakeups.extend(self.release_obj_ref(
+                wakeups.extend(self.release_handle_obj_ref(
                     closed_obj,
                     store,
                     ns,
@@ -1568,6 +1668,8 @@ impl DeviceEngine {
                     select,
                     asyncs,
                     completions,
+                    procs,
+                    threads,
                 ));
             }
 
@@ -1575,7 +1677,7 @@ impl DeviceEngine {
             if irp_type(&prev_params) == Some(IrpType::Create) {
                 let create_h = unsafe { prev_params.create.file };
                 if let Some(closed_obj) = close_handle_in_proc(procs, cur_pid, create_h) {
-                    wakeups.extend(self.release_obj_ref(
+                    wakeups.extend(self.release_handle_obj_ref(
                         closed_obj,
                         store,
                         ns,
@@ -1584,6 +1686,8 @@ impl DeviceEngine {
                         select,
                         asyncs,
                         completions,
+                        procs,
+                        threads,
                     ));
                 }
             }
@@ -1597,17 +1701,21 @@ impl DeviceEngine {
                 select,
                 asyncs,
                 completions,
+                procs,
+                threads,
             ));
         }
 
         // Step 2: Peek head of `manager->requests`.
         let Some(irp_idx) = self.managers.get(mgr_idx).and_then(|m| m.requests.front().copied())
         else {
-            return Err(STATUS_PENDING);
+            return Err(NextDeviceRequestError::simple(STATUS_PENDING, wakeups));
         };
 
         let (irp_obj, has_file, file_obj, thread_tid, iosb_id, out_size) = {
-            let irp = self.irps.get(irp_idx).ok_or(STATUS_INVALID_HANDLE)?;
+            let Some(irp) = self.irps.get(irp_idx) else {
+                return Err(NextDeviceRequestError::simple(STATUS_INVALID_HANDLE, wakeups));
+            };
             (
                 irp.obj,
                 irp.file_obj.is_some(),
@@ -1618,16 +1726,30 @@ impl DeviceEngine {
             )
         };
 
+        let client_thread = threads
+            .get(thread_tid)
+            .map(|t| self.get_kernel_ptr_inner(mgr_idx, t.obj))
+            .unwrap_or(0);
+
         let in_size = iosb_id
             .and_then(|iid| asyncs.get_iosb(iid))
             .map(|iosb| iosb.in_data.len())
             .unwrap_or(0);
         if in_size > max_reply_size {
-            return Err(STATUS_BUFFER_OVERFLOW);
+            return Err(NextDeviceRequestError {
+                status: STATUS_BUFFER_OVERFLOW,
+                in_size: in_size as u32,
+                client_tid: thread_tid,
+                client_thread,
+                wakeups,
+            });
         }
 
         let next_handle = if has_file {
-            alloc_handle_in_proc(procs, store, cur_pid, irp_obj, 0, 0)?
+            match alloc_handle_in_proc(procs, store, cur_pid, irp_obj, 0, 0) {
+                Ok(h) => h,
+                Err(e) => return Err(NextDeviceRequestError::simple(e, wakeups)),
+            }
         } else {
             0
         };
@@ -1641,7 +1763,7 @@ impl DeviceEngine {
                 if next_handle != 0
                     && let Some(closed_obj) = close_handle_in_proc(procs, cur_pid, next_handle)
                 {
-                    let _ = self.release_obj_ref(
+                    wakeups.extend(self.release_handle_obj_ref(
                         closed_obj,
                         store,
                         ns,
@@ -1650,9 +1772,11 @@ impl DeviceEngine {
                         select,
                         asyncs,
                         completions,
-                    );
+                        procs,
+                        threads,
+                    ));
                 }
-                return Err(e);
+                return Err(NextDeviceRequestError::simple(e, wakeups));
             }
         };
 
@@ -1660,11 +1784,6 @@ impl DeviceEngine {
             .and_then(|iid| asyncs.get_iosb_mut(iid))
             .map(|iosb| std::mem::take(&mut iosb.in_data))
             .unwrap_or_default();
-
-        let client_thread = threads
-            .get(thread_tid)
-            .map(|t| self.get_kernel_ptr_inner(mgr_idx, t.obj))
-            .unwrap_or(0);
 
         if let Some(irp) = self.irps.get_mut(irp_idx) {
             irp.in_mgr_queue = false;
@@ -1807,7 +1926,7 @@ impl DeviceEngine {
             threads,
         );
         if let Some(closed_obj) = close_handle_in_proc(procs, cur_pid, req.handle) {
-            wakeups.extend(self.release_obj_ref(
+            wakeups.extend(self.release_handle_obj_ref(
                 closed_obj,
                 store,
                 ns,
@@ -1816,6 +1935,8 @@ impl DeviceEngine {
                 select,
                 asyncs,
                 completions,
+                procs,
+                threads,
             ));
         }
         Ok(wakeups)
@@ -1874,8 +1995,8 @@ impl DeviceEngine {
         select: &mut SelectEngine,
         asyncs: &mut AsyncEngine,
         completions: &mut CompletionEngine,
-        procs: &ProcessTable,
-        threads: &ThreadTable,
+        procs: &mut ProcessTable,
+        threads: &mut ThreadTable,
         cur_tid: u32,
     ) -> Result<Vec<WaitWakeup>, u32> {
         let mgr_idx = self.resolve_manager(store, procs, threads, cur_tid, req.manager)?;
@@ -1889,6 +2010,8 @@ impl DeviceEngine {
             select,
             asyncs,
             completions,
+            procs,
+            threads,
         )
     }
 
@@ -1918,12 +2041,12 @@ impl DeviceEngine {
         &mut self,
         obj: ObjectId,
         store: &mut ObjectStore,
-        ns: &Namespace,
-        fds: &mut FdCore,
+        _ns: &Namespace,
+        _fds: &mut FdCore,
         sync: &mut SyncEngine,
         select: &mut SelectEngine,
-        asyncs: &mut AsyncEngine,
-        completions: &mut CompletionEngine,
+        _asyncs: &mut AsyncEngine,
+        _completions: &mut CompletionEngine,
     ) -> Vec<WaitWakeup> {
         let mut wakeups = Vec::new();
         let Some(entries) = self.obj_kernel_map.remove(&obj) else {
@@ -1941,16 +2064,7 @@ impl DeviceEngine {
             };
             if let Ok((irp_idx, irp_obj)) = self.create_irp_inner(None, params, None, store) {
                 wakeups.extend(self.add_irp_to_queue(mgr_idx, irp_idx, None, store, sync, select));
-                wakeups.extend(self.release_obj_ref(
-                    irp_obj,
-                    store,
-                    ns,
-                    fds,
-                    sync,
-                    select,
-                    asyncs,
-                    completions,
-                ));
+                let _ = store.release(irp_obj); // drop creator ref; manager queue owns remaining ref
             }
         }
         wakeups
@@ -1968,6 +2082,8 @@ impl DeviceEngine {
         select: &mut SelectEngine,
         asyncs: &mut AsyncEngine,
         completions: &mut CompletionEngine,
+        procs: &mut ProcessTable,
+        threads: &mut ThreadTable,
     ) -> Vec<WaitWakeup> {
         let mut wakeups = Vec::new();
         let Some(mut mgr) = self.managers.remove(mgr_idx) else {
@@ -1987,6 +2103,8 @@ impl DeviceEngine {
                 select,
                 asyncs,
                 completions,
+                procs,
+                threads,
             ));
         }
 
@@ -2008,11 +2126,13 @@ impl DeviceEngine {
                     select,
                     asyncs,
                     completions,
+                    procs,
+                    threads,
                 ));
             }
         }
 
-        // Delete every device owned by this manager (cancels pending IRPs).
+        // Delete every device owned by this manager (terminates pending IRPs with STATUS_FILE_DELETED).
         for dev_idx in mgr.devices.drain(..) {
             let file_ids = self
                 .devices
@@ -2042,8 +2162,21 @@ impl DeviceEngine {
                             f.requests.retain(|&id| id != irp_idx);
                         }
                         if let Some((aid, aobj)) = async_pair {
-                            let _ = asyncs.handoff_result_ref(aid);
-                            asyncs.release_async_obj_ref(aobj, store, sync, select, completions);
+                            wakeups.extend(asyncs.terminate_async(
+                                aid,
+                                STATUS_FILE_DELETED,
+                                0,
+                                None,
+                                store,
+                                sync,
+                                select,
+                                completions,
+                                procs,
+                                threads,
+                            ));
+                            if !asyncs.handoff_result_ref(aid) {
+                                asyncs.release_async_obj_ref(aobj, store, sync, select, completions);
+                            }
                         }
                         wakeups.extend(self.release_obj_ref(
                             irp_obj,
@@ -2054,6 +2187,8 @@ impl DeviceEngine {
                             select,
                             asyncs,
                             completions,
+                            procs,
+                            threads,
                         ));
                         if let Some(fobj) = file_obj {
                             wakeups.extend(self.release_obj_ref(
@@ -2065,6 +2200,8 @@ impl DeviceEngine {
                                 select,
                                 asyncs,
                                 completions,
+                                procs,
+                                threads,
                             ));
                         }
                     }
@@ -2084,6 +2221,8 @@ impl DeviceEngine {
                     select,
                     asyncs,
                     completions,
+                    procs,
+                    threads,
                 ));
             }
         }
@@ -2103,6 +2242,8 @@ impl DeviceEngine {
                     select,
                     asyncs,
                     completions,
+                    procs,
+                    threads,
                 ));
             }
         }
@@ -2274,8 +2415,8 @@ mod tests {
                 &mut h.select,
                 &mut h.asyncs,
                 &mut h.completions,
-                &h.procs,
-                &h.threads,
+                &mut h.procs,
+                &mut h.threads,
                 h.tid,
             )
             .expect("release_kernel_object");
@@ -2383,8 +2524,9 @@ mod tests {
                 &mut h.threads,
                 h.tid,
             )
-            .err();
-        assert_eq!(err, Some(STATUS_PENDING));
+            .err()
+            .expect("expected STATUS_PENDING");
+        assert_eq!(err.status, STATUS_PENDING);
 
         // 5. Queue IRP_MJ_DEVICE_CONTROL and complete via set_irp_result with payload
         let file_fd = h.devices.device_file_fd(match h.store.get(file_obj).unwrap().kind {
@@ -2768,5 +2910,409 @@ mod tests {
             &mut h.select,
             &mut h.completions,
         );
+    }
+
+    #[test]
+    fn fix_r1_handle_counts_overflow_destroy_irp_and_cleanup_manager() {
+        let mut h = Harness::new();
+
+        let type_hc_before = h.store.type_info(ObjectTypeId::Type).handle_count;
+        let file_hc_before = h.store.type_info(ObjectTypeId::File).handle_count;
+
+        let mgr_h = h
+            .devices
+            .create_device_manager(
+                &CreateDeviceManagerRequest {
+                    access: 0x001F_0003,
+                    attributes: 0,
+                    ..Default::default()
+                },
+                &mut h.store,
+                &mut h.procs,
+                &h.threads,
+                &mut h.sync,
+                h.tid,
+            )
+            .expect("create_device_manager");
+        let mgr_obj = h.procs.get(h.pid).unwrap().handles.get(mgr_h).unwrap().obj;
+        let mgr_idx = match h.store.get(mgr_obj).unwrap().kind {
+            ObjectKind::DeviceManager(idx) => idx,
+            _ => unreachable!(),
+        };
+
+        let dev_ptr = 0x1000_2000_3000_4000u64;
+        let dev_obj = h
+            .devices
+            .create_device(
+                &CreateDeviceRequest {
+                    rootdir: 0,
+                    user_ptr: dev_ptr,
+                    manager: mgr_h,
+                    ..Default::default()
+                },
+                &utf16_bytes(r"\Device\FixR1"),
+                &mut h.store,
+                &h.ns,
+                &h.procs,
+                &h.threads,
+                h.tid,
+            )
+            .expect("create_device");
+
+        // Associate thread kernel ptr so overflow reply populates `client_thread`.
+        let thread_ptr = 0x0BAD_F00D_0000_0001u64;
+        let thr_obj = h.threads.get(h.tid).unwrap().obj;
+        let thr_h = h
+            .procs
+            .get_mut(h.pid)
+            .unwrap()
+            .handles
+            .alloc(thr_obj, 0, 0)
+            .unwrap();
+        h.store.grab_for_handle(thr_obj);
+        h.devices
+            .set_kernel_object_ptr(
+                &SetKernelObjectPtrRequest {
+                    manager: mgr_h,
+                    handle: thr_h,
+                    user_ptr: thread_ptr,
+                    ..Default::default()
+                },
+                &h.store,
+                &h.procs,
+                &h.threads,
+                h.tid,
+            )
+            .expect("set thread ptr");
+
+        // Fix #2: handle_count returns cleanly after Create (`prev` + `create.file`) and `set_irp_result`.
+        let (file_obj, _) = h
+            .devices
+            .open_device_file(
+                dev_obj,
+                FILE_READ_DATA | FILE_WRITE_DATA,
+                0,
+                0,
+                &mut h.store,
+                &h.ns,
+                &mut h.fds,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.asyncs,
+                &mut h.completions,
+                h.tid,
+            )
+            .expect("open_device_file");
+        let cr = h
+            .devices
+            .get_next_device_request(
+                &GetNextDeviceRequestRequest {
+                    manager: mgr_h,
+                    ..Default::default()
+                },
+                &[],
+                4096,
+                &mut h.store,
+                &h.ns,
+                &mut h.fds,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.asyncs,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+                h.tid,
+            )
+            .expect("pop Create");
+        // Both `cr.reply.next` (IrpCall, Type) and `create.file` (DeviceFile, File) raised handle_count.
+        assert_eq!(h.store.type_info(ObjectTypeId::File).handle_count, file_hc_before + 1);
+        assert_eq!(h.store.get(file_obj).unwrap().handle_count, 1);
+
+        let err = h
+            .devices
+            .get_next_device_request(
+                &GetNextDeviceRequestRequest {
+                    manager: mgr_h,
+                    prev: cr.reply.next,
+                    status: STATUS_SUCCESS,
+                    ..Default::default()
+                },
+                &[],
+                4096,
+                &mut h.store,
+                &h.ns,
+                &mut h.fds,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.asyncs,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+                h.tid,
+            )
+            .err()
+            .expect("expected STATUS_PENDING");
+        assert_eq!(err.status, STATUS_PENDING);
+        assert_eq!(h.store.type_info(ObjectTypeId::File).handle_count, file_hc_before);
+        assert_eq!(h.store.get(file_obj).unwrap().handle_count, 0);
+        // Only `mgr_h` remains on `ObjectTypeId::Type`.
+        assert_eq!(h.store.type_info(ObjectTypeId::Type).handle_count, type_hc_before + 1);
+
+        // Fix #4: STATUS_BUFFER_OVERFLOW returns in_size, client_tid, client_thread.
+        let file_fd = h
+            .devices
+            .device_file_fd(match h.store.get(file_obj).unwrap().kind {
+                ObjectKind::DeviceFile(idx) => idx,
+                _ => unreachable!(),
+            })
+            .unwrap();
+        let (ov_aid, ov_aobj) = h.asyncs.create_async(
+            &mut h.store,
+            &mut h.sync,
+            h.tid,
+            file_fd,
+            AsyncQueueType::Wait,
+            AsyncData::default(),
+            b"0123456789ABCDEF".to_vec(),
+            false,
+            None,
+            None,
+        );
+        let ov_iid = h.asyncs.get(ov_aid).unwrap().iosb_id;
+        h.devices
+            .queue_device_irp(
+                file_obj,
+                DeviceIrpKind::Write { pos: 0 },
+                ov_aid,
+                ov_aobj,
+                ov_iid,
+                &mut h.store,
+                &h.ns,
+                &mut h.fds,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.asyncs,
+                &mut h.completions,
+                h.tid,
+            )
+            .expect("queue overflow write");
+
+        let ov_err = h
+            .devices
+            .get_next_device_request(
+                &GetNextDeviceRequestRequest {
+                    manager: mgr_h,
+                    ..Default::default()
+                },
+                &[],
+                4,
+                &mut h.store,
+                &h.ns,
+                &mut h.fds,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.asyncs,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+                h.tid,
+            )
+            .err()
+            .expect("expected STATUS_BUFFER_OVERFLOW");
+        assert_eq!(ov_err.status, STATUS_BUFFER_OVERFLOW);
+        assert_eq!(ov_err.in_size, 16);
+        assert_eq!(ov_err.client_tid, h.tid);
+        assert_eq!(ov_err.client_thread, thread_ptr);
+
+        // Pop overflow IRP and complete via `set_irp_result`, verifying Type handle_count drops back.
+        let wr = h
+            .devices
+            .get_next_device_request(
+                &GetNextDeviceRequestRequest {
+                    manager: mgr_h,
+                    ..Default::default()
+                },
+                &[],
+                4096,
+                &mut h.store,
+                &h.ns,
+                &mut h.fds,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.asyncs,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+                h.tid,
+            )
+            .expect("pop write");
+        assert_eq!(h.store.type_info(ObjectTypeId::Type).handle_count, type_hc_before + 2);
+        h.devices
+            .set_irp_result(
+                &SetIrpResultRequest {
+                    handle: wr.reply.next,
+                    status: STATUS_SUCCESS,
+                    size: 16,
+                    ..Default::default()
+                },
+                &[],
+                &mut h.store,
+                &h.ns,
+                &mut h.fds,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.asyncs,
+                &mut h.completions,
+                &mut h.procs,
+                &mut h.threads,
+                h.tid,
+            )
+            .expect("set_irp_result");
+        assert_eq!(h.store.type_info(ObjectTypeId::Type).handle_count, type_hc_before + 1);
+        // Verify handed-off result ref stays alive (ref=2: creator + result ref) until both release.
+        assert!(h.asyncs.get(ov_aid).unwrap().result_ref_owned);
+        assert_eq!(h.store.get(ov_aobj).unwrap().ref_count, 2);
+        // Drop creator ref -> result ref remains (ref=1).
+        h.asyncs.release_async_obj_ref(
+            ov_aobj,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.completions,
+        );
+        assert_eq!(h.store.get(ov_aobj).unwrap().ref_count, 1);
+        // Drop handed-off result ref -> destroyed cleanly.
+        h.asyncs.release_async_obj_ref(
+            ov_aobj,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.completions,
+        );
+        assert!(h.store.get(ov_aobj).is_none());
+
+        // Fix #3: destroy_irp_object terminates pending non-direct async with STATUS_CANCELLED
+        // and hands off result ref without double-release.
+        let (d_aid, d_aobj) = h.asyncs.create_async(
+            &mut h.store,
+            &mut h.sync,
+            h.tid,
+            file_fd,
+            AsyncQueueType::Wait,
+            AsyncData::default(),
+            Vec::new(),
+            false,
+            None,
+            None,
+        );
+        let d_iid = h.asyncs.get(d_aid).unwrap().iosb_id;
+        let (d_irp_idx, d_irp_obj) = h
+            .devices
+            .create_irp_inner(Some(match h.store.get(file_obj).unwrap().kind {
+                ObjectKind::DeviceFile(idx) => idx,
+                _ => unreachable!(),
+            }), IrpParams::default(), Some((d_aid, d_aobj, d_iid, 8)), &mut h.store)
+            .expect("create_irp_inner");
+        h.store.grab(d_aobj);
+        h.devices.irps.get_mut(d_irp_idx).unwrap().async_obj = Some(d_aobj);
+        let _ = h.devices.release_obj_ref(
+            d_irp_obj,
+            &mut h.store,
+            &h.ns,
+            &mut h.fds,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.asyncs,
+            &mut h.completions,
+            &mut h.procs,
+            &mut h.threads,
+        );
+        // Release creator ref first -> handed-off result ref remains (ref=1), then destroy.
+        assert_eq!(h.asyncs.get_iosb(d_iid).unwrap().status, STATUS_CANCELLED);
+        assert!(h.asyncs.get(d_aid).unwrap().result_ref_owned);
+        assert_eq!(h.store.get(d_aobj).unwrap().ref_count, 2);
+        h.asyncs.release_async_obj_ref(
+            d_aobj,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.completions,
+        );
+        assert_eq!(h.store.get(d_aobj).unwrap().ref_count, 1);
+        h.asyncs.release_async_obj_ref(
+            d_aobj,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.completions,
+        );
+        assert!(h.store.get(d_aobj).is_none());
+
+        // Fix #1: cleanup_device_manager terminates pending non-direct async with STATUS_FILE_DELETED
+        // and hands off result ref without double-release.
+        let (c_aid, c_aobj) = h.asyncs.create_async(
+            &mut h.store,
+            &mut h.sync,
+            h.tid,
+            file_fd,
+            AsyncQueueType::Wait,
+            AsyncData::default(),
+            Vec::new(),
+            false,
+            None,
+            None,
+        );
+        let c_iid = h.asyncs.get(c_aid).unwrap().iosb_id;
+        h.devices
+            .queue_device_irp(
+                file_obj,
+                DeviceIrpKind::Read {
+                    pos: 0,
+                    out_size: 8,
+                },
+                c_aid,
+                c_aobj,
+                c_iid,
+                &mut h.store,
+                &h.ns,
+                &mut h.fds,
+                &mut h.sync,
+                &mut h.select,
+                &mut h.asyncs,
+                &mut h.completions,
+                h.tid,
+            )
+            .expect("queue read before cleanup");
+        let _ = h.devices.cleanup_device_manager(
+            mgr_idx,
+            &mut h.store,
+            &h.ns,
+            &mut h.fds,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.asyncs,
+            &mut h.completions,
+            &mut h.procs,
+            &mut h.threads,
+        );
+        assert_eq!(h.asyncs.get_iosb(c_iid).unwrap().status, STATUS_FILE_DELETED);
+        assert!(h.asyncs.get(c_aid).unwrap().result_ref_owned);
+        assert_eq!(h.store.get(c_aobj).unwrap().ref_count, 2);
+        h.asyncs.release_async_obj_ref(
+            c_aobj,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.completions,
+        );
+        assert_eq!(h.store.get(c_aobj).unwrap().ref_count, 1);
+        h.asyncs.release_async_obj_ref(
+            c_aobj,
+            &mut h.store,
+            &mut h.sync,
+            &mut h.select,
+            &mut h.completions,
+        );
+        assert!(h.store.get(c_aobj).is_none());
     }
 }

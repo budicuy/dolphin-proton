@@ -623,7 +623,11 @@ fn destroy_removed_object(
         | ObjectKind::D3dkmtSharedSync(_)
         | ObjectKind::D3dkmtSharedResource(_)
         | ObjectKind::Async(_)
-        | ObjectKind::Iosb(_) => {}
+        | ObjectKind::Iosb(_)
+        | ObjectKind::WindowStation(_)
+        | ObjectKind::Desktop(_)
+        | ObjectKind::MsgQueue(_)
+        | ObjectKind::ThreadInput(_) => {}
     }
     wakeups
 }

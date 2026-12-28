@@ -1105,6 +1105,10 @@ impl MappingEngine {
         }
     }
 
+    pub fn mapping_size(&self, map_id: MappingId) -> Option<u64> {
+        self.mappings.get(map_id).map(|m| m.size)
+    }
+
     fn register_internal_mapping(&mut self, fd_id: FdId, size: u64, flags: u32) -> MappingId {
         self.fd_refs.insert(fd_id, 1);
         self.mappings.insert(MappingEntry {
@@ -2796,6 +2800,28 @@ impl SharedObjRef {
             });
         }
     }
+
+    pub fn read_with<R, F: FnMut(&[u8]) -> R>(&self, mut f: F) -> R {
+        loop {
+            let seq1 = self.read_seq();
+            if (seq1 & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            core::sync::atomic::fence(Ordering::Acquire);
+            let out = unsafe {
+                let payload = std::slice::from_raw_parts(
+                    self.ptr.add(SHARED_OBJECT_HEADER_SIZE),
+                    self.size,
+                );
+                f(payload)
+            };
+            core::sync::atomic::fence(Ordering::Acquire);
+            if self.read_seq() == seq1 {
+                return out;
+            }
+        }
+    }
 }
 
 #[inline]
@@ -3041,6 +3067,25 @@ impl SessionShm {
             });
         }
         obj.id = id;
+    }
+
+    pub fn alloc_shared_object_synced(
+        &mut self,
+        shm_size: usize,
+        mappings: &mut MappingEngine,
+    ) -> Option<SharedObjRef> {
+        let prev_size = self.total_size;
+        let slot = self.alloc_shared_object(shm_size)?;
+        if self.total_size != prev_size {
+            mappings.set_mapping_size(self.map_id, self.total_size);
+        }
+        Some(slot)
+    }
+
+    pub fn user_entries_base(&self) -> *mut crate::standalone::shm::UserEntry {
+        self.blocks[0]
+            .ptr
+            .cast::<crate::standalone::shm::UserEntry>()
     }
 
     pub fn obj(&self) -> ObjectId {

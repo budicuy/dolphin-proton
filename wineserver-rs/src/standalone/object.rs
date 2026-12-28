@@ -237,6 +237,11 @@ pub enum ObjectKind {
     ThreadContext(usize),
     Async(usize),
     Iosb(usize),
+    // Wave 3C GUI/User32 object kinds
+    WindowStation(u32),
+    Desktop(u32),
+    MsgQueue(u32),
+    ThreadInput(u32),
 }
 
 const STANDARD_RIGHTS_REQUIRED: u32 = 0x000F_0000;

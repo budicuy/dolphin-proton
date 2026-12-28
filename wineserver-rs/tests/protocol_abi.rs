@@ -1797,3 +1797,339 @@ fn wave3b_struct_sizes_and_offsets_match_c_header() {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     assert!(checked_udebugreg, "u_debugreg offset was not checked");
 }
+
+#[test]
+fn wave3c_shm_and_hid_struct_sizes_and_offsets_match_c_header() {
+    use wineserver_rs::protocol::{
+        CallbackMsgData, HardwareMsgData, HidInput, HwInput, HwInputHw, HwInputKbd, HwInputMouse,
+        HwMsgSource, MonitorInfo, Rawinput, SendHardwareMessageRequest, WineventMsgData,
+    };
+    use wineserver_rs::standalone::shm::{
+        ClassShm, DesktopShm, FIRST_USER_HANDLE, InputShm, MAX_ATOM_LEN, MAX_USER_HANDLES,
+        NB_HOOKS, QueueShm, SharedCursor, SharedObjectHeader, USER_HOOK, USER_WINDOW, UserEntry,
+        WindowShm,
+    };
+
+    let Some((wine_src, wine_obj)) = find_wine_dirs() else {
+        eprintln!("skipping wave3c protocol_abi: server_protocol.h not found");
+        return;
+    };
+
+    let specs = vec![
+        spec!(
+            "struct user_entry",
+            UserEntry,
+            [
+                field!(UserEntry, offset),
+                field!(UserEntry, tid),
+                field!(UserEntry, pid),
+                field!(UserEntry, id),
+                field!(UserEntry, uniq),
+            ]
+        ),
+        spec!(
+            "struct shared_cursor",
+            SharedCursor,
+            [
+                field!(SharedCursor, x),
+                field!(SharedCursor, y),
+                field!(SharedCursor, last_change),
+                field!(SharedCursor, clip),
+            ]
+        ),
+        spec!(
+            "desktop_shm_t",
+            DesktopShm,
+            [
+                field!(DesktopShm, flags),
+                field!(DesktopShm, cursor),
+                field!(DesktopShm, keystate),
+                field!(DesktopShm, monitor_serial),
+                field!(DesktopShm, keystate_serial),
+            ]
+        ),
+        spec!(
+            "queue_shm_t",
+            QueueShm,
+            [
+                field!(QueueShm, access_time),
+                field!(QueueShm, wake_mask),
+                field!(QueueShm, wake_bits),
+                field!(QueueShm, changed_mask),
+                field!(QueueShm, changed_bits),
+                field!(QueueShm, internal_bits),
+                field!(QueueShm, hooks_count),
+            ]
+        ),
+        spec!(
+            "input_shm_t",
+            InputShm,
+            [
+                field!(InputShm, foreground),
+                field!(InputShm, active),
+                field!(InputShm, focus),
+                field!(InputShm, capture),
+                field!(InputShm, menu_owner),
+                field!(InputShm, move_size),
+                field!(InputShm, caret),
+                field!(InputShm, caret_rect),
+                field!(InputShm, cursor),
+                field!(InputShm, cursor_count),
+                field!(InputShm, keystate),
+                field!(InputShm, keystate_lock),
+                field!(InputShm, keystate_serial),
+            ]
+        ),
+        spec!(
+            "class_shm_t",
+            ClassShm,
+            [
+                field!(ClassShm, atom),
+                field!(ClassShm, style),
+                field!(ClassShm, cls_extra),
+                field!(ClassShm, win_extra),
+                field!(ClassShm, instance),
+                field!(ClassShm, name_offset),
+                field!(ClassShm, name_len),
+                field!(ClassShm, name),
+                field!(ClassShm, __pad),
+            ]
+        ),
+        spec!(
+            "window_shm_t",
+            WindowShm,
+            [field!(WindowShm, class), field!(WindowShm, dpi_context)]
+        ),
+        spec!(
+            "struct hid_input",
+            HidInput,
+            [
+                field!(HidInput, device),
+                field!(HidInput, usage),
+                field!(HidInput, count),
+                field!(HidInput, length),
+            ]
+        ),
+        spec!(
+            "struct hw_msg_source",
+            HwMsgSource,
+            [field!(HwMsgSource, device), field!(HwMsgSource, origin)]
+        ),
+        spec!(
+            "struct rawinput",
+            Rawinput,
+            [
+                field!(Rawinput, r#type, "type"),
+                field!(Rawinput, device),
+                field!(Rawinput, wparam),
+                field!(Rawinput, usage),
+            ]
+        ),
+        spec!(
+            "struct hardware_msg_data",
+            HardwareMsgData,
+            [
+                field!(HardwareMsgData, info),
+                field!(HardwareMsgData, size),
+                field!(HardwareMsgData, __pad),
+                field!(HardwareMsgData, hw_id),
+                field!(HardwareMsgData, flags),
+                field!(HardwareMsgData, source),
+                field!(HardwareMsgData, rawinput),
+            ]
+        ),
+        spec!(
+            "struct callback_msg_data",
+            CallbackMsgData,
+            [
+                field!(CallbackMsgData, callback),
+                field!(CallbackMsgData, data),
+                field!(CallbackMsgData, result),
+            ]
+        ),
+        spec!(
+            "struct winevent_msg_data",
+            WineventMsgData,
+            [
+                field!(WineventMsgData, hook),
+                field!(WineventMsgData, tid),
+                field!(WineventMsgData, hook_proc),
+            ]
+        ),
+        spec!(
+            "struct monitor_info",
+            MonitorInfo,
+            [
+                field!(MonitorInfo, raw),
+                field!(MonitorInfo, virt),
+                field!(MonitorInfo, flags),
+                field!(MonitorInfo, dpi),
+            ]
+        ),
+        spec!(
+            "union hw_input",
+            HwInput,
+            [
+                field!(HwInput, r#type, "type"),
+                field!(HwInput, kbd),
+                field!(HwInput, mouse),
+                field!(HwInput, hw),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union hw_input *)0)->kbd)",
+            HwInputKbd,
+            [
+                field!(HwInputKbd, r#type, "type"),
+                field!(HwInputKbd, vkey),
+                field!(HwInputKbd, scan),
+                field!(HwInputKbd, flags),
+                field!(HwInputKbd, time),
+                field!(HwInputKbd, info),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union hw_input *)0)->mouse)",
+            HwInputMouse,
+            [
+                field!(HwInputMouse, r#type, "type"),
+                field!(HwInputMouse, x),
+                field!(HwInputMouse, y),
+                field!(HwInputMouse, data),
+                field!(HwInputMouse, flags),
+                field!(HwInputMouse, time),
+                field!(HwInputMouse, info),
+            ]
+        ),
+        spec!(
+            "__typeof__(((union hw_input *)0)->hw)",
+            HwInputHw,
+            [
+                field!(HwInputHw, r#type, "type"),
+                field!(HwInputHw, msg),
+                field!(HwInputHw, wparam),
+                field!(HwInputHw, lparam),
+                field!(HwInputHw, hid),
+            ]
+        ),
+        spec!(
+            "struct send_hardware_message_request",
+            SendHardwareMessageRequest,
+            [
+                field!(SendHardwareMessageRequest, __header),
+                field!(SendHardwareMessageRequest, win),
+                field!(SendHardwareMessageRequest, input),
+                field!(SendHardwareMessageRequest, flags),
+                field!(SendHardwareMessageRequest, __pad_60),
+            ]
+        ),
+    ];
+
+    let mut c_src = String::from(
+        "#include <stddef.h>\n\
+         #include <stdio.h>\n\
+         #include \"config.h\"\n\
+         #include \"ntstatus.h\"\n\
+         #define WIN32_NO_STATUS\n\
+         #include \"windef.h\"\n\
+         #include \"winbase.h\"\n\
+         #include \"ntuser.h\"\n\
+         #include \"wine/server_protocol.h\"\n\
+         int main(void) {\n\
+             printf(\"CONST FIRST_USER_HANDLE %u\\n\", (unsigned)FIRST_USER_HANDLE);\n\
+             printf(\"CONST MAX_USER_HANDLES %u\\n\", (unsigned)MAX_USER_HANDLES);\n\
+             printf(\"CONST NB_HOOKS %u\\n\", (unsigned)NB_HOOKS);\n\
+             printf(\"CONST MAX_ATOM_LEN %u\\n\", (unsigned)MAX_ATOM_LEN);\n\
+             printf(\"CONST NTUSER_OBJ_WINDOW %u\\n\", (unsigned)NTUSER_OBJ_WINDOW);\n\
+             printf(\"CONST NTUSER_OBJ_HOOK %u\\n\", (unsigned)NTUSER_OBJ_HOOK);\n\
+             printf(\"CONST SESSION_SHM_SIZE %zu\\n\", sizeof(session_shm_t));\n\
+             printf(\"CONST SHARED_OBJ_SHM_OFF %zu\\n\", offsetof(shared_object_t, shm));\n\
+             printf(\"CONST SHARED_OBJ_SEQ_OFF %zu\\n\", offsetof(shared_object_t, seq));\n\
+             printf(\"CONST SHARED_OBJ_ID_OFF %zu\\n\", offsetof(shared_object_t, id));\n\
+             printf(\"CONST CLASS_SHM_EXTRA_OFF %zu\\n\", offsetof(class_shm_t, extra));\n",
+    );
+    for s in &specs {
+        c_src.push_str(&format!(
+            "    printf(\"SIZE %s %zu\\n\", \"{}\", sizeof({}));\n",
+            s.label, s.c_type
+        ));
+        for (rust_f, c_f, _) in &s.fields {
+            c_src.push_str(&format!(
+                "    printf(\"OFF %s %s %zu\\n\", \"{}\", \"{}\", offsetof({}, {}));\n",
+                s.label, rust_f, s.c_type, c_f
+            ));
+        }
+    }
+    c_src.push_str("    return 0;\n}\n");
+
+    let tmp = tempfile::tempdir().expect("create tempdir for Wave 3C C ABI probe");
+    let c_path = tmp.path().join("probe3c.c");
+    let bin_path = tmp.path().join("probe3c");
+    std::fs::write(&c_path, &c_src).expect("write probe3c.c");
+
+    let status = Command::new("cc")
+        .arg("-D__WINESRC__")
+        .arg("-DWINE_UNIX_LIB")
+        .arg(format!("-I{}", wine_obj.join("include").display()))
+        .arg(format!("-I{}", wine_src.join("include").display()))
+        .arg(format!("-I{}", wine_src.join("include/wine").display()))
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .status()
+        .expect("run cc on Wave 3C protocol ABI probe");
+    assert!(status.success(), "cc failed with status {status}");
+
+    let out = Command::new(&bin_path)
+        .output()
+        .expect("execute Wave 3C protocol ABI probe");
+    assert!(out.status.success(), "probe3c failed: {:?}", out.status);
+    let stdout = String::from_utf8(out.stdout).expect("utf8 probe3c stdout");
+
+    let mut checked_sizes = 0usize;
+    let mut checked_fields = 0usize;
+    let mut checked_consts = 0usize;
+    for line in stdout.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        match parts.as_slice() {
+            ["CONST", name, val] => {
+                let val: usize = val.parse().unwrap();
+                match *name {
+                    "FIRST_USER_HANDLE" => assert_eq!(FIRST_USER_HANDLE as usize, val),
+                    "MAX_USER_HANDLES" => assert_eq!(MAX_USER_HANDLES, val),
+                    "NB_HOOKS" => assert_eq!(NB_HOOKS, val),
+                    "MAX_ATOM_LEN" => assert_eq!(MAX_ATOM_LEN, val),
+                    "NTUSER_OBJ_WINDOW" => assert_eq!(USER_WINDOW as usize, val),
+                    "NTUSER_OBJ_HOOK" => assert_eq!(USER_HOOK as usize, val),
+                    "SESSION_SHM_SIZE" => {
+                        assert_eq!(val, MAX_USER_HANDLES * size_of::<UserEntry>());
+                        assert_eq!(val, 0xFFD00);
+                    }
+                    "SHARED_OBJ_SHM_OFF" => assert_eq!(size_of::<SharedObjectHeader>(), val),
+                    "SHARED_OBJ_SEQ_OFF" => assert_eq!(offset_of!(SharedObjectHeader, seq), val),
+                    "SHARED_OBJ_ID_OFF" => assert_eq!(offset_of!(SharedObjectHeader, id), val),
+                    "CLASS_SHM_EXTRA_OFF" => assert_eq!(size_of::<ClassShm>(), val),
+                    other => panic!("unexpected const: {other}"),
+                }
+                checked_consts += 1;
+            }
+            ["SIZE", label, c_sz] => {
+                let c_sz: usize = c_sz.parse().unwrap();
+                let s = specs.iter().find(|s| s.label == *label).unwrap();
+                assert_eq!(s.rust_size, c_sz, "size mismatch for {label}");
+                checked_sizes += 1;
+            }
+            ["OFF", label, rust_f, c_off] => {
+                let c_off: usize = c_off.parse().unwrap();
+                let s = specs.iter().find(|s| s.label == *label).unwrap();
+                let (_, _, r_off) = s.fields.iter().find(|(rf, _, _)| rf == rust_f).unwrap();
+                assert_eq!(*r_off, c_off, "offset mismatch for {label}.{rust_f}");
+                checked_fields += 1;
+            }
+            _ => panic!("unexpected probe3c line: {line}"),
+        }
+    }
+    assert_eq!(checked_consts, 11);
+    assert_eq!(checked_sizes, specs.len());
+    assert!(checked_fields >= 70);
+}

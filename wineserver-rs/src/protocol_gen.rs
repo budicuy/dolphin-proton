@@ -1129,7 +1129,15 @@ impl IrpType {
     }
 }
 
-// Skipped structs with external header dependencies: send_hardware_message_request
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct HidInput {
+    pub device: u32,
+    pub usage: u32,
+    pub count: u32,
+    pub length: u32,
+}
+const _: () = assert!(core::mem::size_of::<HidInput>() == 16);
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
@@ -1267,6 +1275,59 @@ pub struct UserApc {
     pub flags: u32,
     pub func: u64,
     pub args: [u64; 3],
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct HwMsgSource {
+    pub device: u32,
+    pub origin: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct Rawinput {
+    pub r#type: i32,
+    pub device: u32,
+    pub wparam: u32,
+    pub usage: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct HardwareMsgData {
+    pub info: u64,
+    pub size: u32,
+    pub __pad: i32,
+    pub hw_id: u32,
+    pub flags: u32,
+    pub source: HwMsgSource,
+    pub rawinput: Rawinput,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct CallbackMsgData {
+    pub callback: u64,
+    pub data: u64,
+    pub result: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct WineventMsgData {
+    pub hook: u32,
+    pub tid: u32,
+    pub hook_proc: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct MonitorInfo {
+    pub raw: Rectangle,
+    pub virt: Rectangle,
+    pub flags: u32,
+    pub dpi: u32,
 }
 
 #[repr(C)]
@@ -1751,6 +1812,54 @@ pub union IrpParams {
     pub cancel: IrpParamsCancel,
 }
 impl Default for IrpParams {
+    fn default() -> Self {
+        // Safety: all protocol structs/unions are plain-old-data where zero is valid.
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct HwInputKbd {
+    pub r#type: i32,
+    pub vkey: u16,
+    pub scan: u16,
+    pub flags: u32,
+    pub time: u32,
+    pub info: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct HwInputMouse {
+    pub r#type: i32,
+    pub x: i32,
+    pub y: i32,
+    pub data: u32,
+    pub flags: u32,
+    pub time: u32,
+    pub info: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct HwInputHw {
+    pub r#type: i32,
+    pub msg: u32,
+    pub wparam: u64,
+    pub lparam: u64,
+    pub hid: HidInput,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union HwInput {
+    pub r#type: i32,
+    pub kbd: HwInputKbd,
+    pub mouse: HwInputMouse,
+    pub hw: HwInputHw,
+}
+impl Default for HwInput {
     fn default() -> Self {
         // Safety: all protocol structs/unions are plain-old-data where zero is valid.
         unsafe { core::mem::zeroed() }
@@ -4053,6 +4162,23 @@ pub struct PostQuitMessageReply {
     pub __header: ReplyHeader,
 }
 const _: () = assert!(core::mem::size_of::<PostQuitMessageReply>() <= MAX_REQUEST_SIZE);
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct SendHardwareMessageRequest {
+    pub __header: RequestHeader,
+    pub win: u32,
+    pub input: HwInput,
+    pub flags: u32,
+    pub __pad_60: [u8; 4],
+}
+impl Default for SendHardwareMessageRequest {
+    fn default() -> Self {
+        // Safety: all protocol structs/unions are plain-old-data where zero is valid.
+        unsafe { core::mem::zeroed() }
+    }
+}
+const _: () = assert!(core::mem::size_of::<SendHardwareMessageRequest>() <= MAX_REQUEST_SIZE);
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]

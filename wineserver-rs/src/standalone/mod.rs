@@ -16,6 +16,7 @@ pub mod object;
 pub mod process;
 pub mod ptrace;
 pub mod select;
+pub mod shm;
 pub mod sock;
 pub mod sync;
 pub mod thread;

@@ -87,6 +87,12 @@ _HELPER_STRUCTS: list[str] = [
     "startup_info_data",
     "cpu_topology_override",
     "user_apc",
+    "hw_msg_source",
+    "rawinput",
+    "hardware_msg_data",
+    "callback_msg_data",
+    "winevent_msg_data",
+    "monitor_info",
 ]
 
 _HELPER_UNIONS: list[str] = [
@@ -94,6 +100,7 @@ _HELPER_UNIONS: list[str] = [
     "apc_call",
     "apc_result",
     "irp_params",
+    "hw_input",
 ]
 
 _EXACT_SIZE_ASSERTS: dict[str, str] = {
@@ -102,6 +109,15 @@ _EXACT_SIZE_ASSERTS: dict[str, str] = {
     "WakeUpReply": "16",
     "Luid": "8",
     "ObjectAttributes": "16",
+    "HidInput": "16",
+}
+
+_NTUSER_SCALAR_TYPE_MAP: dict[str, str] = {
+    **_SCALAR_TYPE_MAP,
+    "UINT": "u32",
+    "ULONG": "u32",
+    "DWORD": "u32",
+    "BYTE": "u8",
 }
 
 _KNOWN_CONST_ARRAYS: dict[str, int] = {
@@ -412,8 +428,59 @@ def parse_header(text: str) -> tuple[int, list[str]]:
     return version, items
 
 
+def _parse_hid_input_def(ntuser_path: Path | None) -> StructDef:
+    expected = StructDef(
+        c_name="hid_input",
+        rust_name="HidInput",
+        fields=[
+            FieldDef(name="device", rust_type="u32", array_len=None, array_expr=None),
+            FieldDef(name="usage", rust_type="u32", array_len=None, array_expr=None),
+            FieldDef(name="count", rust_type="u32", array_len=None, array_expr=None),
+            FieldDef(name="length", rust_type="u32", array_len=None, array_expr=None),
+        ],
+        is_union=False,
+        has_union_field=False,
+        is_req_rep=False,
+    )
+    if ntuser_path is None or not ntuser_path.is_file():
+        return expected
+    text = ntuser_path.read_text(encoding="utf-8")
+    m = re.search(r"^struct\s+hid_input\s*\{", text, re.MULTILINE)
+    if not m:
+        raise ValueError(f"struct hid_input not found in {ntuser_path}")
+    body, _ = _extract_brace_block(text, m.end() - 1)
+    body = _COMMENT_RE.sub("", body)
+    fields: list[FieldDef] = []
+    for raw_stmt in body.split(";"):
+        stmt = raw_stmt.strip()
+        if not stmt:
+            continue
+        fm = re.match(r"^(.*?)\s+([a-zA-Z_][a-zA-Z0-9_]*)$", stmt)
+        if not fm:
+            raise ValueError(f"Unexpected field in struct hid_input: {stmt!r}")
+        raw_ty = _normalize_c_type(fm.group(1))
+        if raw_ty not in _NTUSER_SCALAR_TYPE_MAP:
+            raise ValueError(f"Unknown type {raw_ty!r} in struct hid_input")
+        fields.append(
+            FieldDef(
+                name=_escape_field_name(fm.group(2)),
+                rust_type=_NTUSER_SCALAR_TYPE_MAP[raw_ty],
+                array_len=None,
+                array_expr=None,
+            )
+        )
+    return StructDef(
+        c_name="hid_input",
+        rust_name="HidInput",
+        fields=fields,
+        is_union=False,
+        has_union_field=False,
+        is_req_rep=False,
+    )
+
+
 def parse_header_defs(
-    text: str, opcodes: list[str]
+    text: str, opcodes: list[str], ntuser_path: Path | None = None
 ) -> tuple[dict[str, int], list[EnumDef], list[StructDef], list[str]]:
     defines = {m.group(1): int(m.group(2), 0) for m in _DEFINE_INT_RE.finditer(text)}
     constants = {
@@ -437,6 +504,10 @@ def parse_header_defs(
     known_types: dict[str, bool] = {}
     defs: list[StructDef] = []
     skipped: list[str] = []
+
+    hid_input = _parse_hid_input_def(ntuser_path)
+    known_types[hid_input.rust_name] = False
+    defs.append(hid_input)
 
     for c_name in _HELPER_STRUCTS:
         sd = _parse_struct_def(text, c_name, known_types, is_req_rep=False)
@@ -669,7 +740,10 @@ def main(argv: list[str] | None = None) -> int:
                 f"Explicit --version {args.version} != header SERVER_PROTOCOL_VERSION {hdr_version}"
             )
         version = hdr_version
-        constants, enums, defs, skipped = parse_header_defs(hdr_text, opcodes)
+        ntuser_path = header_path.parent.parent / "ntuser.h"
+        constants, enums, defs, skipped = parse_header_defs(
+            hdr_text, opcodes, ntuser_path=ntuser_path
+        )
 
     rendered = generate_rust(opcodes, version, constants, enums, defs, skipped)
 
@@ -685,16 +759,17 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
         struct_count = len(defs) if defs is not None else 0
+        skip_count = len(skipped) if skipped is not None else 0
         print(
             f"[protocol-gen] OK: {args.out} matches {protocol_def} "
-            f"(version={version}, opcodes={len(opcodes)}, structs={struct_count})"
+            f"(version={version}, opcodes={len(opcodes)}, structs={struct_count}, skipped={skip_count})"
         )
         return 0
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(rendered, encoding="utf-8")
     struct_count = len(defs) if defs is not None else 0
-    skip_note = f", skipped={len(skipped)}" if skipped else ""
+    skip_note = f", skipped={len(skipped)}" if skipped is not None else ""
     print(
         f"[protocol-gen] wrote {args.out} "
         f"(version={version}, opcodes={len(opcodes)}, structs={struct_count}{skip_note})"

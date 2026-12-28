@@ -677,19 +677,49 @@ fn handle_dup_handle(server: &mut StandaloneServer, tid: u32, req: &RawRequest, 
         return;
     };
 
-    // Snapshot source ObjectId before dup_into/dup_same so a failed dst alloc
-    // with DUPLICATE_CLOSE_SOURCE still releases the source handle count.
-    let src_obj = server
+    // Snapshot source ObjectId and granted access before dup_into/dup_same so a
+    // failed dst alloc (or access denial) with DUPLICATE_CLOSE_SOURCE still
+    // releases the source handle count.
+    let Some((src_obj, src_access, src_flags)) = server
         .procs
         .get(src_pid)
-        .and_then(|p| p.handles.get(body.src_handle).map(|e| e.obj));
-    let mapped_access = match src_obj.and_then(|o| server.store.map_access(o, body.access)) {
-        Some(a) => a,
-        None => {
+        .and_then(|p| p.handles.get(body.src_handle).map(|e| (e.obj, e.access, e.flags)))
+    else {
+        write_err(reply, STATUS_INVALID_HANDLE);
+        return;
+    };
+    let effective_src_access = src_access & 0xF3FF_FFFF;
+    let mapped_access = if (body.options & DUPLICATE_SAME_ACCESS) != 0 {
+        src_access
+    } else {
+        let Some(raw_mapped) = server.store.map_access(src_obj, body.access) else {
             write_err(reply, STATUS_INVALID_HANDLE);
             return;
+        };
+        let requested = if (body.access & crate::standalone::token::MAXIMUM_ALLOWED) != 0 {
+            raw_mapped & effective_src_access
+        } else {
+            raw_mapped & 0xF3FF_FFFF
+        };
+        // Match Wine C `server/handle.c:duplicate_handle`: deny widening access
+        // beyond the source handle's granted rights (required by Chromium's
+        // read-only shared memory handle check).
+        if (requested & !effective_src_access) != 0 {
+            if (body.options & DUPLICATE_CLOSE_SOURCE) != 0
+                && (src_flags & crate::standalone::handle::HANDLE_FLAG_PROTECT_FROM_CLOSE) == 0
+                && let Some(closed) = server
+                    .procs
+                    .get_mut(src_pid)
+                    .and_then(|p| p.handles.close(body.src_handle).ok())
+            {
+                release_handle_obj(server, closed);
+            }
+            write_err(reply, STATUS_ACCESS_DENIED);
+            return;
         }
+        requested
     };
+    let src_obj = Some(src_obj);
 
     let dup_res = if src_pid == dst_pid {
         match server.procs.get_mut(src_pid) {
@@ -10445,5 +10475,101 @@ mod tests {
         assert_eq!(msg.msg, WM_USER_PLUS_7);
         assert_eq!(msg.wparam, sock_h as u64);
         assert_eq!(msg.lparam, 1); // FD_READ | (0 << 16)
+    }
+
+    #[test]
+    fn dup_handle_denies_widening_access() {
+        let mut server = StandaloneServer::new_for_test();
+        let tid = server.spawn_test_thread();
+        let mut reply = RawReply::zeroed();
+        // Create a mapping with read/write access (SECTION_QUERY | SECTION_MAP_WRITE | SECTION_MAP_READ).
+        let cm = make_req(
+            RequestCode::CreateMapping,
+            &crate::protocol::CreateMappingRequest {
+                access: 0x000F_0007,
+                flags: 0x0800_0000, // SEC_COMMIT
+                file_access: 0x0000_0003,
+                size: 0x1000,
+                file_handle: 0,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &cm, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let h_rw = reply.read_u32(8);
+
+        // Downgrade duplicate to read-only (SECTION_QUERY | SECTION_MAP_READ = 0x5).
+        let dup_ro = make_req(
+            RequestCode::DupHandle,
+            &DupHandleRequest {
+                src_process: 0xFFFF_FFFF,
+                src_handle: h_rw,
+                dst_process: 0xFFFF_FFFF,
+                access: 0x0000_0005,
+                attributes: 0,
+                options: 0,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &dup_ro, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+        let h_ro = reply.read_u32(8);
+
+        // Attempt to widen read-only handle to SECTION_MAP_WRITE (0x2) -> must return STATUS_ACCESS_DENIED.
+        let dup_widen = make_req(
+            RequestCode::DupHandle,
+            &DupHandleRequest {
+                src_process: 0xFFFF_FFFF,
+                src_handle: h_ro,
+                dst_process: 0xFFFF_FFFF,
+                access: 0x0000_0002,
+                attributes: 0,
+                options: 0,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &dup_widen, &mut reply);
+        assert_eq!(reply.error(), STATUS_ACCESS_DENIED);
+
+        // DUPLICATE_SAME_ACCESS and MAXIMUM_ALLOWED both succeed without widening.
+        let dup_same = make_req(
+            RequestCode::DupHandle,
+            &DupHandleRequest {
+                src_process: 0xFFFF_FFFF,
+                src_handle: h_ro,
+                dst_process: 0xFFFF_FFFF,
+                access: 0,
+                attributes: 0,
+                options: DUPLICATE_SAME_ACCESS,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &dup_same, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
+
+        let dup_max = make_req(
+            RequestCode::DupHandle,
+            &DupHandleRequest {
+                src_process: 0xFFFF_FFFF,
+                src_handle: h_ro,
+                dst_process: 0xFFFF_FFFF,
+                access: crate::standalone::token::MAXIMUM_ALLOWED,
+                attributes: 0,
+                options: 0,
+                ..Default::default()
+            },
+            Vec::new(),
+            0,
+        );
+        dispatch_request(&mut server, tid, &dup_max, &mut reply);
+        assert_eq!(reply.error(), STATUS_SUCCESS);
     }
 }

@@ -8,14 +8,14 @@ use crate::protocol::{
     GetTokenGroupsReply, GetTokenGroupsRequest, GetTokenInfoReply, GetTokenInfoRequest,
     GetTokenPrivilegesReply, GetTokenPrivilegesRequest, GetTokenSidReply, GetTokenSidRequest,
     HANDLE_FLAG_INHERIT, Luid, LuidAttr, OBJ_INHERIT, OPEN_TOKEN_THREAD, OpenTokenReply,
-    OpenTokenRequest, RawReply, RawRequest, STATUS_ACCESS_DENIED, STATUS_BAD_IMPERSONATION_LEVEL,
-    STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_CANT_OPEN_ANONYMOUS,
-    STATUS_INVALID_ACL, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
-    STATUS_INVALID_SECURITY_DESCR, STATUS_NOT_ALL_ASSIGNED, STATUS_NO_TOKEN,
-    STATUS_OBJECT_TYPE_MISMATCH, STATUS_PRIVILEGE_NOT_HELD, STATUS_SUCCESS, SYNCHRONIZE,
-    SetTokenDefaultDaclReply, SetTokenDefaultDaclRequest, TOKEN_ADJUST_DEFAULT,
-    TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE, TOKEN_QUERY, decode_req, encode_reply,
-    parse_object_attributes,
+    OpenTokenRequest, RawReply, RawRequest, READ_CONTROL, STATUS_ACCESS_DENIED,
+    STATUS_BAD_IMPERSONATION_LEVEL, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL,
+    STATUS_CANT_OPEN_ANONYMOUS, STATUS_INVALID_ACL, STATUS_INVALID_HANDLE,
+    STATUS_INVALID_PARAMETER, STATUS_INVALID_SECURITY_DESCR, STATUS_INVALID_SID,
+    STATUS_NOT_ALL_ASSIGNED, STATUS_NO_TOKEN, STATUS_OBJECT_TYPE_MISMATCH,
+    STATUS_PRIVILEGE_NOT_HELD, STATUS_SUCCESS, SetTokenDefaultDaclReply,
+    SetTokenDefaultDaclRequest, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE,
+    TOKEN_QUERY, WRITE_DAC, decode_req, encode_reply, parse_object_attributes,
 };
 use crate::standalone::handle::HandleTable;
 use crate::standalone::object::{ObjectId, ObjectKind, ObjectStore, ObjectTypeId};
@@ -56,8 +56,10 @@ pub const SE_GROUP_LOGON_ID: u32 = 0xC000_0000;
 
 pub const SID_REVISION: u8 = 1;
 pub const ACL_REVISION: u8 = 2;
+pub const ACL_REVISION_DS: u8 = 4;
 pub const MAX_ACL_LEN: usize = 65535;
 pub const MAX_SID_LEN: usize = 8 + 255 * 4;
+pub const DISABLE_MAX_PRIVILEGE: u32 = 0x0000_0001;
 
 pub const SE_DACL_PRESENT: u32 = 0x0004;
 pub const SE_SACL_PRESENT: u32 = 0x0010;
@@ -209,6 +211,9 @@ impl Sid {
             return None;
         }
         let revision = data[0];
+        if revision != SID_REVISION {
+            return None;
+        }
         let sub_count = data[1] as usize;
         let len = SID_HEADER_SIZE + sub_count * 4;
         if len > data.len() {
@@ -396,11 +401,19 @@ pub fn encode_sd(
 }
 
 fn parse_acl_aces(data: &[u8]) -> Option<Vec<Ace>> {
-    if data.len() < ACL_HEADER_SIZE {
+    if data.len() < ACL_HEADER_SIZE || data.len() > MAX_ACL_LEN {
+        return None;
+    }
+    let revision = data[0];
+    if revision != ACL_REVISION && revision != ACL_REVISION_DS {
+        return None;
+    }
+    let acl_size = u16::from_ne_bytes([data[2], data[3]]) as usize;
+    if acl_size < ACL_HEADER_SIZE || acl_size > data.len() {
         return None;
     }
     let count = u16::from_ne_bytes([data[4], data[5]]) as usize;
-    let mut rem = data.len().min(MAX_ACL_LEN) - ACL_HEADER_SIZE;
+    let mut rem = acl_size - ACL_HEADER_SIZE;
     let mut off = ACL_HEADER_SIZE;
     let mut aces = Vec::with_capacity(count.min(64));
     for _ in 0..count {
@@ -460,29 +473,35 @@ fn parse_sd(data: &[u8]) -> Option<ParsedSd> {
     let dacl_len = read_u32(16) as usize;
 
     let mut off = SD_HEADER_SIZE;
-    if owner_len >= MAX_SID_LEN || off.checked_add(owner_len)? > data.len() {
+    if owner_len > MAX_SID_LEN || off.checked_add(owner_len)? > data.len() {
         return None;
     }
     let owner = if owner_len > 0 {
-        let (s, _) = Sid::parse(&data[off..off + owner_len])?;
+        let (s, consumed) = Sid::parse(&data[off..off + owner_len])?;
+        if consumed != owner_len {
+            return None;
+        }
         Some(s)
     } else {
         None
     };
     off += owner_len;
 
-    if group_len >= MAX_SID_LEN || off.checked_add(group_len)? > data.len() {
+    if group_len > MAX_SID_LEN || off.checked_add(group_len)? > data.len() {
         return None;
     }
     let group = if group_len > 0 {
-        let (s, _) = Sid::parse(&data[off..off + group_len])?;
+        let (s, consumed) = Sid::parse(&data[off..off + group_len])?;
+        if consumed != group_len {
+            return None;
+        }
         Some(s)
     } else {
         None
     };
     off += group_len;
 
-    if sacl_len >= MAX_ACL_LEN || off.checked_add(sacl_len)? > data.len() {
+    if sacl_len > MAX_ACL_LEN || off.checked_add(sacl_len)? > data.len() {
         return None;
     }
     if sacl_len > 0 && !acl_is_valid(&data[off..off + sacl_len]) {
@@ -490,7 +509,7 @@ fn parse_sd(data: &[u8]) -> Option<ParsedSd> {
     }
     off += sacl_len;
 
-    if dacl_len >= MAX_ACL_LEN || off.checked_add(dacl_len)? > data.len() {
+    if dacl_len > MAX_ACL_LEN || off.checked_add(dacl_len)? > data.len() {
         return None;
     }
     let dacl = if dacl_len > 0 {
@@ -566,20 +585,12 @@ fn token_access_check(
         return (STATUS_INVALID_SECURITY_DESCR, 0, 0, Vec::new());
     }
 
-    let dacl_present = (sd.control & SE_DACL_PRESENT) != 0;
-    let Some(dacl) = sd.dacl.as_ref().filter(|_| dacl_present) else {
-        let granted = if (desired_access & MAXIMUM_ALLOWED) != 0 {
-            mapping.all
-        } else {
-            desired_access
-        };
-        return (STATUS_SUCCESS, granted, STATUS_SUCCESS, Vec::new());
-    };
-
     let mut current_access = 0u32;
     let mut denied_access = 0u32;
     let mut used_privs = Vec::new();
+    let explicit_desired = desired_access & !MAXIMUM_ALLOWED;
 
+    // ACCESS_SYSTEM_SECURITY always requires SeSecurityPrivilege, even for a NULL/absent DACL.
     if (desired_access & ACCESS_SYSTEM_SECURITY) != 0 {
         let sec_req = [LuidAttr {
             luid: SE_SECURITY_PRIVILEGE,
@@ -597,11 +608,19 @@ fn token_access_check(
         }
     }
 
+    let dacl_present = (sd.control & SE_DACL_PRESENT) != 0;
+    let Some(dacl) = sd.dacl.as_ref().filter(|_| dacl_present) else {
+        let granted = if (desired_access & MAXIMUM_ALLOWED) != 0 {
+            mapping.all | current_access | explicit_desired
+        } else {
+            desired_access
+        };
+        return (STATUS_SUCCESS, granted, STATUS_SUCCESS, used_privs);
+    };
+
+    // NT object ownership grants only READ_CONTROL | WRITE_DAC (never DELETE/WRITE_OWNER/SYNCHRONIZE).
     if token.sid_present(owner, false) {
-        current_access |= STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE;
-        if desired_access == current_access {
-            return (STATUS_SUCCESS, current_access, STATUS_SUCCESS, used_privs);
-        }
+        current_access |= READ_CONTROL | WRITE_DAC;
     }
 
     for ace in dacl {
@@ -616,7 +635,7 @@ fn token_access_check(
                         denied_access |= access;
                     } else {
                         denied_access |= access & !current_access;
-                        if (desired_access & access) != 0 {
+                        if (desired_access & denied_access) != 0 {
                             break;
                         }
                     }
@@ -634,17 +653,21 @@ fn token_access_check(
         }
     }
 
-    let granted = if (desired_access & MAXIMUM_ALLOWED) != 0 {
-        current_access & !denied_access
+    if desired_access == 0 {
+        return (STATUS_SUCCESS, 0, STATUS_SUCCESS, used_privs);
+    }
+
+    let (granted, access_status) = if (desired_access & MAXIMUM_ALLOWED) != 0 {
+        let allowed = current_access & !denied_access;
+        if allowed != 0 && (allowed & explicit_desired) == explicit_desired {
+            (allowed, STATUS_SUCCESS)
+        } else {
+            (0, STATUS_ACCESS_DENIED)
+        }
     } else if (current_access & desired_access) == desired_access {
-        current_access & desired_access
+        (desired_access, STATUS_SUCCESS)
     } else {
-        0
-    };
-    let access_status = if granted != 0 {
-        STATUS_SUCCESS
-    } else {
-        STATUS_ACCESS_DENIED
+        (0, STATUS_ACCESS_DENIED)
     };
     (STATUS_SUCCESS, granted, access_status, used_privs)
 }
@@ -824,6 +847,7 @@ impl TokenStore {
         src_idx: usize,
         primary: bool,
         impersonation_level: i32,
+        disable_max_privilege: bool,
         remove_privs: &[LuidAttr],
         remove_groups: &[Sid],
     ) -> Result<usize, u32> {
@@ -854,7 +878,12 @@ impl TokenStore {
         let privileges = src
             .privileges
             .into_iter()
-            .filter(|p| !remove_privs.iter().any(|rp| rp.luid == p.luid))
+            .filter(|p| {
+                if disable_max_privilege && p.luid != SE_CHANGE_NOTIFY_PRIVILEGE {
+                    return false;
+                }
+                !remove_privs.iter().any(|rp| rp.luid == p.luid)
+            })
             .map(|p| TokenPrivilege {
                 luid: p.luid,
                 enabled: p.enabled,
@@ -911,10 +940,15 @@ impl TokenStore {
         req: &RawRequest,
     ) -> RawReply {
         let body: CreateTokenRequest = decode_req(req);
-        let (objattr, _sd, _name, after) = match parse_object_attributes(&req.data) {
+        let (objattr, sd, _name, after) = match parse_object_attributes(&req.data) {
             Ok(parsed) => parsed,
             Err(status) => return err_reply(status),
         };
+        let primary = body.primary != 0;
+        if !primary && !(SECURITY_ANONYMOUS..=SECURITY_DELEGATION).contains(&body.impersonation_level)
+        {
+            return err_reply(STATUS_BAD_IMPERSONATION_LEVEL);
+        }
         let Some((user, user_len)) = Sid::parse(after) else {
             return err_reply(STATUS_INVALID_PARAMETER);
         };
@@ -965,16 +999,19 @@ impl TokenStore {
         let dacl_rest = &priv_rest[priv_bytes..];
         let default_dacl = if !dacl_rest.is_empty() {
             if !acl_is_valid(dacl_rest) {
-                return err_reply(STATUS_INVALID_PARAMETER);
+                return err_reply(STATUS_INVALID_ACL);
             }
             Some(dacl_rest.to_vec())
         } else {
-            Some(create_default_dacl(&Sid::domain_users()))
+            None
         };
 
-        let token_id = self.allocate_luid();
+        let token_id = if body.token_id.low_part != 0 || body.token_id.high_part != 0 {
+            body.token_id
+        } else {
+            self.allocate_luid()
+        };
         let modified_id = self.allocate_luid();
-        let primary = body.primary != 0;
         let primary_group_idx = body.primary_group as usize;
         let token = Token {
             token_id,
@@ -1004,7 +1041,7 @@ impl TokenStore {
             token_idx,
             mapped_access,
             flags,
-            Vec::new(),
+            sd.to_vec(),
         ) {
             Ok(h) => encode_reply(
                 &CreateTokenReply {
@@ -1081,45 +1118,71 @@ impl TokenStore {
             Ok(v) => v,
             Err(status) => return err_reply(status),
         };
-        let new_modified_id = self.allocate_luid();
-        let Some(tok) = self.get_mut(tok_idx) else {
-            return err_reply(STATUS_INVALID_HANDLE);
-        };
-        tok.modified_id = new_modified_id;
-
-        if body.disable_all != 0 {
-            for p in &mut tok.privileges {
-                p.enabled = false;
-            }
-            return encode_reply(&AdjustTokenPrivilegesReply::default(), Vec::new());
-        }
-
-        let req_privs = decode_luid_attrs(&req.data);
-        let max_saved = if body.get_modified_state != 0 {
-            (req.reply_max_size() as usize) / LUID_ATTR_WIRE_SIZE
-        } else {
-            0
-        };
+        let want_saved = body.get_modified_state != 0;
         let mut saved = Vec::new();
         let mut status = STATUS_SUCCESS;
-        for req_p in req_privs {
-            let Some(pos) = tok.privileges.iter().position(|p| p.luid == req_p.luid) else {
-                status = STATUS_NOT_ALL_ASSIGNED;
-                continue;
-            };
-            if (req_p.attrs & SE_PRIVILEGE_REMOVED) != 0 {
-                tok.privileges.remove(pos);
-            } else {
-                if saved.len() < max_saved {
-                    saved.push(tok.privileges[pos].to_luid_attr());
+
+        // First compute exact modified-privilege count against a scratch snapshot so
+        // STATUS_BUFFER_TOO_SMALL probes (e.g. reply_max_size = 0) never mutate the token.
+        let mut staged = match self.get(tok_idx) {
+            Some(tok) => tok.privileges.clone(),
+            None => return err_reply(STATUS_INVALID_HANDLE),
+        };
+
+        if body.disable_all != 0 {
+            for p in &mut staged {
+                if p.enabled {
+                    if want_saved {
+                        saved.push(p.to_luid_attr());
+                    }
+                    p.enabled = false;
                 }
-                tok.privileges[pos].enabled = (req_p.attrs & SE_PRIVILEGE_ENABLED) != 0;
+            }
+        } else {
+            for req_p in decode_luid_attrs(&req.data) {
+                let Some(pos) = staged.iter().position(|p| p.luid == req_p.luid) else {
+                    status = STATUS_NOT_ALL_ASSIGNED;
+                    continue;
+                };
+                if (req_p.attrs & SE_PRIVILEGE_REMOVED) != 0 {
+                    if want_saved {
+                        saved.push(staged[pos].to_luid_attr());
+                    }
+                    staged.remove(pos);
+                } else {
+                    let new_enabled = (req_p.attrs & SE_PRIVILEGE_ENABLED) != 0;
+                    if staged[pos].enabled != new_enabled {
+                        if want_saved {
+                            saved.push(staged[pos].to_luid_attr());
+                        }
+                        staged[pos].enabled = new_enabled;
+                    }
+                }
             }
         }
+
+        let needed_len = (saved.len() * LUID_ATTR_WIRE_SIZE) as u32;
+        if want_saved && needed_len as usize > req.reply_max_size() as usize {
+            let mut reply = encode_reply(
+                &AdjustTokenPrivilegesReply {
+                    len: needed_len,
+                    ..Default::default()
+                },
+                Vec::new(),
+            );
+            reply.set_error(STATUS_BUFFER_TOO_SMALL);
+            return reply;
+        }
+
+        let new_modified_id = self.allocate_luid();
+        let tok = self.get_mut(tok_idx).expect("token verified above");
+        tok.modified_id = new_modified_id;
+        tok.privileges = staged;
+
         let data = encode_luid_attrs(&saved);
         let mut reply = encode_reply(
             &AdjustTokenPrivilegesReply {
-                len: data.len() as u32,
+                len: needed_len,
                 ..Default::default()
             },
             data,
@@ -1216,6 +1279,7 @@ impl TokenStore {
             src_idx,
             body.primary != 0,
             body.impersonation_level,
+            false,
             &[],
             &[],
         ) {
@@ -1262,13 +1326,18 @@ impl TokenStore {
         let src_primary = src.primary;
         let src_imp_level = src.impersonation_level;
 
-        let priv_bytes = (body.privileges_size as usize).min(req.data.len());
-        let priv_count = priv_bytes / LUID_ATTR_WIRE_SIZE;
-        let remove_privs = decode_luid_attrs(&req.data[..priv_count * LUID_ATTR_WIRE_SIZE]);
+        let priv_bytes = body.privileges_size as usize;
+        if priv_bytes > req.data.len() || !priv_bytes.is_multiple_of(LUID_ATTR_WIRE_SIZE) {
+            return err_reply(STATUS_INVALID_PARAMETER);
+        }
+        let remove_privs = decode_luid_attrs(&req.data[..priv_bytes]);
 
         let mut remove_groups = Vec::new();
-        let mut off = priv_count * LUID_ATTR_WIRE_SIZE;
-        while let Some((sid, len)) = Sid::parse(&req.data[off..]) {
+        let mut off = priv_bytes;
+        while off < req.data.len() {
+            let Some((sid, len)) = Sid::parse(&req.data[off..]) else {
+                return err_reply(STATUS_INVALID_SID);
+            };
             remove_groups.push(sid);
             off += len;
         }
@@ -1277,6 +1346,7 @@ impl TokenStore {
             src_idx,
             src_primary,
             src_imp_level,
+            (body.flags & DISABLE_MAX_PRIVILEGE) != 0,
             &remove_privs,
             &remove_groups,
         ) {
@@ -2224,5 +2294,506 @@ mod tests {
         assert_eq!(ct_info.group_count, 1);
         assert_eq!(ct_info.privilege_count, 1);
         assert_eq!(ct_info.primary, 1);
+    }
+
+    #[test]
+    fn token_security_regressions_r1() {
+        use crate::protocol::{DELETE, WRITE_OWNER};
+
+        let mut tokens = TokenStore::new();
+        let mut objects = ObjectStore::new();
+        let mut handles = HandleTable::new();
+
+        let admin_idx = tokens.create_default_admin_token();
+        let admin_obj = objects.insert(
+            ObjectKind::Token(admin_idx),
+            ObjectTypeId::Token,
+            false,
+            Vec::new(),
+        );
+        let admin_h = handles.alloc(admin_obj, TOKEN_ALL_ACCESS, 0).unwrap();
+        assert!(objects.grab_for_handle(admin_obj));
+
+        let dup_rep = tokens.handle_duplicate_token(
+            &mut objects,
+            &mut handles,
+            &make_req(
+                RequestCode::DuplicateToken,
+                &DuplicateTokenRequest {
+                    handle: admin_h,
+                    access: TOKEN_ALL_ACCESS,
+                    primary: 0,
+                    impersonation_level: SECURITY_IMPERSONATION,
+                    ..Default::default()
+                },
+                empty_objattr(0),
+                0,
+            ),
+        );
+        assert_eq!(dup_rep.error(), STATUS_SUCCESS);
+        let imp_h = decode_rep::<DuplicateTokenReply>(&dup_rep).new_handle;
+
+        let mapping = GenericMap {
+            read: 0x0002_0001,
+            write: 0x0002_0002,
+            exec: 0x0002_0004,
+            all: 0x001F_0007,
+        };
+
+        // 1. ACCESS_SYSTEM_SECURITY on NULL/absent DACL without SeSecurityPrivilege.
+        let null_dacl_sd = encode_sd(
+            0,
+            Some(&Sid::local_system()),
+            Some(&Sid::builtin_admins()),
+            None,
+            None,
+        );
+        for desired in [ACCESS_SYSTEM_SECURITY, MAXIMUM_ALLOWED | ACCESS_SYSTEM_SECURITY] {
+            let ac = tokens.handle_access_check(
+                &objects,
+                &handles,
+                &make_req(
+                    RequestCode::AccessCheck,
+                    &AccessCheckRequest {
+                        handle: imp_h,
+                        desired_access: desired,
+                        mapping,
+                        ..Default::default()
+                    },
+                    null_dacl_sd.clone(),
+                    64,
+                ),
+            );
+            assert_eq!(ac.error(), STATUS_SUCCESS);
+            assert_eq!(
+                decode_rep::<AccessCheckReply>(&ac).access_status,
+                STATUS_PRIVILEGE_NOT_HELD
+            );
+        }
+
+        // 2. Owner rights grant only READ_CONTROL | WRITE_DAC (not DELETE / WRITE_OWNER).
+        let empty_dacl = encode_acl(&[]);
+        let owner_sd = encode_sd(
+            SE_DACL_PRESENT,
+            Some(&Sid::local_user()),
+            Some(&Sid::builtin_admins()),
+            None,
+            Some(&empty_dacl),
+        );
+        let ac_owner_ok = decode_rep::<AccessCheckReply>(&tokens.handle_access_check(
+            &objects,
+            &handles,
+            &make_req(
+                RequestCode::AccessCheck,
+                &AccessCheckRequest {
+                    handle: imp_h,
+                    desired_access: READ_CONTROL | WRITE_DAC,
+                    mapping,
+                    ..Default::default()
+                },
+                owner_sd.clone(),
+                64,
+            ),
+        ));
+        assert_eq!(ac_owner_ok.access_status, STATUS_SUCCESS);
+        assert_eq!(ac_owner_ok.access_granted, READ_CONTROL | WRITE_DAC);
+
+        for denied in [DELETE, WRITE_OWNER] {
+            let ac_owner_deny = decode_rep::<AccessCheckReply>(&tokens.handle_access_check(
+                &objects,
+                &handles,
+                &make_req(
+                    RequestCode::AccessCheck,
+                    &AccessCheckRequest {
+                        handle: imp_h,
+                        desired_access: denied,
+                        mapping,
+                        ..Default::default()
+                    },
+                    owner_sd.clone(),
+                    64,
+                ),
+            ));
+            assert_eq!(ac_owner_deny.access_status, STATUS_ACCESS_DENIED);
+            assert_eq!(ac_owner_deny.access_granted, 0);
+        }
+
+        // 3. Non-canonical [ALLOW 0x1, DENY 0x1, ALLOW 0x2] grants 0x3.
+        let non_canon_dacl = encode_acl(&[
+            Ace {
+                ace_type: ACCESS_ALLOWED_ACE_TYPE,
+                flags: 0,
+                mask: 0x1,
+                sid: Sid::world(),
+            },
+            Ace {
+                ace_type: ACCESS_DENIED_ACE_TYPE,
+                flags: 0,
+                mask: 0x1,
+                sid: Sid::builtin_admins(),
+            },
+            Ace {
+                ace_type: ACCESS_ALLOWED_ACE_TYPE,
+                flags: 0,
+                mask: 0x2,
+                sid: Sid::world(),
+            },
+        ]);
+        let non_canon_sd = encode_sd(
+            SE_DACL_PRESENT,
+            Some(&Sid::local_system()),
+            Some(&Sid::builtin_admins()),
+            None,
+            Some(&non_canon_dacl),
+        );
+        let ac_nc = decode_rep::<AccessCheckReply>(&tokens.handle_access_check(
+            &objects,
+            &handles,
+            &make_req(
+                RequestCode::AccessCheck,
+                &AccessCheckRequest {
+                    handle: imp_h,
+                    desired_access: 0x3,
+                    mapping,
+                    ..Default::default()
+                },
+                non_canon_sd.clone(),
+                64,
+            ),
+        ));
+        assert_eq!(ac_nc.access_status, STATUS_SUCCESS);
+        assert_eq!(ac_nc.access_granted, 0x3);
+
+        // 4. desired_access == 0 succeeds; MAXIMUM_ALLOWED | ungranted explicit bit fails.
+        let ac_zero = decode_rep::<AccessCheckReply>(&tokens.handle_access_check(
+            &objects,
+            &handles,
+            &make_req(
+                RequestCode::AccessCheck,
+                &AccessCheckRequest {
+                    handle: imp_h,
+                    desired_access: 0,
+                    mapping,
+                    ..Default::default()
+                },
+                owner_sd,
+                64,
+            ),
+        ));
+        assert_eq!(ac_zero.access_status, STATUS_SUCCESS);
+        assert_eq!(ac_zero.access_granted, 0);
+
+        let ac_max_explicit = decode_rep::<AccessCheckReply>(&tokens.handle_access_check(
+            &objects,
+            &handles,
+            &make_req(
+                RequestCode::AccessCheck,
+                &AccessCheckRequest {
+                    handle: imp_h,
+                    desired_access: MAXIMUM_ALLOWED | 0x4,
+                    mapping,
+                    ..Default::default()
+                },
+                non_canon_sd,
+                64,
+            ),
+        ));
+        assert_eq!(ac_max_explicit.access_status, STATUS_ACCESS_DENIED);
+        assert_eq!(ac_max_explicit.access_granted, 0);
+
+        // 5. Malformed ACL [0u8; 8], oversized ACL, wrong SID revision, and trailing owner bytes.
+        assert!(!acl_is_valid(&[0u8; 8]));
+        let mut oversized = vec![0u8; MAX_ACL_LEN + 1];
+        oversized[0] = ACL_REVISION;
+        oversized[2..4].copy_from_slice(&8u16.to_ne_bytes());
+        assert!(!acl_is_valid(&oversized));
+        let mut bad_sid_bytes = Sid::world().to_bytes();
+        bad_sid_bytes[0] = 2; // invalid SID revision
+        assert!(Sid::parse(&bad_sid_bytes).is_none());
+        let mut bad_owner_sd = Vec::new();
+        let owner_bytes = Sid::local_user().to_bytes();
+        let grp_bytes = Sid::builtin_admins().to_bytes();
+        bad_owner_sd.extend_from_slice(&0u32.to_ne_bytes());
+        bad_owner_sd.extend_from_slice(&((owner_bytes.len() + 4) as u32).to_ne_bytes());
+        bad_owner_sd.extend_from_slice(&(grp_bytes.len() as u32).to_ne_bytes());
+        bad_owner_sd.extend_from_slice(&0u32.to_ne_bytes());
+        bad_owner_sd.extend_from_slice(&0u32.to_ne_bytes());
+        bad_owner_sd.extend_from_slice(&owner_bytes);
+        bad_owner_sd.extend_from_slice(&[0u8; 4]);
+        bad_owner_sd.extend_from_slice(&grp_bytes);
+        assert!(parse_sd(&bad_owner_sd).is_none());
+
+        // 6. adjust_token_privileges: probe reply_max_size=0, skip unchanged, disable_all+get_modified_state.
+        let unchanged = tokens.handle_adjust_token_privileges(
+            &objects,
+            &handles,
+            &make_req(
+                RequestCode::AdjustTokenPrivileges,
+                &AdjustTokenPrivilegesRequest {
+                    handle: admin_h,
+                    disable_all: 0,
+                    get_modified_state: 1,
+                    ..Default::default()
+                },
+                encode_luid_attrs(&[LuidAttr {
+                    luid: SE_CHANGE_NOTIFY_PRIVILEGE,
+                    attrs: SE_PRIVILEGE_ENABLED,
+                }]),
+                64,
+            ),
+        );
+        assert_eq!(unchanged.error(), STATUS_SUCCESS);
+        assert_eq!(decode_rep::<AdjustTokenPrivilegesReply>(&unchanged).len, 0);
+
+        let probe_disable = tokens.handle_adjust_token_privileges(
+            &objects,
+            &handles,
+            &make_req(
+                RequestCode::AdjustTokenPrivileges,
+                &AdjustTokenPrivilegesRequest {
+                    handle: admin_h,
+                    disable_all: 1,
+                    get_modified_state: 1,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        assert_eq!(probe_disable.error(), STATUS_BUFFER_TOO_SMALL);
+        // Default admin token has 4 enabled privileges (4 * 12 = 48 bytes).
+        assert_eq!(decode_rep::<AdjustTokenPrivilegesReply>(&probe_disable).len, 48);
+
+        let do_disable = tokens.handle_adjust_token_privileges(
+            &objects,
+            &handles,
+            &make_req(
+                RequestCode::AdjustTokenPrivileges,
+                &AdjustTokenPrivilegesRequest {
+                    handle: admin_h,
+                    disable_all: 1,
+                    get_modified_state: 1,
+                    ..Default::default()
+                },
+                Vec::new(),
+                48,
+            ),
+        );
+        assert_eq!(do_disable.error(), STATUS_SUCCESS);
+        assert_eq!(decode_rep::<AdjustTokenPrivilegesReply>(&do_disable).len, 48);
+        assert_eq!(decode_luid_attrs(&do_disable.data).len(), 4);
+
+        // 7. create_token: SD preservation, token_id honoring, None default_dacl, invalid ACL & level.
+        let mut objattr_with_sd = Vec::new();
+        objattr_with_sd.extend_from_slice(&0u32.to_ne_bytes());
+        objattr_with_sd.extend_from_slice(&0u32.to_ne_bytes());
+        objattr_with_sd.extend_from_slice(&(null_dacl_sd.len() as u32).to_ne_bytes());
+        objattr_with_sd.extend_from_slice(&0u32.to_ne_bytes());
+        objattr_with_sd.extend_from_slice(&null_dacl_sd);
+        while objattr_with_sd.len() % 4 != 0 {
+            objattr_with_sd.push(0);
+        }
+        objattr_with_sd.extend_from_slice(&Sid::local_user().to_bytes());
+        objattr_with_sd.extend_from_slice(&(SE_GROUP_ENABLED | SE_GROUP_MANDATORY).to_ne_bytes());
+        objattr_with_sd.extend_from_slice(&Sid::world().to_bytes());
+        let custom_id = Luid {
+            low_part: 0xDEAD_BEEF,
+            high_part: 7,
+        };
+        let ct_ok = tokens.handle_create_token(
+            &mut objects,
+            &mut handles,
+            &make_req(
+                RequestCode::CreateToken,
+                &CreateTokenRequest {
+                    token_id: custom_id,
+                    access: TOKEN_ALL_ACCESS,
+                    primary: 1,
+                    impersonation_level: -1,
+                    group_count: 1,
+                    primary_group: 0,
+                    priv_count: 0,
+                    ..Default::default()
+                },
+                objattr_with_sd.clone(),
+                0,
+            ),
+        );
+        assert_eq!(ct_ok.error(), STATUS_SUCCESS);
+        let ct_h = decode_rep::<CreateTokenReply>(&ct_ok).token;
+        let ct_obj = handles.get(ct_h).unwrap().obj;
+        assert_eq!(objects.get(ct_obj).unwrap().sd, null_dacl_sd);
+        let ct_info = decode_rep::<GetTokenInfoReply>(&tokens.handle_get_token_info(
+            &objects,
+            &handles,
+            &make_req(
+                RequestCode::GetTokenInfo,
+                &GetTokenInfoRequest {
+                    handle: ct_h,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        ));
+        assert_eq!(ct_info.token_id, custom_id);
+        let ct_dacl = tokens.handle_get_token_default_dacl(
+            &objects,
+            &handles,
+            &make_req(
+                RequestCode::GetTokenDefaultDacl,
+                &GetTokenDefaultDaclRequest {
+                    handle: ct_h,
+                    ..Default::default()
+                },
+                Vec::new(),
+                64,
+            ),
+        );
+        assert_eq!(ct_dacl.error(), STATUS_SUCCESS);
+        assert_eq!(decode_rep::<GetTokenDefaultDaclReply>(&ct_dacl).acl_len, 0);
+
+        let mut ct_bad_acl = objattr_with_sd.clone();
+        ct_bad_acl.extend_from_slice(&[0u8; 8]);
+        assert_eq!(
+            tokens
+                .handle_create_token(
+                    &mut objects,
+                    &mut handles,
+                    &make_req(
+                        RequestCode::CreateToken,
+                        &CreateTokenRequest {
+                            access: TOKEN_ALL_ACCESS,
+                            primary: 1,
+                            group_count: 1,
+                            primary_group: 0,
+                            ..Default::default()
+                        },
+                        ct_bad_acl,
+                        0,
+                    ),
+                )
+                .error(),
+            STATUS_INVALID_ACL
+        );
+
+        assert_eq!(
+            tokens
+                .handle_create_token(
+                    &mut objects,
+                    &mut handles,
+                    &make_req(
+                        RequestCode::CreateToken,
+                        &CreateTokenRequest {
+                            access: TOKEN_ALL_ACCESS,
+                            primary: 0,
+                            impersonation_level: 99,
+                            group_count: 1,
+                            primary_group: 0,
+                            ..Default::default()
+                        },
+                        objattr_with_sd,
+                        0,
+                    ),
+                )
+                .error(),
+            STATUS_BAD_IMPERSONATION_LEVEL
+        );
+
+        // 8. filter_token: invalid privileges_size, trailing invalid SID, and DISABLE_MAX_PRIVILEGE.
+        assert_eq!(
+            tokens
+                .handle_filter_token(
+                    &mut objects,
+                    &mut handles,
+                    &make_req(
+                        RequestCode::FilterToken,
+                        &FilterTokenRequest {
+                            handle: imp_h,
+                            flags: 0,
+                            privileges_size: 24,
+                            ..Default::default()
+                        },
+                        vec![0u8; 12],
+                        0,
+                    ),
+                )
+                .error(),
+            STATUS_INVALID_PARAMETER
+        );
+        assert_eq!(
+            tokens
+                .handle_filter_token(
+                    &mut objects,
+                    &mut handles,
+                    &make_req(
+                        RequestCode::FilterToken,
+                        &FilterTokenRequest {
+                            handle: imp_h,
+                            flags: 0,
+                            privileges_size: 5,
+                            ..Default::default()
+                        },
+                        vec![0u8; 12],
+                        0,
+                    ),
+                )
+                .error(),
+            STATUS_INVALID_PARAMETER
+        );
+        assert_eq!(
+            tokens
+                .handle_filter_token(
+                    &mut objects,
+                    &mut handles,
+                    &make_req(
+                        RequestCode::FilterToken,
+                        &FilterTokenRequest {
+                            handle: imp_h,
+                            flags: 0,
+                            privileges_size: 0,
+                            ..Default::default()
+                        },
+                        vec![99, 1, 2, 3, 4, 5, 6, 7],
+                        0,
+                    ),
+                )
+                .error(),
+            STATUS_INVALID_SID
+        );
+        let max_flt = tokens.handle_filter_token(
+            &mut objects,
+            &mut handles,
+            &make_req(
+                RequestCode::FilterToken,
+                &FilterTokenRequest {
+                    handle: imp_h,
+                    flags: DISABLE_MAX_PRIVILEGE,
+                    privileges_size: 0,
+                    ..Default::default()
+                },
+                Vec::new(),
+                0,
+            ),
+        );
+        assert_eq!(max_flt.error(), STATUS_SUCCESS);
+        let max_flt_h = decode_rep::<FilterTokenReply>(&max_flt).new_handle;
+        let max_privs = tokens.handle_get_token_privileges(
+            &objects,
+            &handles,
+            &make_req(
+                RequestCode::GetTokenPrivileges,
+                &GetTokenPrivilegesRequest {
+                    handle: max_flt_h,
+                    ..Default::default()
+                },
+                Vec::new(),
+                128,
+            ),
+        );
+        assert_eq!(max_privs.error(), STATUS_SUCCESS);
+        let remaining = decode_luid_attrs(&max_privs.data);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].luid, SE_CHANGE_NOTIFY_PRIVILEGE);
     }
 }

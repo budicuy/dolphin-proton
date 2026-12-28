@@ -1,11 +1,12 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::protocol::{
-    ApcCall, ApcResult, ApcType, EVENT_OP_SET, MAXIMUM_WAIT_OBJECTS, SELECT_ALERTABLE,
-    SELECT_INTERRUPTIBLE, STATUS_ABANDONED_WAIT_0, STATUS_ACCESS_DENIED, STATUS_INVALID_HANDLE,
-    STATUS_INVALID_PARAMETER, STATUS_OBJECT_TYPE_MISMATCH, STATUS_PENDING, STATUS_SUCCESS,
-    STATUS_SUSPEND_COUNT_EXCEEDED, STATUS_TIMEOUT, STATUS_USER_APC, SYNCHRONIZE, SelectOp,
-    SelectOpKeyedEvent, SelectOpSignalAndWait, SelectOpcode, TIMEOUT_INFINITE, WakeUpReply,
+    ApcCall, ApcResult, ApcResultUnmapView, ApcType, EVENT_OP_SET, MAXIMUM_WAIT_OBJECTS,
+    SELECT_ALERTABLE, SELECT_INTERRUPTIBLE, STATUS_ABANDONED_WAIT_0, STATUS_ACCESS_DENIED,
+    STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_OBJECT_TYPE_MISMATCH, STATUS_PENDING,
+    STATUS_SUCCESS, STATUS_SUSPEND_COUNT_EXCEEDED, STATUS_TIMEOUT, STATUS_USER_APC, SYNCHRONIZE,
+    SelectOp, SelectOpKeyedEvent, SelectOpSignalAndWait, SelectOpcode, TIMEOUT_INFINITE,
+    WakeUpReply,
 };
 use crate::standalone::handle::HandleTable;
 use crate::standalone::object::{ObjectId, ObjectKind, ObjectStore, ObjectTypeId};
@@ -40,9 +41,9 @@ fn clock_ns(clk: libc::clockid_t) -> i64 {
     if rc != 0 {
         return 0;
     }
-    (ts.tv_sec as i64)
+    ts.tv_sec
         .saturating_mul(1_000_000_000)
-        .saturating_add(ts.tv_nsec as i64)
+        .saturating_add(ts.tv_nsec)
 }
 
 /// Converts NT `timeout_t` (100ns ticks) to a `CLOCK_MONOTONIC` deadline in nanoseconds.
@@ -209,6 +210,28 @@ fn is_normal_waitable(kind: &ObjectKind) -> bool {
             | ObjectKind::Thread(_)
             | ObjectKind::Job(_)
     )
+}
+
+fn make_apc_error_result(call_type: i32, status: u32) -> ApcResult {
+    // Every Wine C `apc_result` variant shares the `{ int type; unsigned int status; }` prefix.
+    const _: () = assert!(core::mem::offset_of!(ApcResultUnmapView, r#type) == 0);
+    const _: () = assert!(core::mem::offset_of!(ApcResultUnmapView, status) == 4);
+    const _: () = assert!(core::mem::offset_of!(crate::protocol::ApcResultVirtualAlloc, status) == 4);
+    let mut result = ApcResult::default();
+    result.unmap_view = ApcResultUnmapView {
+        r#type: call_type,
+        status,
+    };
+    result
+}
+
+fn has_duplicate_targets(targets: &[ObjectId]) -> bool {
+    for i in 0..targets.len() {
+        if targets[i + 1..].contains(&targets[i]) {
+            return true;
+        }
+    }
+    false
 }
 
 fn resolve_waitable_handles(
@@ -423,7 +446,9 @@ impl SelectEngine {
                 Ok((h, call))
             }
             Err(err) => {
+                let call_type = unsafe { call.r#type };
                 if let Some(entry) = self.apcs.get_mut(idx) {
+                    entry.apc.result = make_apc_error_result(call_type, err);
                     entry.apc.executed = true;
                     if let Some(ref inproc) = entry.inproc {
                         sync.signal_inproc(inproc);
@@ -438,6 +463,7 @@ impl SelectEngine {
 
     fn complete_prev_apc(
         &mut self,
+        tid: u32,
         prev_apc: u32,
         prev_result: ApcResult,
         store: &mut ObjectStore,
@@ -451,6 +477,9 @@ impl SelectEngine {
             return Err(STATUS_OBJECT_TYPE_MISMATCH);
         };
         let apc_entry = self.apcs.get_mut(idx).ok_or(STATUS_INVALID_HANDLE)?;
+        if apc_entry.apc.target_tid != tid || apc_entry.apc.executed {
+            return Err(STATUS_INVALID_HANDLE);
+        }
         apc_entry.apc.result = prev_result;
         apc_entry.apc.executed = true;
         if let Some(ref inproc) = apc_entry.inproc {
@@ -587,6 +616,7 @@ impl SelectEngine {
         Vec::new()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_select_wait(
         &mut self,
         pid: u32,
@@ -690,7 +720,7 @@ impl SelectEngine {
 
         let mut wakeups = Vec::new();
         if prev_apc != 0 {
-            match self.complete_prev_apc(prev_apc, prev_result, store, handles, sync) {
+            match self.complete_prev_apc(tid, prev_apc, prev_result, store, handles, sync) {
                 Ok(w) => wakeups = w,
                 Err(err) => return SelectOutcome::err(err),
             }
@@ -730,6 +760,9 @@ impl SelectEngine {
                     Ok(t) => t,
                     Err(err) => return SelectOutcome::completed(err, wakeups),
                 };
+                if opcode == SelectOpcode::WaitAll && has_duplicate_targets(&targets) {
+                    return SelectOutcome::completed(STATUS_INVALID_PARAMETER, wakeups);
+                }
                 self.install_wait(
                     pid,
                     PendingWait {
@@ -1434,6 +1467,26 @@ mod tests {
         let delivered_sys = res.apc_call.expect("system ApcCall must be delivered");
         assert_eq!(unsafe { delivered_sys.virtual_alloc }, unsafe { sys_call.virtual_alloc });
 
+        // Duplicate target handle pointing to the same ThreadApc to verify !executed guard.
+        let (dup_apc_h, _) = target_handles.dup_same(target_apc_h, SYNCHRONIZE, 0, 0).unwrap();
+        assert!(env.store.grab_for_handle(apc_obj));
+
+        // Wrong thread sharing the process HandleTable must NOT complete another thread's prev_apc.
+        let mut bogus_result = ApcResult::default();
+        bogus_result.virtual_alloc = ApcResultVirtualAlloc {
+            r#type: ApcType::VirtualAlloc as i32,
+            status: 0xC000_0001,
+            addr: 0xDEAD_0000,
+            size: 0x2000,
+        };
+        let res = env.select.select_op(
+            2, 99, 610, 0, 0, &none_op, none_sz, target_apc_h, bogus_result,
+            &mut env.store, &mut target_handles, &mut env.sync, now_mono, now_real,
+        );
+        assert_eq!(res.status, STATUS_INVALID_HANDLE);
+        assert_eq!(res.signaled, 0);
+        assert!(target_handles.get(target_apc_h).is_some(), "rejected prev_apc must remain open");
+
         // Target commits ApcResult on next select(prev_apc).
         let mut expected_result = ApcResult::default();
         expected_result.virtual_alloc = ApcResultVirtualAlloc {
@@ -1453,6 +1506,17 @@ mod tests {
         assert_eq!(res.wakeups[0].reply.cookie, 60);
         assert_eq!(res.wakeups[0].reply.signaled, 0);
 
+        // Duplicate prev_apc via alias handle must NOT overwrite result or succeed.
+        let res = env.select.select_op(
+            2, 2, 620, 0, 0, &none_op, none_sz, dup_apc_h, bogus_result,
+            &mut env.store, &mut target_handles, &mut env.sync, now_mono, now_real,
+        );
+        assert_eq!(res.status, STATUS_INVALID_HANDLE);
+        assert_eq!(res.signaled, 0);
+        if let Ok(closed_dup) = target_handles.close(dup_apc_h) {
+            assert!(env.store.release_from_handle(closed_dup).is_none());
+        }
+
         // get_apc_result returns the exact ApcResult and closes caller's handle.
         let got = env
             .select
@@ -1462,7 +1526,22 @@ mod tests {
         assert!(caller_handles.get(caller_apc_h).is_none());
         assert!(env.store.get(apc_obj).is_none(), "ThreadApc object must be freed after last handle closes");
 
-        // Handle-table exhaustion during system APC dequeue still signals and wakes waiting caller.
+        // get_apc_result before execution returns Err(STATUS_PENDING) and closes caller handle.
+        let (pending_apc_h, _) = env
+            .select
+            .queue_system_apc(
+                4, 1, sys_call, 0, &mut env.store, &mut caller_handles, &mut env.sync,
+            )
+            .unwrap();
+        assert_eq!(
+            env.select
+                .get_apc_result(pending_apc_h, &mut env.store, &mut caller_handles, &mut env.sync)
+                .err(),
+            Some(STATUS_PENDING)
+        );
+        assert!(caller_handles.get(pending_apc_h).is_none());
+
+        // Handle-table exhaustion during system APC dequeue stamps failure result, signals, and wakes caller.
         let mut full_target_handles = HandleTable::with_max_entries(0);
         let (caller_apc_h2, _) = env
             .select
@@ -1481,13 +1560,16 @@ mod tests {
             &mut env.store, &mut full_target_handles, &mut env.sync, now_mono, now_real,
         );
         assert_eq!(res.signaled, 1);
-        assert_ne!(res.status, STATUS_PENDING);
+        assert_eq!(res.status, crate::protocol::STATUS_NO_MEMORY);
         assert_eq!(res.wakeups.len(), 1);
         assert_eq!(res.wakeups[0].tid, 1);
         assert_eq!(res.wakeups[0].reply.cookie, 63);
-        let _ = env
+        let err_res = env
             .select
-            .get_apc_result(caller_apc_h2, &mut env.store, &mut caller_handles, &mut env.sync);
+            .get_apc_result(caller_apc_h2, &mut env.store, &mut caller_handles, &mut env.sync)
+            .expect("failed dequeue must still stamp executed result");
+        assert_eq!(unsafe { err_res.r#type }, ApcType::VirtualAlloc as i32);
+        assert_eq!(unsafe { err_res.virtual_alloc.status }, crate::protocol::STATUS_NO_MEMORY);
     }
 
     #[test]
@@ -1626,5 +1708,41 @@ mod tests {
             env.select.suspend_thread_state(50, false),
             Err(STATUS_SUSPEND_COUNT_EXCEEDED)
         );
+    }
+
+    #[test]
+    fn select_wait_all_rejects_duplicate_object_ids() {
+        let mut env = TestEnv::new();
+        let mut handles = HandleTable::new();
+        let now_mono = 6_000_000_000i64;
+        let now_real = 1_700_000_000_000_000_000i64;
+
+        let sem = env
+            .sync
+            .create_semaphore(&mut env.store, &env.ns, &mut handles, 0x001F_0003, 1, 2, &[])
+            .unwrap();
+        let (dup_sem_h, _) = handles.dup_same(sem.handle, SYNCHRONIZE, 0, 0).unwrap();
+        assert!(env.store.grab_for_handle(sem.obj));
+
+        // Same handle repeated twice in SELECT_WAIT_ALL.
+        let (dup_op1, dup_sz1) = make_wait_op(SelectOpcode::WaitAll, &[sem.handle, sem.handle]);
+        let res = env.select.select_op(
+            1, 70, 700, 0, TIMEOUT_INFINITE, &dup_op1, dup_sz1, 0, ApcResult::default(),
+            &mut env.store, &mut handles, &mut env.sync, now_mono, now_real,
+        );
+        assert_eq!(res.status, crate::protocol::STATUS_INVALID_PARAMETER);
+        assert_eq!(res.signaled, 1);
+        assert_eq!(env.sync.query_semaphore(&env.store, &handles, sem.handle), Ok((1, 2)));
+
+        // Two distinct handles aliasing the same ObjectId in SELECT_WAIT_ALL.
+        let (dup_op2, dup_sz2) = make_wait_op(SelectOpcode::WaitAll, &[sem.handle, dup_sem_h]);
+        let res = env.select.select_op(
+            1, 70, 701, 0, TIMEOUT_INFINITE, &dup_op2, dup_sz2, 0, ApcResult::default(),
+            &mut env.store, &mut handles, &mut env.sync, now_mono, now_real,
+        );
+        assert_eq!(res.status, crate::protocol::STATUS_INVALID_PARAMETER);
+        assert_eq!(res.signaled, 1);
+        assert_eq!(env.sync.query_semaphore(&env.store, &handles, sem.handle), Ok((1, 2)));
+        assert!(env.select.pending_wait(70).is_none());
     }
 }

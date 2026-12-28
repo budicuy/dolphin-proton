@@ -2828,11 +2828,13 @@ impl QueueEngine {
             MSG_OTHER_PROCESS | MSG_ASCII | MSG_UNICODE | MSG_CALLBACK => {
                 let rid = self.next_result_id;
                 self.next_result_id = self.next_result_id.wrapping_add(1);
-                let timeout_ns = if body.timeout != 0 {
-                    timeout_to_deadline_ns(body.timeout, clock_monotonic_ns(), clock_realtime_ns())
-                } else {
-                    None
-                };
+                // Match Wine C `server/queue.c:alloc_message_result` (line 1185):
+                // only TIMEOUT_INFINITE (i64::MAX) disables the timeout; timeout == 0 expires immediately.
+                let timeout_ns = timeout_to_deadline_ns(
+                    body.timeout,
+                    clock_monotonic_ns(),
+                    clock_realtime_ns(),
+                );
                 self.results.insert(
                     rid,
                     MessageResult {
@@ -4761,11 +4763,13 @@ impl QueueEngine {
         }
 
         let align = if is_64 { 7usize } else { 3usize };
+        let rawinput_min_size = if is_64 { 48u32 } else { 40u32 };
         let max_buf = (req.reply_max_size() as usize) & !align;
         let mut out = Vec::new();
         let mut count = 0u32;
         let mut time = 0u32;
         let mut next_size = 0u32;
+        let mut reply_next_size = req.reply_max_size();
 
         if let Some(input) = self.inputs.get_mut(&input_id) {
             let mut i = 0;
@@ -4799,12 +4803,22 @@ impl QueueEngine {
                 count += 1;
             }
         }
+        // Match Wine C `server/queue.c:4258,4288-4299`.
         if next_size == 0 {
             self.clear_queue_bits(tid, QS_RAWINPUT, store, sync, select);
+            if count != 0 {
+                next_size = rawinput_min_size;
+            } else {
+                reply_next_size = 0;
+            }
         }
         let mut reply = encode_reply(
             &GetRawinputBufferReply {
-                next_size,
+                next_size: if next_size != 0 && req.reply_max_size() <= next_size {
+                    next_size
+                } else {
+                    reply_next_size
+                },
                 time,
                 count,
                 ..Default::default()
@@ -5641,7 +5655,7 @@ mod tests {
                     msg: 0x0402,
                     wparam: 33,
                     lparam: 44,
-                    timeout: 0,
+                    timeout: i64::MAX,
                     ..Default::default()
                 },
                 vec![0xAA, 0xBB],
@@ -5779,7 +5793,7 @@ mod tests {
                     msg: 0x0500,
                     wparam: 1,
                     lparam: 2,
-                    timeout: 0,
+                    timeout: i64::MAX,
                     ..Default::default()
                 },
                 Vec::new(),
@@ -6518,6 +6532,7 @@ mod tests {
                     r#type: MSG_UNICODE,
                     win: hwnd1,
                     msg: 0x0450,
+                    timeout: i64::MAX,
                     ..Default::default()
                 },
                 vec![0x11; 10],

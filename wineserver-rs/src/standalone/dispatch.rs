@@ -7124,6 +7124,19 @@ pub fn dispatch_request(
                 write_err(reply, STATUS_UNSUCCESSFUL);
                 return;
             };
+            // Match Wine C `server/window.c:create_window` (line 724):
+            // ensure calling thread has a message queue before creating a window
+            // so paint-count deltas and messages are never dropped.
+            let _ = server.queues.get_or_create_queue(
+                tid,
+                &mut server.threads,
+                &server.winstas,
+                &mut server.store,
+                &mut server.sync,
+                &mut server.select,
+                sess,
+                &mut server.mappings,
+            );
             assign_reply(
                 reply,
                 server.windows.handle_create_window(

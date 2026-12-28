@@ -387,9 +387,12 @@ impl AsyncEngine {
         }
     }
 
-    /// Marks a synchronously completed `AsyncOp` signaled so `ntdll`'s
-    /// `set_sync_iosb` + `wait_async(reply->wait)` receives `io->Information`
-    /// and completes immediately (matching Wine C `server/async.c:455-483`).
+    /// Marks a synchronously completed `AsyncOp` signaled and delivers its
+    /// completion (APC / IOCP / `OVERLAPPED.hEvent`) unless skipped by
+    /// `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`, so `ntdll`'s `wait_async(reply->wait)`
+    /// completes immediately and IOCP-bound named pipes receive immediate completions
+    /// (matching Wine C `server/async.c`).
+    #[allow(clippy::too_many_arguments)]
     pub fn mark_immediate_signaled(
         &mut self,
         id: AsyncId,
@@ -398,21 +401,26 @@ impl AsyncEngine {
         store: &mut ObjectStore,
         sync: &mut SyncEngine,
         select: &mut SelectEngine,
+        completions: &mut CompletionEngine,
+        threads: &mut ThreadTable,
     ) -> Vec<WaitWakeup> {
         let Some(op) = self.asyncs.get_mut(id) else {
             return Vec::new();
         };
-        let async_obj = op.obj;
-        op.terminated = true;
-        op.signaled = true;
         if let Some(iosb) = self.iosbs.get_mut(op.iosb_id) {
             iosb.status = status;
             iosb.result = result;
         }
-        if let Some(ref h) = op.sync {
-            sync.signal_inproc(h);
-        }
-        select.mark_object_signaled(async_obj, store, sync)
+        self.deliver_completion(
+            id,
+            status,
+            result as u64,
+            store,
+            sync,
+            select,
+            completions,
+            threads,
+        )
     }
 
     /// Terminates an async request: updates its `Iosb`, queues `APC_ASYNC_IO` when

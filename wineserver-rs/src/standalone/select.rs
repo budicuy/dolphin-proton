@@ -318,6 +318,10 @@ fn signal_object_for_select(
 pub struct SelectEngine {
     waits: HashMap<u32, PendingWait>,
     wait_pids: HashMap<u32, u32>,
+    /// Saved outer waits pushed when a nested `select` (e.g. `SIGUSR1` `usr1_handler`
+    /// during `wait_select_reply`) runs on a thread that already has an active wait.
+    /// Matches Wine C `thread->wait` linked stack (`server/thread.c:wait_on` / `end_wait`).
+    wait_stack: HashMap<u32, Vec<(u32, PendingWait)>>,
     obj_waiters: HashMap<ObjectId, Vec<u32>>,
     user_apcs: HashMap<u32, VecDeque<ThreadApc>>,
     system_apcs: HashMap<u32, VecDeque<ObjectId>>,
@@ -339,6 +343,7 @@ impl SelectEngine {
         Self {
             waits: HashMap::new(),
             wait_pids: HashMap::new(),
+            wait_stack: HashMap::new(),
             obj_waiters: HashMap::new(),
             user_apcs: HashMap::new(),
             system_apcs: HashMap::new(),
@@ -420,6 +425,19 @@ impl SelectEngine {
         self.waits.get(&tid)
     }
 
+    pub fn is_waiting_on(&self, tid: u32, obj: ObjectId) -> bool {
+        if self
+            .waits
+            .get(&tid)
+            .is_some_and(|w| w.targets.contains(&obj))
+        {
+            return true;
+        }
+        self.wait_stack
+            .get(&tid)
+            .is_some_and(|stack| stack.iter().any(|(_, w)| w.targets.contains(&obj)))
+    }
+
     #[cfg(test)]
     pub fn user_apc_count(&self, tid: u32) -> usize {
         self.user_apcs.get(&tid).map_or(0, VecDeque::len)
@@ -498,9 +516,26 @@ impl SelectEngine {
         }
     }
 
+    fn remove_wait_from_obj_waiters(&mut self, tid: u32, targets: &[ObjectId]) {
+        for obj in targets {
+            if let Some(queue) = self.obj_waiters.get_mut(obj) {
+                queue.retain(|&t| t != tid);
+                if queue.is_empty() {
+                    self.obj_waiters.remove(obj);
+                }
+            }
+        }
+    }
+
     fn install_wait(&mut self, pid: u32, wait: PendingWait) {
         let tid = wait.tid;
-        self.cancel_thread_wait(tid);
+        if let Some(prev) = self.waits.remove(&tid) {
+            let prev_pid = self.wait_pids.remove(&tid).unwrap_or(pid);
+            self.remove_wait_from_obj_waiters(tid, &prev.targets);
+            if prev.cookie != wait.cookie {
+                self.wait_stack.entry(tid).or_default().push((prev_pid, prev));
+            }
+        }
         for &obj in &wait.targets {
             let queue = self.obj_waiters.entry(obj).or_default();
             if !queue.contains(&tid) {
@@ -514,12 +549,20 @@ impl SelectEngine {
     pub fn cancel_thread_wait(&mut self, tid: u32) -> Option<PendingWait> {
         let wait = self.waits.remove(&tid)?;
         self.wait_pids.remove(&tid);
-        for obj in &wait.targets {
-            if let Some(queue) = self.obj_waiters.get_mut(obj) {
-                queue.retain(|&t| t != tid);
-                if queue.is_empty() {
-                    self.obj_waiters.remove(obj);
+        self.remove_wait_from_obj_waiters(tid, &wait.targets);
+        if let Some(stack) = self.wait_stack.get_mut(&tid) {
+            if let Some((outer_pid, outer)) = stack.pop() {
+                for &obj in &outer.targets {
+                    let queue = self.obj_waiters.entry(obj).or_default();
+                    if !queue.contains(&tid) {
+                        queue.push(tid);
+                    }
                 }
+                self.wait_pids.insert(tid, outer_pid);
+                self.waits.insert(tid, outer);
+            }
+            if stack.is_empty() {
+                self.wait_stack.remove(&tid);
             }
         }
         Some(wait)
@@ -758,6 +801,20 @@ impl SelectEngine {
         Vec::new()
     }
 
+    fn restore_and_wake_outer(
+        &mut self,
+        tid: u32,
+        store: &ObjectStore,
+        sync: &mut SyncEngine,
+        now_mono_ns: i64,
+        mut wakeups: Vec<WaitWakeup>,
+    ) -> Vec<WaitWakeup> {
+        if self.waits.contains_key(&tid) {
+            wakeups.extend(self.try_wake_thread(tid, store, sync, now_mono_ns));
+        }
+        wakeups
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish_select_wait(
         &mut self,
@@ -786,6 +843,7 @@ impl SelectEngine {
         // 1. Interruptible system APC (even if suspended)
         if interruptible && self.has_system_apc(tid) {
             self.cancel_thread_wait(tid);
+            let wakeups = self.restore_and_wake_outer(tid, store, sync, now_mono_ns, wakeups);
             return match self.dequeue_system_apc(tid, store, handles, sync) {
                 Ok((apc_handle, call)) => SelectOutcome {
                     status: STATUS_KERNEL_APC,
@@ -796,6 +854,7 @@ impl SelectEngine {
                     wakeups,
                 },
                 Err((err, fail_wakeups)) => {
+                    let mut wakeups = wakeups;
                     wakeups.extend(fail_wakeups);
                     SelectOutcome::completed(err, wakeups)
                 }
@@ -806,6 +865,7 @@ impl SelectEngine {
         if cooperative_suspend && self.active_contexts.contains(&tid) {
             self.cooperative_contexts.insert(tid);
             self.cancel_thread_wait(tid);
+            let wakeups = self.restore_and_wake_outer(tid, store, sync, now_mono_ns, wakeups);
             return SelectOutcome::completed(STATUS_THREAD_WAS_SUSPENDED, wakeups);
         }
 
@@ -820,9 +880,11 @@ impl SelectEngine {
                 let peer = self.cancel_thread_wait(peer_tid).expect("peer wait present");
                 self.cancel_thread_wait(tid);
                 wakeups.push(WaitWakeup::new(peer.tid, peer.cookie, STATUS_WAIT_0));
+                let wakeups = self.restore_and_wake_outer(tid, store, sync, now_mono_ns, wakeups);
                 return SelectOutcome::completed(STATUS_WAIT_0, wakeups);
             }
         } else if let Some(self_wakeup) = self.try_satisfy_pending(tid, store, sync) {
+            let wakeups = self.restore_and_wake_outer(tid, store, sync, now_mono_ns, wakeups);
             return SelectOutcome::completed(self_wakeup.reply.signaled as u32, wakeups);
         }
 
@@ -830,6 +892,7 @@ impl SelectEngine {
         if alertable && self.has_user_apc(tid) {
             self.cancel_thread_wait(tid);
             let call = self.dequeue_user_apc(tid);
+            let wakeups = self.restore_and_wake_outer(tid, store, sync, now_mono_ns, wakeups);
             return SelectOutcome {
                 status: STATUS_USER_APC,
                 signaled: 1,
@@ -843,6 +906,7 @@ impl SelectEngine {
         // 5. Immediate timeout
         if deadline_ns.is_some_and(|d| d <= now_mono_ns) {
             self.cancel_thread_wait(tid);
+            let wakeups = self.restore_and_wake_outer(tid, store, sync, now_mono_ns, wakeups);
             return SelectOutcome::completed(STATUS_TIMEOUT, wakeups);
         }
 
@@ -1346,6 +1410,7 @@ impl SelectEngine {
         sync: &mut SyncEngine,
     ) -> Vec<WaitWakeup> {
         const STATUS_THREAD_IS_TERMINATING: u32 = 0xC000_004B;
+        self.wait_stack.remove(&tid);
         self.cancel_thread_wait(tid);
         self.suspend_counts.remove(&tid);
         self.active_contexts.remove(&tid);
@@ -2090,5 +2155,90 @@ mod tests {
             now_real,
         );
         assert_eq!(bad.status, crate::protocol::STATUS_INVALID_PARAMETER);
+    }
+
+    #[test]
+    fn nested_select_preserves_and_wakes_outer_wait() {
+        let mut env = TestEnv::new();
+        let mut handles = HandleTable::new();
+        let ev_h = env
+            .sync
+            .create_event(&mut env.store, &env.ns, &mut handles, 0x001F_0003, true, false, &[])
+            .unwrap()
+            .handle;
+        let ev_obj = handles.get(ev_h).unwrap().obj;
+        let now_mono = 1_000_000_000i64;
+        let now_real = 1_700_000_000_000_000_000i64;
+        let tid = 91u32;
+
+        // Outer blocking wait (e.g., NtRemoveIoCompletion waiter handle).
+        let (wait_op, wait_sz) = make_wait_op(SelectOpcode::Wait, &[ev_h]);
+        let outer = env.select.select_op(
+            1,
+            tid,
+            0xAAA1,
+            SELECT_INTERRUPTIBLE,
+            TIMEOUT_INFINITE,
+            &wait_op,
+            wait_sz,
+            0,
+            ApcResult::default(),
+            &mut env.store,
+            &mut handles,
+            &mut env.sync,
+            now_mono,
+            now_real,
+        );
+        assert_eq!(outer.status, STATUS_PENDING);
+        assert!(env.select.is_waiting_on(tid, ev_obj));
+
+        // Nested SELECT_NONE (e.g., SIGUSR1 usr1_handler) pushes outer wait onto stack.
+        let inner = env.select.select_op(
+            1,
+            tid,
+            0xBBB2,
+            SELECT_INTERRUPTIBLE,
+            TIMEOUT_INFINITE,
+            &SelectOp::default(),
+            0,
+            0,
+            ApcResult::default(),
+            &mut env.store,
+            &mut handles,
+            &mut env.sync,
+            now_mono,
+            now_real,
+        );
+        assert_eq!(inner.status, STATUS_PENDING);
+        assert!(env.select.is_waiting_on(tid, ev_obj));
+        assert_eq!(env.select.pending_wait(tid).unwrap().cookie, 0xBBB2);
+
+        // Event signals while inner wait is active; outer wait is restored when inner exits.
+        env.sync.signal_event_object(&env.store, ev_obj);
+        let _ = env.select.cancel_thread_wait(tid);
+        assert_eq!(env.select.pending_wait(tid).unwrap().cookie, 0xAAA1);
+
+        // A second nested SELECT_NONE that times out immediately must pop and wake outer wait.
+        let inner2 = env.select.select_op(
+            1,
+            tid,
+            0xCCC3,
+            SELECT_INTERRUPTIBLE,
+            0,
+            &SelectOp::default(),
+            0,
+            0,
+            ApcResult::default(),
+            &mut env.store,
+            &mut handles,
+            &mut env.sync,
+            now_mono,
+            now_real,
+        );
+        assert_eq!(inner2.status, STATUS_TIMEOUT);
+        assert_eq!(inner2.wakeups.len(), 1);
+        assert_eq!(inner2.wakeups[0].reply.cookie, 0xAAA1);
+        assert_eq!(inner2.wakeups[0].reply.signaled, STATUS_WAIT_0 as i32);
+        assert!(env.select.pending_wait(tid).is_none());
     }
 }

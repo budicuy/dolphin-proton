@@ -327,9 +327,7 @@ impl CompletionEngine {
             let Some(waiter) = thr.completion_waiter.as_ref() else {
                 return false;
             };
-            select
-                .pending_wait(tid)
-                .is_some_and(|w| w.targets.contains(&waiter.waiter_obj))
+            select.is_waiting_on(tid, waiter.waiter_obj)
         });
 
         if let Some(tid) = active_tid {

@@ -66,7 +66,7 @@ use crate::protocol::{
 use crate::registry::{KEY_PREDEF, KeyId, bytes_to_utf16, utf16_to_bytes};
 use crate::standalone::StandaloneServer;
 use crate::standalone::async_io::{AsyncCompletionInfo, AsyncQueueType};
-use crate::standalone::completion::RemoveCompletionOutcome;
+use crate::standalone::completion::{IO_COMPLETION_MODIFY_STATE, RemoveCompletionOutcome};
 use crate::standalone::console::{ConsoleAsyncInfo, ConsoleEngine, ConsoleIoOutcome, NextConsoleRequestError};
 use crate::standalone::device::{DeviceIrpKind, NextDeviceRequestError};
 use crate::standalone::encode_obj_token;
@@ -1737,6 +1737,8 @@ fn handoff_async_wait(
             &mut server.store,
             &mut server.sync,
             &mut server.select,
+            &mut server.completions,
+            &mut server.threads,
         );
         server.flush_wakeups(wakeups);
         server.release_obj_ref_wave3b(async_obj);
@@ -5506,14 +5508,27 @@ pub fn dispatch_request(
         RequestCode::SetCompletionInfo => {
             server.stats.record_rust(code);
             let body: SetCompletionInfoRequest = decode_req(req);
-            match server.fds.handle_set_completion_info(
-                tid,
-                &body,
-                &mut server.store,
-                &server.sync,
-                &server.procs,
-                &server.threads,
-            ) {
+            let res = (|| {
+                let (obj, _) = resolve_handle(&server.procs, &server.threads, tid, body.handle)?;
+                let fd_id = resolve_obj_fd_id(server, obj).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?;
+                let (port_obj, port_access) =
+                    resolve_handle(&server.procs, &server.threads, tid, body.chandle)?;
+                let hdr = server.store.get(port_obj).ok_or(STATUS_INVALID_HANDLE)?;
+                if hdr.type_id != ObjectTypeId::IoCompletion {
+                    return Err(STATUS_OBJECT_TYPE_MISMATCH);
+                }
+                if (port_access & IO_COMPLETION_MODIFY_STATE) != IO_COMPLETION_MODIFY_STATE {
+                    return Err(STATUS_ACCESS_DENIED);
+                }
+                server.fds.set_completion_info(
+                    fd_id,
+                    port_obj,
+                    body.ckey,
+                    &mut server.store,
+                    &server.sync,
+                )
+            })();
+            match res {
                 Ok(()) => write_err(reply, STATUS_SUCCESS),
                 Err(err) => write_err(reply, err),
             }
@@ -5521,16 +5536,23 @@ pub fn dispatch_request(
         RequestCode::AddFdCompletion => {
             server.stats.record_rust(code);
             let body: AddFdCompletionRequest = decode_req(req);
-            match server.fds.handle_add_fd_completion(
-                tid,
-                &body,
-                &server.store,
-                &mut server.sync,
-                &mut server.select,
-                &mut server.completions,
-                &server.procs,
-                &mut server.threads,
-            ) {
+            let res = (|| {
+                let (obj, _) = resolve_handle(&server.procs, &server.threads, tid, body.handle)?;
+                let fd_id = resolve_obj_fd_id(server, obj).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?;
+                server.fds.add_fd_completion(
+                    fd_id,
+                    body.cvalue,
+                    body.status,
+                    body.information,
+                    body.r#async != 0,
+                    &server.store,
+                    &mut server.sync,
+                    &mut server.select,
+                    &mut server.completions,
+                    &mut server.threads,
+                )
+            })();
+            match res {
                 Ok(wakeups) => {
                     server.flush_wakeups(wakeups);
                     write_err(reply, STATUS_SUCCESS);
@@ -5541,14 +5563,14 @@ pub fn dispatch_request(
         RequestCode::SetFdCompletionMode => {
             server.stats.record_rust(code);
             let body: SetFdCompletionModeRequest = decode_req(req);
-            match server.fds.handle_set_fd_completion_mode(
-                tid,
-                &body,
-                &server.store,
-                &server.sync,
-                &server.procs,
-                &server.threads,
-            ) {
+            let res = (|| {
+                let (obj, _) = resolve_handle(&server.procs, &server.threads, tid, body.handle)?;
+                let fd_id = resolve_obj_fd_id(server, obj).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?;
+                server
+                    .fds
+                    .set_fd_completion_mode(fd_id, body.flags, &server.sync)
+            })();
+            match res {
                 Ok(()) => write_err(reply, STATUS_SUCCESS),
                 Err(err) => write_err(reply, err),
             }
